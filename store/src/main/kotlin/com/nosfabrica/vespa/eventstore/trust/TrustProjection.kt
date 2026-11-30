@@ -350,6 +350,7 @@ class TrustProjection(
     }
 
     override suspend fun put(doc: EventDoc) {
+        if (doc.kind !in TRUST_KINDS) return inner.put(doc)
         val fresh = if (doc.kind == TrustProviderListEvent.KIND) freshServicesOf(listOf(doc)) else emptySet()
         droppingProvidersOnFailure(doc.kind == TrustProviderListEvent.KIND) {
             reacting(listOf(doc), emptyList(), fresh) { scope ->
@@ -367,8 +368,21 @@ class TrustProjection(
      * service, so the update IS the derivation. A card that lost a tag drops
      * that dimension's cell in the same update (a tensor `remove`), so the one
      * thing left for the read-based derive is a card that fails to reconstruct.
+     *
+     * A batch with NO trust kind goes straight through, as [putIfNewer],
+     * [removeAll] and [removeDocs] already did for one: it has no reaction, so
+     * it opens no commit — and a commit is ledger work (with no background
+     * drainer, one that settles inline). A plain writer holds `writes` and not
+     * the trust gate, and card commits hold the gate and not `writes`, so a
+     * plain batch must not touch the ledger at all.
+     *
+     * With the drain inline (`deferTrustProjection = false`), that means a
+     * plain write no longer settles trust work a failed commit left queued, as
+     * every write used to: the next trust write, the reconciler or a drain
+     * does. The default background drainer never relied on it.
      */
     override suspend fun putAll(docs: List<EventDoc>) {
+        if (docs.none { it.kind in TRUST_KINDS }) return IngestStats.timed("write") { inner.putAll(docs) }
         val lists = docs.filter { it.kind == TrustProviderListEvent.KIND }
         val fresh = if (lists.isEmpty()) emptySet() else freshServicesOf(lists)
         droppingProvidersOnFailure(lists.isNotEmpty()) { putAllReacting(docs, lists, fresh) }
@@ -390,6 +404,7 @@ class TrustProjection(
      */
     override suspend fun putAllIfStored(docs: List<EventDoc>): Set<String> {
         if (docs.isEmpty()) return emptySet()
+        if (docs.none { it.kind in TRUST_KINDS }) return IngestStats.timed("write") { inner.putAllIfStored(docs) }
         val lists = docs.filter { it.kind == TrustProviderListEvent.KIND }
         val offeredFresh = if (lists.isEmpty()) emptySet() else freshServicesOf(lists)
         return droppingProvidersOnFailure(lists.isNotEmpty()) {
@@ -712,9 +727,10 @@ class TrustProjection(
      * signer the pass now names (the sync mirroring cards for a service first
      * named on the relay's socket). Their walk is queued exactly as a local
      * 10040 write queues one — through [ProjectionLedger.insuring], under
-     * [underTrustLock], which must hold BOTH writer locks: the ledger's stamps
-     * are only ordered under the writes mutex, and an inline settle drains
-     * under the gate. Checked even when the rebuild throws, against whatever
+     * [underTrustLock], which must hold the trust gate: the ledger's stamps are
+     * ordered under it ([ProjectionLedger]'s `invalidatedThrough`), and an
+     * inline settle drains under it. Not `writes`: this writes no event
+     * document, and holding it stalled every plain writer for nothing. Checked even when the rebuild throws, against whatever
      * pass is cached — a cold read may have built one — and the lock is
      * skipped when there is nothing to queue, so a quiet tick never waits
      * behind a drain.
@@ -785,9 +801,14 @@ class TrustProjection(
      * ids to spare, and that nothing removed needs a reaction (other kinds
      * never do, see [removeAll]). The sweep used to ask it once itself and then
      * hand the rest to [removeAll], which asked it again in chunks of
-     * [REMOVE_CHUNK]: three lookups per 1,000 ids where one does. The answer
-     * holds for the caller's whole hold, because an event is immutable per id
-     * and nothing stores a trust-kind document without `writes`.
+     * [REMOVE_CHUNK]: three lookups per 1,000 ids where one does.
+     *
+     * The answer holds until the remove, though a card or list commits under
+     * the trust gate alone and can land meanwhile: an event is immutable per
+     * id, so an id the lookup found plain stays plain, and one it did not find
+     * (a trust doc removed since the walk listed it) cannot be stored again —
+     * the expiry sweep's ids are expired at its cutoff, and every admission
+     * path refuses an event already expired when offered.
      */
     internal suspend fun removeAllButTrust(ids: List<String>): List<String> {
         if (ids.isEmpty()) return ids

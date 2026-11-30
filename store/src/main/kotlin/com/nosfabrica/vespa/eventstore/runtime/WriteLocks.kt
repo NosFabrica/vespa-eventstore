@@ -66,14 +66,22 @@ internal class WriteLocks {
      * resurrect a deleted event. That is event-document work and stays on
      * [writes]. Reputation-document work moves here.
      *
-     * LOCK ORDER, where both are needed (a card insert does inline projection):
+     * A CARD OR A PROVIDER LIST takes this gate ALONE, never [writes]
+     * (`NostrSemanticsStore.lockedForTrustRecords`): everything its commit can
+     * conflict with holds the gate, and holding [writes] as well put every
+     * plain writer behind a provider's card commits. So do the other paths
+     * that write only trust kinds: the expiry sweep's and the reindex's trust
+     * passes, and the provider refresher.
+     *
+     * LOCK ORDER, where both are needed (a kind 5 or 62, a filter delete, a
+     * mixed batch, a transaction):
      * [trustGate] FIRST, then [writes] — never the reverse. The order was
      * writes-then-gate when the split shipped, and that leaked the drain's
      * stall back onto every plain writer: a card took [writes] and then waited
      * for the gate WHILE HOLDING IT, so for the length of a drain slice every
-     * kind-1 in the process queued behind the card. Gate first means a card
-     * waits for the drain holding nothing, and once it has the gate it takes
-     * [writes] for one short hold. The drain and the reconciler only ever
+     * kind-1 in the process queued behind the card. Gate first means a
+     * two-lock writer waits for the drain holding nothing, and once it has the
+     * gate it takes [writes] for one short hold. The drain and the reconciler only ever
      * hold the gate, so the pair cannot deadlock as long as every two-lock
      * path here goes through [gated].
      */
@@ -210,7 +218,11 @@ internal class WriteLocks {
         val INGEST = Stage("lock.ingest", WRITE_LOCK)
         val GATE = Stage("lock.gate", TRUST_GATE)
 
-        /** A trust-relevant insert queueing for [trustGate] — see `NostrSemanticsStore.touchesTrust`. */
+        /**
+         * A trust-relevant insert on [trustGate] — see `NostrSemanticsStore.touchesTrust`. A card's
+         * or a provider list's whole commit is its HOLD, since they take no [writes]; a kind 5/62
+         * books only its gate wait here and its commit under [INGEST].
+         */
         val INGEST_TRUST = Stage("lock.ingest.trust", TRUST_GATE)
         val SWEEP = Stage("lock.sweep", WRITE_LOCK)
         val REINDEX = Stage("lock.reindex", WRITE_LOCK)
@@ -219,8 +231,7 @@ internal class WriteLocks {
         val SWEEP_TRUST = Stage("lock.sweep.trust", TRUST_GATE)
         val REINDEX_TRUST = Stage("lock.reindex.trust", TRUST_GATE)
 
-        /** The provider refresher queueing a walk for a service a foreign 10040 named — rare, and never on a quiet tick. */
-        val PROVIDERS = Stage("lock.providers", WRITE_LOCK)
+        /** The provider refresher queueing a walk for a service a foreign 10040 named — rare, and never on a quiet tick. Gate only. */
         val PROVIDERS_TRUST = Stage("lock.providers.trust", TRUST_GATE)
     }
 }

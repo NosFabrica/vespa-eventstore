@@ -32,6 +32,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.PhraseRuns
 import com.nosfabrica.vespa.eventstore.engine.text.IndexableChars
 import com.nosfabrica.vespa.eventstore.ingest.BulkMixedInsert
 import com.nosfabrica.vespa.eventstore.ingest.BulkRecordInsert
+import com.nosfabrica.vespa.eventstore.ingest.CrossPathIds
 import com.nosfabrica.vespa.eventstore.ingest.Deletions
 import com.nosfabrica.vespa.eventstore.ingest.EventAdmission
 import com.nosfabrica.vespa.eventstore.ingest.GuardOwners
@@ -275,7 +276,7 @@ class NostrSemanticsStore(
     private val providerRefresher =
         (index as? TrustProjection)?.let { trust ->
             ProviderRefresher(trust, if (writers == WriterTopology.SINGLE_WRITER) 0L else providerRefreshMillis) { body ->
-                locks.gated(trust = true, WriteLocks.PROVIDERS, WriteLocks.PROVIDERS_TRUST) { body() }
+                locks.underGate(WriteLocks.PROVIDERS_TRUST) { body() }
             }
         }
 
@@ -472,13 +473,18 @@ class NostrSemanticsStore(
      */
     private suspend fun served(q: EventQuery): EventQuery = if (!q.acceptsPartial && servesPartial()) q.copy(acceptsPartial = true) else q
 
+    /** Which split path holds an id — the guard for ids that do not fix their kind ([CrossPathIds]). */
+    private val crossPathIds = CrossPathIds()
+
     private val bulkRecords = BulkRecordInsert(index, relay, guards, nowSecs, owedSweeps)
 
     private val bulkMixed = BulkMixedInsert(index, relay, nowSecs, guards, sweepPage, owedSweeps)
 
     /**
-     * Trust-relevant writes take BOTH gates; everything else takes only
-     * [writes].
+     * Trust-relevant writes take the trust gate; everything else takes only
+     * [writes]. A card or a provider list takes the gate ALONE
+     * ([isTrustRecord], [lockedForTrustRecords]); a kind 5 or 62 takes both,
+     * since it removes event documents of any kind.
      *
      * CONSERVATIVE BY CONSTRUCTION — the question asked is "could this write
      * change a reputation document?", and anything that might answers yes:
@@ -499,10 +505,56 @@ class NostrSemanticsStore(
             event is DeletionRequestEvent ||
             event is RequestToVanishEvent
 
+    /**
+     * A card (30382) or a provider list (10040): a write whose every conflict
+     * is with another holder of the trust gate, so it commits under the gate
+     * ALONE and never holds [writes] — see [lockedForTrustRecords].
+     */
+    private fun isTrustRecord(event: Event): Boolean = event.kind == UserAssertionEvent.KIND || event.kind == TrustProviderListEvent.KIND
+
+    /**
+     * Commit cards and provider lists (only those: [isTrustRecord]) under the
+     * TRUST GATE ALONE, as one trust commit.
+     *
+     * They used to take [writes] too, and hold it for the whole commit — the
+     * crash marker written ahead, the conditional card puts, one cell update
+     * per card, the marker cleared — so a plain insert waited for any card
+     * commit in flight (`CardCommitLockTest`, in memory). A provider re-signs
+     * in bursts (one GrapeRank assistant, 150,000 cards every five minutes),
+     * which is where that wait was expected to add up; how much of the
+     * production ingest stall it was is for the lock panel to say once this
+     * ships, not measured here.
+     *
+     * What [writes] orders, a card's commit does not need from it. Each thing
+     * its admission decides is decided against another TRUST writer, and
+     * every one of those holds the gate:
+     *  - dedup is per id, and an event's id fixes its kind: no plain event
+     *    shares one with a card (a raced duplicate is an idempotent re-put).
+     *    This store never checks that an id is the hash of its event, so for
+     *    a caller who feeds ids that are not, each path claims its ids first
+     *    and the second of two different events under one id is refused
+     *    ([CrossPathIds]);
+     *  - supersession is per address, `(kind, pubkey, d)`, which no other kind
+     *    shares — every other writer of a card or a list is this path;
+     *  - the NIP-09 / NIP-62 guards are written by kinds 5 and 62 alone, which
+     *    take the gate and then [writes] ([touchesTrust]);
+     *  - the drain, the reconciler, the provider refresher and the sweeps'
+     *    trust passes hold the gate.
+     * The two holders of [writes] alone that touch documents of any kind both
+     * stay clear of trust kinds: the reindex's plain pass re-puts no card, and
+     * the expiry sweep's plain pass spares them by a lookup that a card
+     * landing meanwhile cannot falsify ([deleteExpiredEvents]). A plain
+     * write's own put goes through the projection without a commit
+     * (`TrustProjection.putAll`), so it never touches the ledger a card
+     * commit holds.
+     */
+    private suspend fun <T> lockedForTrustRecords(body: suspend () -> T): T = locks.underGate(WriteLocks.INGEST_TRUST) { committing(trust = true, body = body) }
+
     private suspend fun <T> lockedForWrite(
         event: Event,
         body: suspend () -> T,
     ): T {
+        if (isTrustRecord(event)) return lockedForTrustRecords(body)
         // ONE answer for both: a gate taken without its commit would leave the
         // flush unordered, a commit without its gate would flush outside it.
         val trust = touchesTrust(event)
@@ -568,8 +620,24 @@ class NostrSemanticsStore(
      * kind is never a trust kind.
      */
     private suspend fun insertOne(event: Event) {
+        if (isTrustRecord(event)) return claimingOne(CrossPathIds.Path.TRUST, event) { lockedForWrite(event) { admission.admit(event) } }
         if (touchesTrust(event)) return lockedForWrite(event) { admission.admit(event) }
-        if (!admission.settle(event)) lockedForWrite(event) { admission.admitStored(event) }
+        if (!admission.settle(event)) claimingOne(CrossPathIds.Path.PLAIN, event) { lockedForWrite(event) { admission.admitStored(event) } }
+    }
+
+    /**
+     * [body] holding [event]'s id for [path] ([CrossPathIds]). Refused — the
+     * other path is writing a different event under the same id — it is a
+     * transient failure, thrown as the engine's would be, so the caller
+     * re-offers it rather than reading a verdict.
+     */
+    private suspend fun claimingOne(
+        path: CrossPathIds.Path,
+        event: Event,
+        body: suspend () -> Unit,
+    ) = crossPathIds.holding(path, listOf(event.id)) { refused ->
+        if (refused.isNotEmpty()) throw IllegalStateException("event ${event.id} (kind ${event.kind}): another event with this id is being written; offer it again")
+        body()
     }
 
     /**
@@ -683,15 +751,37 @@ class NostrSemanticsStore(
 
     /**
      * One run of plain records (no kind 5/62) — the bulk path when [bulk], a
-     * loop otherwise — under [writes], and under the trust gate first when
-     * [trust] (every event in the run touches reputation, or none does).
+     * loop otherwise — under [writes] when it holds no trust kind, and under
+     * the trust gate ALONE when [trust]: then every event in it is a card or a
+     * provider list ([lockedForTrustRecords]).
      */
     private suspend fun insertRecords(
         events: List<Event>,
         trust: Boolean,
         bulk: Boolean,
     ): List<IEventStore.InsertOutcome> {
-        if (!bulk) return locks.gated(trust, WriteLocks.INGEST) { committing(trust) { events.map { admission.tryAdmit(it) } } }
+        // The caller routes any kind 5/62 to the mixed path first; a trust run here is cards and lists.
+        check(!trust || events.all(::isTrustRecord)) { "a trust run of records holds a kind that needs writes" }
+        // Claimed BEFORE the plan, whose dedup probe is the first read that decides a write.
+        val path = if (trust) CrossPathIds.Path.TRUST else CrossPathIds.Path.PLAIN
+        return crossPathIds.holding(path, events.map { it.id }) { refused ->
+            if (refused.isEmpty()) return@holding insertClaimedRecords(events, trust, bulk)
+            // Another event under the same id is being written by the other path: a transient
+            // failure the caller re-offers, never `duplicate:` (that write may yet fail).
+            val kept = events.filter { it.id !in refused }
+            val keptOut = if (kept.isEmpty()) emptyList() else insertClaimedRecords(kept, trust, bulk)
+            var k = 0
+            events.map { if (it.id in refused) IEventStore.InsertOutcome.Failed(Rejections.INSERT_FAILED) else keptOut[k++] }
+        }
+    }
+
+    /** [insertRecords], its ids held ([CrossPathIds]). */
+    private suspend fun insertClaimedRecords(
+        events: List<Event>,
+        trust: Boolean,
+        bulk: Boolean,
+    ): List<IEventStore.InsertOutcome> {
+        if (!bulk) return recordsLocked(trust) { committing(trust) { events.map { admission.tryAdmit(it) } } }
         // PLANNED OUTSIDE THE LOCKS, as before: the plan is reads only.
         val plan = bulkRecords.plan(events)
         // Only what survived the lock-free dedup is declared: a mirror's card
@@ -707,8 +797,14 @@ class NostrSemanticsStore(
         // Unless one of them names an address a failed write left owing a
         // sweep: that re-offer is the write that finishes it ([OwedSweeps]).
         if (!trust && plan.outcome.all { it != null } && !owedSweeps.owesAny(events)) return plan.outcome.map { it!! }
-        return locks.gated(trust, WriteLocks.INGEST) { committing(trust, planned) { bulkRecords.commit(plan) } }
+        return recordsLocked(trust) { committing(trust, planned) { bulkRecords.commit(plan) } }
     }
+
+    /** [insertRecords]' lock: the gate alone for a trust run (its commit is the caller's), [writes] for a plain one. */
+    private suspend fun <T> recordsLocked(
+        trust: Boolean,
+        body: suspend () -> T,
+    ): T = if (trust) locks.underGate(WriteLocks.INGEST_TRUST, body) else locks.underWrites(WriteLocks.INGEST, body)
 
     /**
      * Tally a batch's typed outcomes onto the outcomes altitude.
@@ -1401,10 +1497,14 @@ class NostrSemanticsStore(
      *
      * TWO PASSES over one fixed cutoff ([Deletions.sweepWalk] each):
      *
-     *  1. The TRUST kinds (cards, provider lists) under BOTH locks per batch,
-     *     for the reason on [delete]: their removal is a trust reaction — cells
-     *     removed, the crash marker written ahead — that must not race the
-     *     drain or a card's own projection.
+     *  1. The TRUST kinds (cards, provider lists) under the trust gate per
+     *     batch: their removal is a trust reaction — cells removed, the crash
+     *     marker written ahead — that must not race the drain or a card's own
+     *     commit, and both hold the gate. Not `writes`: removing a card or a
+     *     list conflicts with nothing a plain writer does, the same argument
+     *     that lets a card commit without it ([lockedForTrustRecords]). It used
+     *     to take both, so a provider whose cards carry `expiration` stalled
+     *     every plain writer for each 1,000-card batch of the sweep.
      *  2. Everything else under `writes` ALONE per batch. The removal of any
      *     other kind is no trust reaction at all (`TrustProjection.removeAll`
      *     hands ids of other kinds straight to the index), so it needs what a
@@ -1412,11 +1512,15 @@ class NostrSemanticsStore(
      *     for the trust kinds, inside its hold, and spares any it finds (one
      *     lookup, [removeAllButTrust]) — a
      *     card that landed after pass 1 walked past it, left for the next
-     *     sweep. That lookup is sound for the rest of the hold: an event is
-     *     immutable per id, and nothing can store a trust-kind document
-     *     without `writes`, which this batch holds. The gate is never taken
-     *     after `writes` (pass 1 goes through [WriteLocks.gated], pass 2 takes
-     *     no gate), so the lock order holds. What this buys: the plain bulk of
+     *     sweep. That lookup is sound for the rest of the hold although a
+     *     card commits under the gate alone ([lockedForTrustRecords]) and can
+     *     land meanwhile: an event is immutable per id, so an id found plain
+     *     stays plain (a card offered under a stored plain event's id reads it
+     *     as a duplicate, and one racing a plain write of that id is refused,
+     *     [CrossPathIds]), and one not found cannot be stored again — every id
+     *     here is expired at the cutoff, and admission refuses an event
+     *     already expired when offered. Neither pass holds both locks, so the
+     *     lock order has nothing to hold. What this buys: the plain bulk of
      *     a backlog neither waits for a trust drain nor stalls one.
      *
      * WHY RELEASING BETWEEN BATCHES IS SAFE HERE, and is not for every sweep:
@@ -1474,7 +1578,7 @@ class NostrSemanticsStore(
             val due = EventQuery(expiresBefore = nowSecs() + 1)
             val page = expirySweepPage ?: StoreKnobs.expirySweepPage.value
             deletions.sweepWalk(due.copy(kinds = TrustProjection.TRUST_KINDS), page, remove = { ids -> ids.also { index.removeAll(it) } }) { batch ->
-                locks.gated(trust = true, WriteLocks.SWEEP, WriteLocks.SWEEP_TRUST) { batch() }
+                locks.underGate(WriteLocks.SWEEP_TRUST) { batch() }
             }
             deletions.sweepWalk(due, page, remove = { ids -> removeAllButTrust(ids) }) { batch -> locks.underWrites(WriteLocks.SWEEP) { batch() } }
         }
@@ -1668,9 +1772,11 @@ class NostrSemanticsStore(
         // A page can carry cards, and the projection applies their cells
         // INLINE on the re-put — the same documents the drain re-derives — so those
         // queue for the trust gate like every other write that touches
-        // reputation, in the gate-then-[writes] order [gated] holds. Values
-        // agree either way — the card is the newest for its address — so this
-        // is the split's rule kept at its fifth entry point, not a repair.
+        // reputation. The gate ALONE, as a card's own commit takes it
+        // ([lockedForTrustRecords]): a re-put of cards and lists conflicts only
+        // with gate holders. Values agree either way — the card is the newest
+        // for its address — so this is the split's rule kept at its fifth entry
+        // point, not a repair.
         val (trust, plain) = changed.partition { it.kind in TrustProjection.TRUST_KINDS }
         // Each half is re-put only where its doc is STILL stored
         // ([EventIndex.putAllIfStored]), because the page was read without a
@@ -1681,7 +1787,7 @@ class NostrSemanticsStore(
         // locks stay for in-process order: the projection's cells, and the
         // default implementation's read-then-write.
         if (plain.isNotEmpty()) locks.underWrites(WriteLocks.REINDEX) { index.putAllIfStored(plain) }
-        if (trust.isNotEmpty()) locks.gated(trust = true, WriteLocks.REINDEX, WriteLocks.REINDEX_TRUST) { index.putAllIfStored(trust) }
+        if (trust.isNotEmpty()) locks.underGate(WriteLocks.REINDEX_TRUST) { index.putAllIfStored(trust) }
         return FtsReindexProgress(cursor = page.continuation, processedThisBatch = page.docs.size, done = page.continuation == null)
     }
 
