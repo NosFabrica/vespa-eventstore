@@ -4,6 +4,28 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## Cards and provider lists no longer hold the writer lock (2026-11)
+
+A kind-30382 card or a kind-10040 provider list now commits under the trust gate ALONE.
+It used to take the gate and then `writes`, and hold `writes` for its whole commit: the
+crash marker written ahead, the conditional card puts, one cell update per card, the marker
+cleared. A provider re-signing its cards (one GrapeRank assistant re-signs 150,000 every five
+minutes) therefore kept every kind-1, reaction and zap queued behind it. Now a plain write
+never waits for a card. Kinds 5 and 62 still take both, since they remove documents of any
+kind. `CardCommitLockTest` pins the plain writer going through while a card is parked
+mid-commit, and a second card and a kind 5 still waiting.
+
+What an operator sees:
+
+- `lock.ingest.hold` and `lock.ingest.wait` drop by the card commits' share. Those commits
+  now book their whole hold under `lock.ingest.trust.hold`, which used to read the gate held
+  while the card waited for `writes` and then committed. Compare `lock.ingest.trust.hold`
+  across the upgrade together with `lock.ingest.hold`, not on its own.
+- The lock panel's blocked-by split no longer shows plain writers queued behind "cell update
+  over N card(s)".
+- Cards still queue behind the trust drain (a newly named service's walk, a repair). That
+  wait is `lock.ingest.trust.wait`, and now no plain writer shares it.
+
 ## A write under the writer lock fails fast instead of waiting out a degraded engine (2026-11)
 
 Three waits a commit used to pay while holding the store's writer lock, with every other

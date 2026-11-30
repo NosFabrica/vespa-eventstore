@@ -22,7 +22,7 @@ Terminology, because "blocking" means two different things here:
 | site | primitive | guards | verdict |
 |---|---|---|---|
 | `NostrSemanticsStore.writes` | coroutine `Mutex` | query-then-write atomicity for event documents: dup probe (`existingIds`) → guard probes → put, supersession, kind-5/62 sweeps | **load-bearing, but coarser than the invariant needs** — every constraint is scoped to one OWNER (see below); a per-owner scheme or an engine-conditioned fast path is the real win |
-| `NostrSemanticsStore.trustGate` | coroutine `Mutex` | a reputation document's derive+write against a live card's cell update; the dirt marker's rewrite against a write-ahead | **load-bearing** — the derive reads N cards and writes one document, which no engine condition can express; slicing (`GATE_SLICE`) is the fairness knob. Taken BEFORE `writes`, never while holding it — see "What the audit found" |
+| `NostrSemanticsStore.trustGate` | coroutine `Mutex` | a reputation document's derive+write against a live card's cell update; the dirt marker's rewrite against a write-ahead; since 2026-11, a card's or provider list's whole commit (dedup, supersession, guards), which takes no `writes` | **load-bearing** — the derive reads N cards and writes one document, which no engine condition can express; slicing (`GATE_SLICE`) is the fairness knob. Taken BEFORE `writes`, never while holding it — see "What the audit found" and "Cards commit under the gate alone" |
 | `DirtLedger.pending` / `inherited` | was plain fields | the in-memory work ledger | **was wrong since the gate split; now lock-free** (`AtomicReference` with CAS union / take) — see "What the audit found" |
 | `GuardOwners.loadLock` | coroutine `Mutex` | one corpus walk at a time (load and rebuild) | **fine** — it serialises a multi-minute scan, which is the point; a CAS "in progress" flag would only turn a waiter into a spinner |
 | `GuardOwners.swapLock` | JVM monitor | a note landing either fully before or fully after a bloom swap | **fine, replaceable** — held for two set-adds, never across I/O, and notes arrive under `writes` anyway; the lock-free shape is below for the record |
@@ -238,6 +238,41 @@ per hold — against a live card for the same address, and the marker rewrite
 against a write-ahead. The 500-subject derive slice measured at 19 s on
 staging is gone from every write; `lock.ingest.trust.wait` should now read a
 page's worth. Striping by subject remains the follow-up if it ever does not.
+
+### Cards commit under the gate alone (2026-11)
+
+The gate-first order above still had a card take `writes` for its commit, and
+on production that commit was the burst: a provider re-signing its cards (one
+GrapeRank assistant, 150,000 every five minutes) held `writes` for every
+batch's marker write-ahead, conditional card puts, cell updates and marker
+clear, and every plain writer queued behind it. A card or a provider list now
+commits under the gate ALONE (`NostrSemanticsStore.lockedForTrustRecords`).
+
+`writes` bought such a commit nothing, because everything its admission
+decides is decided against another holder of the gate. Dedup is per id, and
+an id fixes the kind. Supersession is per `(kind, pubkey, d)` address, which no
+other kind shares. The NIP-09/62 guards are written only by kinds 5 and 62,
+which take the gate and then `writes`. The drain, the reconciler, the provider
+refresher and the sweeps' trust passes hold the gate.
+
+Two holders of `writes` alone touch documents of any kind, and both stay clear
+of the trust kinds. The reindex's plain pass re-puts no card. The expiry
+sweep's plain pass spares cards by one lookup in its hold. That lookup used to
+be sound because no card could be stored without `writes`. Now it is sound
+because an id fixes the kind (an id found plain stays plain), and an id not
+found cannot come back: every swept id is expired at the cutoff, and admission
+refuses an event already expired when offered.
+
+One coupling had to go with it. A plain batch's `putAll` went through the
+projection's commit, which reacts to nothing for plain kinds but is ledger
+work, and with no background drainer it drains inline. That drain was ordered
+against card commits only by `writes`. A batch with no trust kind now passes
+straight through the projection (`TrustProjection.putAll`,
+`putAllIfStored`, `put`), as `putIfNewer`, `removeAll` and `removeDocs`
+already did, so a plain writer never touches the ledger.
+
+`CardCommitLockTest` parks a card inside its cell write. A plain insert and a
+plain batch go through while it is parked. A second card and a kind 5 wait.
 
 ### `GuardOwners.swapLock`, for the record
 

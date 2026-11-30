@@ -66,7 +66,12 @@ internal class WriteLocks {
      * resurrect a deleted event. That is event-document work and stays on
      * [writes]. Reputation-document work moves here.
      *
-     * LOCK ORDER, where both are needed (a card insert does inline projection):
+     * A CARD OR A PROVIDER LIST takes this gate ALONE, never [writes]
+     * (`NostrSemanticsStore.lockedForTrustRecords`): everything its commit can
+     * conflict with holds the gate, and holding [writes] as well put every
+     * plain writer behind a provider's card burst.
+     *
+     * LOCK ORDER, where both are needed (a kind 5 or 62, a sweep's trust pass):
      * [trustGate] FIRST, then [writes] — never the reverse. The order was
      * writes-then-gate when the split shipped, and that leaked the drain's
      * stall back onto every plain writer: a card took [writes] and then waited
@@ -210,7 +215,11 @@ internal class WriteLocks {
         val INGEST = Stage("lock.ingest", WRITE_LOCK)
         val GATE = Stage("lock.gate", TRUST_GATE)
 
-        /** A trust-relevant insert queueing for [trustGate] — see `NostrSemanticsStore.touchesTrust`. */
+        /**
+         * A trust-relevant insert on [trustGate] — see `NostrSemanticsStore.touchesTrust`. A card's
+         * or a provider list's whole commit is its HOLD, since they take no [writes]; a kind 5/62
+         * books only its gate wait here and its commit under [INGEST].
+         */
         val INGEST_TRUST = Stage("lock.ingest.trust", TRUST_GATE)
         val SWEEP = Stage("lock.sweep", WRITE_LOCK)
         val REINDEX = Stage("lock.reindex", WRITE_LOCK)
