@@ -191,10 +191,15 @@ internal class ProjectionLedger(
      * READS THE HIGHEST STAMP, so it depends on stamps becoming VISIBLE in the
      * order they were taken — a queueing that published stamp 7 after one that
      * published 8 would never invalidate. That holds because [queue] is only
-     * reached through [insuring], and every write path into it holds the
-     * store's `writes` mutex (a plain insert takes it alone, a trust write
-     * takes the gate and then it), so stamp allocation and publication are one
-     * critical section. The drain, which runs under the gate alone, never
+     * reached through [insuring], and every path into it holds the store's
+     * TRUST GATE, so stamp allocation and publication are one critical
+     * section: a card or provider-list commit holds the gate alone, as do the
+     * sweeps' and the reindex's trust passes, the provider refresher and the
+     * reconciler; a kind 5/62, a filter delete, a mixed batch and a
+     * transaction hold it and then `writes`. A write with no trust kind never
+     * gets here: it passes through `TrustProjection` without a commit. (Until
+     * 2026-11 this rested on `writes`, which every queuer then held; a card
+     * commit no longer does.) The drain, which runs under the gate, never
      * queues.
      */
     private val invalidatedThrough = AtomicLong(-1L)

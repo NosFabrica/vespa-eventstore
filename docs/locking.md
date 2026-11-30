@@ -82,8 +82,8 @@ and the reconciler never take `writes`, so the pair stays deadlock-free. The
 reindex reads its page with no lock held (#160): a kind-scoped walk over a
 sparse selection can scan for seconds before a page fills, and holding
 `writes` across that scan stalled every other write in the process. It then
-takes `writes` for the page's plain docs, and both locks in order for its
-trust docs, and in each case re-puts only docs still stored
+takes `writes` for the page's plain docs, and the gate for its trust docs
+(both locks, in order, until 2026-11), and in each case re-puts only docs still stored
 (`EventIndex.putAllIfStored`). On Vespa that is a test-and-set put per doc,
 `event.id == "<id>"` and never created, so a doc superseded or deleted since
 the read fails its condition and is not written. The engine evaluates the
@@ -115,16 +115,17 @@ publish queued behind the sweep gets `writes` between two batches. The trust
 projection reads full documents back only for its own kinds, the one place a
 removal needs them.
 
-Two passes over one cutoff. Cards and provider lists first, under both locks
-per batch, because their removal is a trust reaction. Then everything else
+Two passes over one cutoff. Cards and provider lists first, under the gate
+per batch, because their removal is a trust reaction (under both locks until
+2026-11; see "Cards commit under the gate alone"). Then everything else
 under `writes` ALONE: the removal of any other kind is no trust reaction
 (`TrustProjection.removeAll` passes other kinds straight through), so it needs
 what a plain insert needs. Each plain batch looks its ids up for the trust
 kinds inside its hold and spares any it finds (a card that landed after the
 first pass walked past it, left for the next sweep); that lookup holds for the
-rest of the hold, because an event is immutable per id and no trust-kind
-document can be stored without `writes`. Neither pass takes the gate after
-`writes`, so the lock order holds, and the plain bulk of a backlog neither
+rest of the hold, by the argument in "Cards commit under the gate alone" below
+(it used to rest on no trust-kind document being stored without `writes`,
+which stopped being true there). Neither pass holds both locks, and the plain bulk of a backlog neither
 waits for a drain nor stalls one. The trust pass pays one crash-ledger bracket
 (marker written ahead, then cleared) per 1,000-card batch, where the single-hold
 sweep paid one per 10,000: about 0.2% more reputation writes than the cells it
@@ -242,18 +243,31 @@ page's worth. Striping by subject remains the follow-up if it ever does not.
 ### Cards commit under the gate alone (2026-11)
 
 The gate-first order above still had a card take `writes` for its commit, and
-on production that commit was the burst: a provider re-signing its cards (one
-GrapeRank assistant, 150,000 every five minutes) held `writes` for every
-batch's marker write-ahead, conditional card puts, cell updates and marker
-clear, and every plain writer queued behind it. A card or a provider list now
-commits under the gate ALONE (`NostrSemanticsStore.lockedForTrustRecords`).
+hold it for the whole commit: the marker write-ahead, the conditional card puts,
+one cell update per card, the marker clear. A plain insert waited for any card
+commit in flight (`CardCommitLockTest`, in memory). Production ingest was
+stalling under provider card bursts (one GrapeRank assistant re-signs 150,000
+every five minutes), and this wait is where the code says they would add up;
+how much of that stall it was is not measured here, and the lock panel after
+the deploy is what says. A card or a provider list now commits under the gate
+ALONE (`NostrSemanticsStore.lockedForTrustRecords`).
 
 `writes` bought such a commit nothing, because everything its admission
 decides is decided against another holder of the gate. Dedup is per id, and
-an id fixes the kind. Supersession is per `(kind, pubkey, d)` address, which no
-other kind shares. The NIP-09/62 guards are written only by kinds 5 and 62,
-which take the gate and then `writes`. The drain, the reconciler, the provider
-refresher and the sweeps' trust passes hold the gate.
+an id fixes the kind (but see "Ids that do not fix their kind" below).
+Supersession is per `(kind, pubkey, d)` address, which no other kind shares.
+The NIP-09/62 guards are written only by kinds 5 and 62, which take the gate
+and then `writes`. The drain, the reconciler, the provider refresher and the
+sweeps' trust passes hold the gate.
+
+The same argument covers every path that writes only trust kinds, and they
+take the gate alone too: the expiry sweep's trust pass (it held both per
+1,000-card batch, so a provider whose cards carry `expiration` stalled every
+plain writer for each batch; whether production's do is unchecked), the
+reindex's trust pass, and the provider refresher (it took `writes` only
+because the ledger's stamps were ordered under it, and every stamper now holds
+the gate: `ProjectionLedger.invalidatedThrough`). Kinds 5 and 62, a filter
+delete, a mixed batch and a transaction keep both.
 
 Two holders of `writes` alone touch documents of any kind, and both stay clear
 of the trust kinds. The reindex's plain pass re-puts no card. The expiry
@@ -269,10 +283,32 @@ work, and with no background drainer it drains inline. That drain was ordered
 against card commits only by `writes`. A batch with no trust kind now passes
 straight through the projection (`TrustProjection.putAll`,
 `putAllIfStored`, `put`), as `putIfNewer`, `removeAll` and `removeDocs`
-already did, so a plain writer never touches the ledger.
+already did, so a plain writer never touches the ledger. With the drain
+inline (`deferTrustProjection = false`), a plain write therefore no longer
+settles trust work a failed commit left queued; the next trust write, the
+reconciler or a drain does.
 
-`CardCommitLockTest` parks a card inside its cell write. A plain insert and a
-plain batch go through while it is parked. A second card and a kind 5 wait.
+**Ids that do not fix their kind.** This store never checks that an id is the
+hash of its event, and a caller may feed one that is not. Two DIFFERENT events
+under one id, one plain and one a card, used to meet under `writes`, where the
+second read the first as stored and was answered `duplicate:`. Split, both
+dedup probes can miss and the later put overwrites the earlier: an acked note
+disappears, or a card's cell outlives its document. Each split path now claims
+its ids before its first dedup probe and releases them once its writes land
+(`ingest/CrossPathIds`); a claim the other path holds is refused, answered as a
+transient failure (`Failed`, or a thrown error for one insert) so the event is
+re-offered and then meets whatever landed. Claims by the same path stack, since
+its own lock already orders them. One map update per event at each end; on
+ids that are hashes, none is ever refused.
+
+`CardCommitLockTest` parks a card inside its cell write: a plain insert and a
+plain batch go through, a second card and a kind 5 wait. It also parks a card
+between its dedup probe and its put: a plain event under its id is refused,
+alone in its batch, and red without the claim. And it parks the expiry
+sweep's trust pass in a card batch's cell removal: a plain insert goes
+through, red with the pass back on both locks. `CrossPathIdsTest` holds the
+claim rules. The reindex's trust pass and the refresher moved to the gate on
+the same argument with no test of their own beyond the existing suites.
 
 ### `GuardOwners.swapLock`, for the record
 

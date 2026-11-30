@@ -375,6 +375,11 @@ class TrustProjection(
      * drainer, one that settles inline). A plain writer holds `writes` and not
      * the trust gate, and card commits hold the gate and not `writes`, so a
      * plain batch must not touch the ledger at all.
+     *
+     * With the drain inline (`deferTrustProjection = false`), that means a
+     * plain write no longer settles trust work a failed commit left queued, as
+     * every write used to: the next trust write, the reconciler or a drain
+     * does. The default background drainer never relied on it.
      */
     override suspend fun putAll(docs: List<EventDoc>) {
         if (docs.none { it.kind in TRUST_KINDS }) return IngestStats.timed("write") { inner.putAll(docs) }
@@ -722,9 +727,10 @@ class TrustProjection(
      * signer the pass now names (the sync mirroring cards for a service first
      * named on the relay's socket). Their walk is queued exactly as a local
      * 10040 write queues one — through [ProjectionLedger.insuring], under
-     * [underTrustLock], which must hold BOTH writer locks: the ledger's stamps
-     * are only ordered under the writes mutex, and an inline settle drains
-     * under the gate. Checked even when the rebuild throws, against whatever
+     * [underTrustLock], which must hold the trust gate: the ledger's stamps are
+     * ordered under it ([ProjectionLedger]'s `invalidatedThrough`), and an
+     * inline settle drains under it. Not `writes`: this writes no event
+     * document, and holding it stalled every plain writer for nothing. Checked even when the rebuild throws, against whatever
      * pass is cached — a cold read may have built one — and the lock is
      * skipped when there is nothing to queue, so a quiet tick never waits
      * behind a drain.

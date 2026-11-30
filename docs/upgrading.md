@@ -9,22 +9,35 @@ since when, and what to compare against what.
 A kind-30382 card or a kind-10040 provider list now commits under the trust gate ALONE.
 It used to take the gate and then `writes`, and hold `writes` for its whole commit: the
 crash marker written ahead, the conditional card puts, one cell update per card, the marker
-cleared. A provider re-signing its cards (one GrapeRank assistant re-signs 150,000 every five
-minutes) therefore kept every kind-1, reaction and zap queued behind it. Now a plain write
-never waits for a card. Kinds 5 and 62 still take both, since they remove documents of any
-kind. `CardCommitLockTest` pins the plain writer going through while a card is parked
-mid-commit, and a second card and a kind 5 still waiting.
+cleared, so a plain insert waited for any card commit in flight. Now a plain write never
+waits for a card. The same goes for the other paths that write only trust kinds: the expiry
+sweep's and the reindex's trust passes and the provider refresher now take the gate alone.
+Kinds 5 and 62, filter deletes, mixed batches and transactions still take both, since they
+remove documents of any kind. `CardCommitLockTest` shows the wait gone in memory; how much
+of the production ingest stall under provider card bursts it accounts for was not measured,
+and the counters below are how to tell.
 
-What an operator sees:
+What to look at across the upgrade (expected, not yet measured):
 
-- `lock.ingest.hold` and `lock.ingest.wait` drop by the card commits' share. Those commits
-  now book their whole hold under `lock.ingest.trust.hold`, which used to read the gate held
-  while the card waited for `writes` and then committed. Compare `lock.ingest.trust.hold`
-  across the upgrade together with `lock.ingest.hold`, not on its own.
-- The lock panel's blocked-by split no longer shows plain writers queued behind "cell update
-  over N card(s)".
+- `lock.ingest.hold` and `lock.ingest.wait` should lose the card commits' share. Those
+  commits now book their whole hold under `lock.ingest.trust.hold`, which used to read the
+  gate held while the card waited for `writes` and then committed. Compare
+  `lock.ingest.trust.hold` together with `lock.ingest.hold`, not on its own.
+- The lock panel's blocked-by split should no longer show plain writers queued behind
+  "cell update over N card(s)".
+- `lock.sweep.hold` loses the expiry sweep's card batches, which now book under
+  `lock.sweep.trust.hold`; `lock.reindex.hold` likewise to `lock.reindex.trust.hold`, and
+  `lock.providers.*` is gone (the refresher books only `lock.providers.trust.*`).
 - Cards still queue behind the trust drain (a newly named service's walk, a repair). That
-  wait is `lock.ingest.trust.wait`, and now no plain writer shares it.
+  wait is `lock.ingest.trust.wait`, and no plain writer shares it.
+- New, and expected to be zero: two different events offered under one id at once, one a
+  card or list and one of another kind, get a transient `error: insert failed` for the
+  second (`ingest/CrossPathIds`). The store never checks that an id is its event's hash;
+  the cross-path race this guards was closed by the single lock before. On ids a relay has
+  verified it does not happen.
+- With the drain inline (`deferTrustProjection = false`, not the default), a plain write no
+  longer settles trust work a failed commit left queued; the next trust write, the
+  reconciler or a drain does.
 
 ## A write under the writer lock fails fast instead of waiting out a degraded engine (2026-11)
 

@@ -76,7 +76,7 @@ import kotlinx.coroutines.launch
 internal class ProviderRefresher(
     private val trust: TrustProjection,
     private val intervalMillis: Long,
-    /** Both writer locks, gate first — see [TrustProjection.refreshProviders]. */
+    /** The trust gate alone — see [TrustProjection.refreshProviders]. */
     private val underTrustLock: suspend (suspend () -> Unit) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

@@ -69,16 +69,19 @@ internal class WriteLocks {
      * A CARD OR A PROVIDER LIST takes this gate ALONE, never [writes]
      * (`NostrSemanticsStore.lockedForTrustRecords`): everything its commit can
      * conflict with holds the gate, and holding [writes] as well put every
-     * plain writer behind a provider's card burst.
+     * plain writer behind a provider's card commits. So do the other paths
+     * that write only trust kinds: the expiry sweep's and the reindex's trust
+     * passes, and the provider refresher.
      *
-     * LOCK ORDER, where both are needed (a kind 5 or 62, a sweep's trust pass):
+     * LOCK ORDER, where both are needed (a kind 5 or 62, a filter delete, a
+     * mixed batch, a transaction):
      * [trustGate] FIRST, then [writes] — never the reverse. The order was
      * writes-then-gate when the split shipped, and that leaked the drain's
      * stall back onto every plain writer: a card took [writes] and then waited
      * for the gate WHILE HOLDING IT, so for the length of a drain slice every
-     * kind-1 in the process queued behind the card. Gate first means a card
-     * waits for the drain holding nothing, and once it has the gate it takes
-     * [writes] for one short hold. The drain and the reconciler only ever
+     * kind-1 in the process queued behind the card. Gate first means a
+     * two-lock writer waits for the drain holding nothing, and once it has the
+     * gate it takes [writes] for one short hold. The drain and the reconciler only ever
      * hold the gate, so the pair cannot deadlock as long as every two-lock
      * path here goes through [gated].
      */
@@ -228,8 +231,7 @@ internal class WriteLocks {
         val SWEEP_TRUST = Stage("lock.sweep.trust", TRUST_GATE)
         val REINDEX_TRUST = Stage("lock.reindex.trust", TRUST_GATE)
 
-        /** The provider refresher queueing a walk for a service a foreign 10040 named — rare, and never on a quiet tick. */
-        val PROVIDERS = Stage("lock.providers", WRITE_LOCK)
+        /** The provider refresher queueing a walk for a service a foreign 10040 named — rare, and never on a quiet tick. Gate only. */
         val PROVIDERS_TRUST = Stage("lock.providers.trust", TRUST_GATE)
     }
 }
