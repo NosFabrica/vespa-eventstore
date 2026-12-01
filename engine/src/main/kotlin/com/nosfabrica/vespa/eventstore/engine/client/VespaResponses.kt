@@ -39,8 +39,21 @@ import kotlinx.serialization.json.JsonPrimitive
 internal const val EVENT_NAMESPACE = "event"
 internal const val EVENT_DOCTYPE = "event"
 
-/** Lenient decoder: responses carry documentid/sddocname and other fields we don't model. */
-internal val VESPA_JSON = Json { ignoreUnknownKeys = true }
+/**
+ * Lenient decoder: responses carry documentid/sddocname and other fields we don't model.
+ *
+ * It also ACCEPTS NON-FINITE NUMBERS. Vespa writes a relevance it could not score as the string
+ * `"-Infinity"`, and kotlinx refuses one by default, which failed the WHOLE answer: seen on a
+ * gated, created_at-ordered id page (`recency_gated_exact`, 20,064 hits asked) where 11 hits past
+ * index 19,755 carried it, every one of them a member the same reader's list read serves. A
+ * recency read never reads the score, and the ranked paths already drop a non-finite one after
+ * decoding (`scoredProfiles`), so accepting it changes no answer that decoded before.
+ */
+internal val VESPA_JSON =
+    Json {
+        ignoreUnknownKeys = true
+        allowSpecialFloatingPointValues = true
+    }
 
 /** Newest first (`created_at` desc, id asc tiebreak) over raw summaries — the client applies the id tiebreak, not the engine. */
 internal val SUMMARY_NEWEST_FIRST: Comparator<VespaSummary> =
