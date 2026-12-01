@@ -284,6 +284,23 @@ class FastSearchDecoderTest {
         }
     }
 
+    /**
+     * Vespa writes a relevance it could not score as the STRING `"-Infinity"`: seen on the
+     * recency_gated_exact profile, on hits past index 19,755 of a 20,064-hit walk page. The strict
+     * decoder threw on it and failed the whole read.
+     */
+    @Test
+    fun `a non-finite relevance decodes`() {
+        val text = """{"root":{"id":"toplevel","relevance":1.0,"fields":{"totalCount":1},"coverage":{"coverage":100,"documents":1,"full":true,"nodes":1,"results":1,"resultsFull":1},"children":[{"id":"index:x/0/1","relevance":"-Infinity","fields":{"id":"${"a".repeat(64)}","created_at":1700000000}}]}}"""
+        assertEquals(
+            Double.NEGATIVE_INFINITY,
+            kotlinx(text)
+                .root.children
+                .single()
+                .relevance,
+        )
+    }
+
     /** kotlinx keeps a raw control character inside a string (it is not JSON, but it reads it); so does the hand decoder. */
     @Test
     fun `a raw control character is kept, as kotlinx keeps it`() {

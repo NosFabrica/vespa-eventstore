@@ -130,6 +130,18 @@ interface EventIndex : AutoCloseable {
      */
     suspend fun searchRanked(query: EventQuery): List<Ranked<EventDoc>> = search(query).map { Ranked(it, null) }
 
+    /**
+     * [queries]' union served the way the list read serves it — deduplicated by id, in NIP-01
+     * order (`created_at desc, id asc`) — but handed to [onEach] AS IT IS READ, instead of as one
+     * list at the end. Only for termless recency reads, every one of them, with a limit; false,
+     * having handed nothing, for anything else, and the caller then reads the ordinary way. This
+     * default never streams: the in-memory reference answers every read at once.
+     */
+    suspend fun rawStream(
+        queries: List<EventQuery>,
+        onEach: (RawEvent) -> Unit,
+    ): Boolean = false
+
     /** [rawSearch] with the scores [searchRanked] carries — the same merge, on the raw read path. */
     suspend fun rawSearchRanked(query: EventQuery): List<Ranked<RawEvent>> = rawSearch(query).map { Ranked(it, null) }
 

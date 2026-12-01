@@ -60,11 +60,15 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
@@ -201,6 +205,11 @@ class VespaEventIndex(
      * parks it for a while ([SchemaFallbacks.leanChainAvailable]).
      */
     private val leanChain: Boolean = tuning.leanChainOrEnv(),
+    /**
+     * Whether a termless recency REQ is handed on as it is read ([rawStream]) rather than as one
+     * list at the end; `VESPA_STREAM_READS=0` turns it off.
+     */
+    private val streamReads: Boolean = tuning.streamReadsOrEnv(),
     /**
      * Whether [RecencyStrategy.SPECULATIVE] starts a read where the last read
      * of its shape found its page ([RecencyWindowMemory]); `VESPA_RECENCY_MEMORY=0`
@@ -958,6 +967,184 @@ class VespaEventIndex(
         return fallbacks.withNearFallback(query) { qn ->
             fallbacks.withProfileFallback(planner.plan(fallbacks.demoteGated(qn))) { q ->
                 recallSummaries(q).mapNotNull { it.toDoc() }
+            }
+        }
+    }
+
+    /**
+     * A termless recency REQ handed on AS IT IS READ: the rows the list read ([rawSearch], merged
+     * the way `PageAssembly` merges a termless multi-filter read — the union, deduplicated by id,
+     * `created_at desc, id asc`) in the same order, each passed to [onEach] once its page is in
+     * hand, instead of one list after the last. A 100,000-row page was silent until its end: its
+     * first row reached a client 17–33 s after the REQ on search.brainstorm.world (two runs),
+     * past `amy`'s 8 s idle timeout every time.
+     *
+     * One query streams straight through ([streamOne]). Several stream side by side into bounded
+     * lanes ([STREAM_LANE] rows each, so a fast filter waits rather than queueing its whole
+     * answer) and are merged as they fill: the next row out is the newest lane head, and an event
+     * two filters both serve sits at the head of both at once, so it leaves once and both move on.
+     * Every lane's head read and hydration share ONE permit pool of [QUERY_FANOUT], the bound the
+     * list read puts on a REQ's fan-out; with a pool per lane, a 20-filter REQ could have ~100
+     * queries in flight at once (not measured). The walks' own id pages are outside the pool, one
+     * at a time per lane, so N streaming filters have up to N + [QUERY_FANOUT] queries in flight.
+     * A walk cannot take a permit for its whole run: a lane holding one while blocked on its full
+     * channel would starve the lane the merge is waiting on.
+     *
+     * False, having handed nothing, when streaming is off or ANY query cannot stream
+     * ([streamable]); the caller then reads the whole REQ the ordinary way. What changes for a
+     * caller is only WHEN rows arrive, and one consequence of it: an engine error mid-page now
+     * reaches it after some rows rather than before any.
+     */
+    override suspend fun rawStream(
+        queries: List<EventQuery>,
+        onEach: (RawEvent) -> Unit,
+    ): Boolean {
+        if (!streamReads || queries.isEmpty() || queries.any { !streamable(it) }) return false
+        val permits = Semaphore(QUERY_FANOUT)
+        if (queries.size == 1) {
+            // Checked per row: a subscription the client closed stops here, not a page later.
+            streamOne(queries[0], permits) {
+                currentCoroutineContext().ensureActive()
+                onEach(it)
+            }
+            return true
+        }
+        coroutineScope {
+            val lanes =
+                queries.indices.map { i ->
+                    val lane = Channel<RawEvent>(capacity = STREAM_LANE)
+                    launch {
+                        try {
+                            streamOne(queries[i], permits) { lane.send(it) }
+                            lane.close()
+                        } catch (e: Throwable) {
+                            // Closed WITH the failure, so the merge reads it as one: closed without
+                            // a cause, the lane looked finished and the merge went on handing out
+                            // the other lanes' buffered rows with this lane's missing from them.
+                            lane.close(e)
+                            throw e
+                        }
+                    }
+                    lane
+                }
+
+            suspend fun next(i: Int): RawEvent? {
+                val r = lanes[i].receiveCatching()
+                r.exceptionOrNull()?.let { throw it }
+                return r.getOrNull()
+            }
+            val heads = arrayOfNulls<RawEvent>(lanes.size)
+            for (i in lanes.indices) heads[i] = next(i)
+            // The id check at the heads is what dedups a well-ordered merge; the set is for a lane a
+            // concurrent write put out of order, where the heads never meet. The list read held
+            // every row of the page anyway.
+            val sent = HashSet<String>()
+            while (true) {
+                var best = -1
+                for (i in heads.indices) {
+                    val head = heads[i] ?: continue
+                    if (best < 0 || RAW_NEWEST_FIRST.compare(head, heads[best]!!) < 0) best = i
+                }
+                if (best < 0) break
+                val out = heads[best]!!
+                for (i in heads.indices) {
+                    if (heads[i]?.id == out.id) heads[i] = next(i)
+                }
+                currentCoroutineContext().ensureActive()
+                if (sent.add(out.id)) onEach(out)
+            }
+        }
+        return true
+    }
+
+    /**
+     * Whether [query] can stream, which it cannot with no limit, an id lookup,
+     * a ranked or searching read. A signed-in read (the connection's lens or an `observer:` token)
+     * is the recency-gated profile: still created_at-ordered, and the walk gates its id queries
+     * as the recall does ([EventYql.walksInOrder], [EventYql.buildIdTime]). A schema without the
+     * gated profile serves it demoted, as [rawSearch] does.
+     */
+    private fun streamable(query: EventQuery): Boolean {
+        if (query.limit == null || !fallbacks.idTimeSummaryAvailable) return false
+        val q = fallbacks.demoteGated(query)
+        return !q.isPureIdLookup() && q.isRecencyOrdered() && EventYql.walksInOrder(q)
+    }
+
+    /**
+     * One recency read handed to [emit] in NIP-01 order, in two parts.
+     *
+     * THE HEAD is the ordinary read ([rawSearch]) for the first [STREAM_HEAD] rows: its
+     * match-phase profiles and learned windows stop the engine once it has the newest few, where
+     * the exact walk matches (and gates) the whole set below its cursor to find them. A read that
+     * fits in the head is simply that read, so a small REQ costs what it cost before.
+     *
+     * THE TAIL is the cursor walk ([visitIdsByCursor]) from the head's last second, each page of
+     * ids hydrated while the walk reads the next. The head may have ended inside that second, and
+     * the walk restarts it, so the walk is asked for the members the head sent too and skips them
+     * (NIP-01 puts a second's lowest ids first, and both reads serve exactly those). Its FIRST
+     * SLICE is sized from the head's own density to hold about [STREAM_FIRST_SLICE] rows: left to
+     * itself the walk asks its first page open at the bottom (and a tail within one page as one
+     * open query), which matched, gated and sorted everything below the cursor — more than the
+     * head saved on a mid-size signed-in read — and a whole-page first slice arrived as one 20k-id
+     * answer that hydration then waited on.
+     */
+    private suspend fun streamOne(
+        query: EventQuery,
+        permits: Semaphore,
+        emit: suspend (RawEvent) -> Unit,
+    ) {
+        val limit = checkNotNull(query.limit)
+        val head = permits.withPermit { rawSearch(query.copy(limit = minOf(limit, STREAM_HEAD))) }
+        for (raw in head) emit(raw)
+        if (limit <= STREAM_HEAD || head.isEmpty()) return
+        val boundary = head.last().createdAt
+        val sentAtBoundary = head.filter { it.createdAt == boundary }.mapTo(HashSet()) { it.id }
+        val owed = limit - head.size + sentAtBoundary.size
+        if (head.size < STREAM_HEAD) {
+            // A SHORT HEAD IS NOT AN EXHAUSTED READ. It counts hydrated rows, and hydration drops an
+            // id replaced or deleted since the id read (or left out of a partial answer), so
+            // stopping here served 1,999 rows of a 100,000-card page a provider was republishing.
+            // The rest is one ordinary read below the head, which on a read that really has run
+            // out answers only the head's own boundary members.
+            for (raw in permits.withPermit { rawSearch(query.copy(until = boundary, limit = owed)) }) {
+                if (raw.createdAt != boundary || raw.id !in sentAtBoundary) emit(raw)
+            }
+            return
+        }
+        // Demoted only now: the head may have found the gated profiles missing, and a walk built
+        // before it would still ask for them.
+        val walk = fallbacks.demoteGated(query)
+        val headSpan = maxOf(1L, head.first().createdAt - boundary)
+        val sliceRows = minOf(owed, idPageSize, STREAM_FIRST_SLICE).toLong()
+        val firstSlice = maxOf(1L, (sliceRows * headSpan + head.size - 1) / head.size)
+        coroutineScope {
+            val pages = Channel<List<DocRef>>(capacity = 2)
+            launch {
+                try {
+                    var budget = owed
+                    visitIdsByCursor(walk.copy(until = boundary, limit = null), withDTag = false, remaining = { budget }, startSpan = firstSlice, learns = false) { page ->
+                        // The budget rule [visitIds] applies to a limited walk: NIP-01 order within
+                        // the page, then the newest the read still owes.
+                        val take = page.sortedWith(DOCREF_NEWEST_FIRST).take(budget)
+                        budget -= take.size
+                        val fresh = if (sentAtBoundary.isEmpty()) take else take.filter { it.createdAt != boundary || it.id !in sentAtBoundary }
+                        if (fresh.isNotEmpty()) pages.send(fresh)
+                        budget > 0
+                    }
+                } finally {
+                    pages.close()
+                }
+            }
+            for (page in pages) {
+                // Every chunk of the page in flight at once under the shared permits, each handed
+                // on the moment it and every chunk before it are back.
+                val chunks =
+                    page.chunked(HYDRATE_CHUNK).map { refs ->
+                        async { permits.withPermit { hydrate(refs.map { VespaSummary(id = it.id, createdAt = it.createdAt) }, walk.acceptsPartial) } }
+                    }
+                for (chunk in chunks) {
+                    for (doc in chunk.await()) emit(doc.toRaw() ?: continue)
+                }
             }
         }
     }
@@ -2341,6 +2528,12 @@ class VespaEventIndex(
          * into: asked open, it would match the whole rest of the window again.
          */
         startSpan: Long? = null,
+        /**
+         * Whether this walk teaches [walkMemory] its page widths. A streamed REQ's tail does not:
+         * it sizes its own first slice and never reads the memory back, and its shapes would
+         * crowd the snapshot walks' out of the LRU.
+         */
+        learns: Boolean = true,
         onPage: suspend (List<DocRef>) -> Boolean,
     ) {
         var until: Long? = query.until
@@ -2402,7 +2595,7 @@ class VespaEventIndex(
         val now = query.nowSecs ?: (System.currentTimeMillis() / 1000)
         val anchor = query.until ?: now
         // Keyed once for the walk: every page re-learns the same shape.
-        val walkShape = walkMemory?.let { RecencyWindowMemory.shapeOf(query, anchor, now) }
+        val walkShape = walkMemory?.takeIf { learns }?.let { RecencyWindowMemory.shapeOf(query, anchor, now) }
         var span: Long? = startSpan ?: walkShape?.let { recalledSpan(it, pageSize) }
         while (true) {
             val top = until ?: now
@@ -2501,7 +2694,7 @@ class VespaEventIndex(
                     // is unbounded at the top — and this corpus holds events
                     // dated past the clock (staging carries notes stamped 2100).
                     // Copying the ceiling in would silently drop every one.
-                    visitIdsByCursor(query.copy(since = mid + 1, until = until), withDTag, remaining, narrowings, onPage = half)
+                    visitIdsByCursor(query.copy(since = mid + 1, until = until), withDTag, remaining, narrowings, learns = learns, onPage = half)
                     // The WINDOW's own `since`, never `floor`: for a window
                     // open at the bottom, `floor` is the epoch, and a bound of
                     // 0 silently dropped every event dated before 1970 from
@@ -2516,6 +2709,7 @@ class VespaEventIndex(
                             remaining,
                             narrowings,
                             startSpan = if (last) null else maxOf(1L, ceiling - mid),
+                            learns = learns,
                             onPage = half,
                         )
                     }
@@ -3957,6 +4151,33 @@ class VespaEventIndex(
 
         /** Ids per hydration query (see [hydrate]): one query up to the match-phase band's width. */
         const val HYDRATE_CHUNK = 2_000
+
+        /**
+         * The rows of a streamed read ([rawStream]) served by the ordinary read before the walk
+         * takes over. Measured on one local 4.16M-document store holding one provider's 157,632
+         * cards, medians of 10 REQs per cell: with a 500-row head, 1,000–2,000-row reads finished
+         * in 130–200 ms against 90–110 for the list read (their tail paid the walk); with this
+         * head, in 80–110 ms against 115–150 for the list read in the same session. The price is
+         * the first row: 80–125 ms instead of 45–60.
+         */
+        const val STREAM_HEAD = 2_000
+
+        /**
+         * The rows the tail's first walk slice is sized to hold ([streamOne]). Same store and
+         * sample: 2,000 finished a signed-in 5,000-row read in 515 ms, 4,000 in 325, 8,000 in 320,
+         * and 8,000 was the best of the three at 100,000 rows (1,790 ms signed in, 1,735 not).
+         */
+        const val STREAM_FIRST_SLICE = 8_000
+
+        /** The rows one filter of a streamed multi-filter read may run ahead of the merge. */
+        const val STREAM_LANE = 4_096
+
+        /** NIP-01 serving order over raw rows, `created_at desc, id asc`, without boxing a Long per compare. */
+        val RAW_NEWEST_FIRST: Comparator<RawEvent> =
+            Comparator { a, b ->
+                val byTime = b.createdAt.compareTo(a.createdAt)
+                if (byTime != 0) byTime else a.id.compareTo(b.id)
+            }
 
         /** The [IngestStats] stage every [RecencyStrategy.SPECULATIVE] read books under; see [outcome]. */
         const val SPECULATIVE_STAGE = "recency.speculative"

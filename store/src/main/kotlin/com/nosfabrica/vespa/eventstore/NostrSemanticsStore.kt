@@ -948,6 +948,12 @@ class NostrSemanticsStore(
      * straight to the wire re-serializes each event anyway (see
      * [EventIndex.rawSearch]). Same recall, expiry, dedup, and ordering as
      * [query]; only the projection differs.
+     *
+     * STREAMED where the engine can ([EventIndex.rawStream]): a REQ of termless recency reads is
+     * handed to [onEach] as it is read instead of as one list after [PageAssembly.serve]. Nothing
+     * that pipeline does applies to such a read — no expansion and no rerank without terms, no
+     * kind narrowing without an expansion, no per-author cap on an unranked page — so the rows and
+     * their order are the list's. Any other REQ, or an engine that declines, takes the list.
      */
     override suspend fun rawQuery(
         filters: List<Filter>,
@@ -958,9 +964,10 @@ class NostrSemanticsStore(
                 val observer = connectionObserver()
                 val cutoff = nowSecs()
                 val queries = lensedRanked(filters.mapNotNull { it.toExpiryQuery(cutoff, observer) })
-                pages.serve(queries, filters, rawPage)
+                if (queries.isNotEmpty() && index.rawStream(queries.map { served(it) }, onEach)) null else pages.serve(queries, filters, rawPage)
             }
-        rows.forEach(onEach)
+        rows?.forEach(onEach)
+        Unit
     }
 
     /**

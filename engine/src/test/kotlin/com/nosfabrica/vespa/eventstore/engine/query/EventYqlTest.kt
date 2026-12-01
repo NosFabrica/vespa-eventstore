@@ -367,6 +367,18 @@ class EventYqlTest {
     }
 
     /**
+     * A WALK'S ID QUERY KEEPS THE READ'S PARTIAL ALLOWANCE. A streamed read walks its tail with
+     * these queries; one built without the allowance refused, mid-page, an answer the same read
+     * accepts through the list path. A snapshot never sets it, so it stays strict.
+     */
+    @Test
+    fun `buildIdTime carries acceptsPartial`() {
+        val q = EventQuery(kinds = listOf(30382), authors = listOf("c".repeat(64)))
+        assertTrue(assertNotNull(EventYql.buildIdTime(q.copy(acceptsPartial = true))).acceptsPartial)
+        assertFalse(assertNotNull(EventYql.buildIdTime(q)).acceptsPartial)
+    }
+
+    /**
      * WHO IS GATED — one rule, read by the page, the walk, the snapshot and a
      * relay's live gate alike, so the four cannot disagree about an author.
      */
