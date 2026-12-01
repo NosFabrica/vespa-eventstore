@@ -1654,6 +1654,123 @@ class VespaEventIndexTest {
             }
         }
 
+    /** A document as a client sees it: every field the wire carries, so an id-only stub (no pubkey) cannot pass. */
+    private fun EventDoc.wire() = listOf(id, pubkey, createdAt, kind, tags, content, sig)
+
+    /**
+     * AN ID-FIRST PAGE'S EXACT RERUN READS ITS DOCUMENTS. The rerun is the page (the window the
+     * first answer proved), so reading ids there and then hydrating them by id was one round trip
+     * more than the answer needs: on a provider's cards, one of three sequential queries before a
+     * streamed REQ's first row. The first answer still asks for ids alone (it may be cut), and
+     * nothing is hydrated after the rerun. Gated reads rerun on the exact gated profile the same
+     * way, and the default speculative strategy as the match-phase one.
+     *
+     * Verified to fail with recallRoot's rerun built ids-only (the rerun asked `idtime`, and one
+     * hydration followed).
+     */
+    @Test
+    fun `an id-first page rerun exact reads its documents in the rerun, not in a hydration`() =
+        runBlocking {
+            IngestStats.reset()
+            val author = "a4".repeat(32)
+            // Three to a second, so the first answer (20 and its slack) is FULL and its 20th hit
+            // is seconds newer than its oldest: the rerun ends inside its slack, uncut.
+            seedBulk((1..200).map { doc(kind = 1, pubkey = author, at = 1_700_000_000L + it / 3) })
+            // Anchored where the data ends, as a live store's reads are, so the speculative
+            // strategy's first window holds the page rather than walking empty ones down to it.
+            val plain = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 20, nowSecs = 1_700_000_067L)
+            var reruns = 0L
+            for (strategy in listOf(RecencyStrategy.MATCH_PHASE, RecencyStrategy.SPECULATIVE)) {
+                val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = strategy, idFirstMaxDirectHits = 0)
+                mock.matchPhaseUnderdeliver = 10_000 // a FULL degraded page...
+                mock.matchPhaseNodes = 2 // ...that two nodes prove nothing about
+                try {
+                    for (q in listOf(plain, gated(plain))) {
+                        val before = mock.searchRequests.size
+                        assertEquals(reference.search(plain).map { it.wire() }, idFirst.search(q).map { it.wire() }, "$strategy $q")
+                        val sent = mock.searchRequests.drop(before)
+                        val exactProfile = if (q.ranking == EventYql.RANK_RECENCY_GATED) EventYql.RANK_RECENCY_GATED_EXACT else EventYql.RANK_UNRANKED
+                        val (rerun, first) = sent.pageQueries().partition { it["ranking"] == exactProfile }
+                        assertTrue(first.isNotEmpty() && first.all { it.isIdTime() }, "$strategy: the first answer still asks ids: $sent")
+                        assertEquals(1, rerun.size, "$strategy: one exact rerun: $sent")
+                        assertFalse(rerun.single().isIdTime(), "$strategy: the rerun asks for documents: $sent")
+                        assertEquals(0, sent.count { it.isHydrate() }, "$strategy: and nothing is hydrated after it: $sent")
+                        reruns++
+                    }
+                } finally {
+                    mock.matchPhaseUnderdeliver = 0
+                    mock.matchPhaseNodes = 1
+                    idFirst.close()
+                }
+            }
+            assertEquals(reruns, IngestStats.snapshot()[VespaEventIndex.RERUN_DOCUMENTS_STAGE]?.calls, "booked once per rerun")
+            IngestStats.reset()
+        }
+
+    /**
+     * NOT WHERE THE PAGE WILL BE CUT. A provider puts thousands of cards on one second; a page
+     * that ends inside such a second is completed by a `[T,T]` read of ids, and the rerun's
+     * documents at T would be thrown away and read again by id. The first answer shows it: its
+     * limit-th hit is already in its oldest second. That rerun stays ids, and the page is the same.
+     *
+     * Verified to fail with the boundary check removed (the rerun asked for documents, and the
+     * tie read's members were hydrated after it anyway).
+     */
+    @Test
+    fun `an id-first page cut inside its boundary second keeps its rerun ids`() =
+        runBlocking {
+            val author = "a6".repeat(32)
+            seedBulk((1..100).map { doc(kind = 1, pubkey = author, at = 1_700_000_000L) } + (1..5).map { doc(kind = 1, pubkey = author, at = 1_700_000_100L + it) })
+            val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.MATCH_PHASE, idFirstMaxDirectHits = 0)
+            mock.matchPhaseUnderdeliver = 10_000
+            mock.matchPhaseNodes = 2
+            mock.scrambleTieOrder = true
+            try {
+                val q = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 20)
+                val before = mock.searchRequests.size
+                assertEquals(reference.search(q).map { it.wire() }, idFirst.search(q).map { it.wire() })
+                val sent = mock.searchRequests.drop(before)
+                val reruns = sent.pageQueries().filter { it["ranking"] == EventYql.RANK_UNRANKED && "created_at >=" in it.getValue("yql") && "created_at <=" !in it.getValue("yql") }
+                assertTrue(reruns.isNotEmpty() && reruns.all { it.isIdTime() }, "the rerun of a page cut in its boundary second asks ids: $sent")
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseNodes = 1
+                mock.scrambleTieOrder = false
+                idFirst.close()
+            }
+        }
+
+    /**
+     * A PAGED READ KEEPS ITS RERUNS IDS. Past one match-phase band the read pages ([pagedRecency]
+     * in VespaEventIndex), its bands in sequence and their documents hydrated together,
+     * concurrently, at the end; documents in each band's rerun would move that transfer into the
+     * sequence. So the documents rerun is a one-band read's alone. Two guards hold it: the
+     * one-band check, and the boundary rule (a paged read's limit-th hit lies past any one band's
+     * page); this fails only with both removed.
+     */
+    @Test
+    fun `a paged id-first read keeps its reruns ids and hydrates at the end`() =
+        runBlocking {
+            val author = "a5".repeat(32)
+            seedBulk((1..EventYql.MATCH_PHASE_BAND + 700).map { doc(kind = 1, pubkey = author, at = 1_700_000_000L + it / 3) })
+            val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.MATCH_PHASE, idFirstMaxDirectHits = 0)
+            mock.matchPhaseUnderdeliver = 100_000
+            mock.matchPhaseNodes = 2
+            try {
+                val q = EventQuery(kinds = listOf(1), authors = listOf(author), limit = EventYql.MATCH_PHASE_BAND + 500)
+                val before = mock.searchRequests.size
+                assertEquals(reference.search(q).map { it.id }, idFirst.search(q).map { it.id })
+                val sent = mock.searchRequests.drop(before)
+                val reruns = sent.pageQueries().filter { it["ranking"] == EventYql.RANK_UNRANKED && "created_at >=" in it.getValue("yql") }
+                assertTrue(reruns.isNotEmpty() && reruns.all { it.isIdTime() }, "a paged read's reruns ask ids: $sent")
+                assertTrue(sent.any { it.isHydrate() }, "and its page is hydrated: $sent")
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseNodes = 1
+                idFirst.close()
+            }
+        }
+
     /**
      * The observer gate's hot path ("kind 1, limit 50, authenticated") rides
      * the recency_gated match-phase profile, and its under-delivery must be
@@ -4861,6 +4978,8 @@ class VespaEventIndexTest {
                         val sent = mock.searchRequests.drop(before)
                         assertTrue(sent.any { it["ranking"] == EventYql.RANK_RECENCY_GATED_EXACT }, "$name: the short gated page was rerun on the exact gated profile: $sent")
                         if (name == "default" || name == "direct") assertTrue(sent.none { it.isIdTime() || it.isHydrate() }, "$name: the gated small page went direct, rerun included: $sent")
+                        // A SHORT page's rerun proves nothing about where it ends, so it stays ids
+                        // even where a full one reads documents (ExactRerunDocuments).
                         if (name == "id-first") assertTrue(sent.pageQueries().all { it.isIdTime() }, "$name: $sent")
                     }
                 } finally {

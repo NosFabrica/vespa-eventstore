@@ -1229,7 +1229,17 @@ class VespaEventIndex(
         IngestStats.tick(FETCH_IDFIRST_STAGE)
         val page =
             try {
-                recallPage(q, planned, idOnly = true, start = start)
+                // ONE BAND ONLY: a read past [EventYql.MATCH_PHASE_BAND] is paged ([pagedRecency]),
+                // its bands read in sequence and hydrated together, concurrently, at the end.
+                // Documents in each band's rerun would move that transfer into the sequence. And
+                // not a shape whose pages were cut before: its boundary second is read whole by
+                // id, and the rerun's documents at it would be thrown away ([ReadStart.cutBefore]).
+                val limit = checkNotNull(q.limit)
+                if (limit <= EventYql.MATCH_PHASE_BAND && start?.cutBefore != true) {
+                    withContext(ExactRerunDocuments(RERUN_DOCUMENTS_MAX_HITS, limit)) { recallPage(q, planned, idOnly = true, start = start) }
+                } else {
+                    recallPage(q, planned, idOnly = true, start = start)
+                }
             } catch (e: IllegalArgumentException) {
                 if (!fallbacks.isMissingIdTimeSummary(e)) throw e
                 fallbacks.markIdTimeSummaryMissing()
@@ -1237,7 +1247,35 @@ class VespaEventIndex(
                 // same start serves the document read.
                 return recallPage(q, planned, idOnly = false, start = start)
             }
-        return hydrate(page, q.acceptsPartial)
+        // A page whose exact rerun read documents ([ExactRerunDocuments]) is whole but for
+        // its tie reads' members; every other page is ids, and this hydrates it all.
+        return completeDocuments(page, q.acceptsPartial)
+    }
+
+    /**
+     * Marks an ID-FIRST read ([recallSummaries]) whose match-phase page, if [recallRoot] must
+     * rerun it exact, may have that rerun ask for DOCUMENTS when it asks for at most [maxHits].
+     *
+     * The rerun is the page: it asks for exactly the window the first answer proved, so the
+     * documents it brings are the ones the hydration would have read by id next. Reading them in
+     * the rerun takes that hydration's round trip off the read, which on a provider's cards was
+     * one of three sequential queries before a streamed REQ's first row (a tied boundary second
+     * reruns every such page). Only a read of one match-phase band takes it: a paged read keeps
+     * its bands' reruns ids and hydrates them together. Past [maxHits] the rerun stays ids too.
+     *
+     * NOT WHERE THE PAGE WILL BE CUT. A page whose boundary second holds more members than its
+     * slack carries is completed by a `[T,T]` tie read of ids, and its documents at T are then
+     * thrown away and hydrated by id regardless: the documents rerun would cost a page of
+     * document reads and save nothing. [recallRoot] reads that off the first answer: a FULL
+     * first page whose [limit]-th hit is already in its oldest second is a page whose rerun ends
+     * in that second (the exact answer only adds newer members, which move the boundary later).
+     */
+    private class ExactRerunDocuments(
+        val maxHits: Int,
+        /** The read's own limit, without the tie slack its page queries add. */
+        val limit: Int,
+    ) : AbstractCoroutineContextElement(ExactRerunDocuments) {
+        companion object Key : CoroutineContext.Key<ExactRerunDocuments>
     }
 
     /**
@@ -1451,7 +1489,8 @@ class VespaEventIndex(
      * 3 ms from the attribute-only summary and ~40–50 ms as documents, and under
      * load those reads were ~97% of the slowest 1% of REQs. Resolving from
      * attributes makes the overfetch, the tie window and every speculative
-     * attempt memory-only; the document store is read exactly `limit` times.
+     * attempt memory-only; the document store is read exactly `limit` times (`limit` and the
+     * tie slack where a one-band page's exact rerun reads documents: [ExactRerunDocuments]).
      *
      * The price is one more round trip — the same trade the existence check
      * made (EventIndex.existingIds). A document deleted between the two queries
@@ -1502,7 +1541,8 @@ class VespaEventIndex(
      * with [idOnly] — as (id, created_at) summaries off the attribute-only
      * `idtime` summary rather than documents. Every path under it (the
      * speculative attempts, the band paging, the tie windows, the match-phase
-     * rerun) threads [idOnly] through, so nothing below reads a document.
+     * rerun) threads [idOnly] through, so nothing below reads a document, but for
+     * the exact rerun of a one-band id-first page, which IS the page ([ExactRerunDocuments]).
      */
     private suspend fun recallPage(
         q: EventQuery,
@@ -2118,10 +2158,13 @@ class VespaEventIndex(
     private suspend fun recallRoot(
         q: EventQuery,
         // Project every query this issues — the recall AND its exact rerun — to
-        // (id, created_at) off the attribute-only summary; see [recallPage].
+        // (id, created_at) off the attribute-only summary; see [recallPage]. The rerun
+        // reads documents instead under [ExactRerunDocuments].
         idOnly: Boolean = false,
     ): SearchRoot? {
-        fun shaped(vq: VespaQuery): VespaQuery = (if (recencyStrategy == RecencyStrategy.FULL_SCAN) vq.withoutSortDegrader() else vq).let { if (idOnly) EventYql.idTimeOnly(it) else it }
+        fun withoutSortDegraderIfScanning(vq: VespaQuery): VespaQuery = if (recencyStrategy == RecencyStrategy.FULL_SCAN) vq.withoutSortDegrader() else vq
+
+        fun shaped(vq: VespaQuery): VespaQuery = withoutSortDegraderIfScanning(vq).let { if (idOnly) EventYql.idTimeOnly(it) else it }
         val vq = EventYql.build(q)?.let(::shaped) ?: return null
         val root = searchRoot(vq, hits = hitsFor(q))
         val matchPhased = vq.ranking == EventYql.RANK_RECENCY || vq.ranking == EventYql.RANK_RECENCY_GATED
@@ -2165,7 +2208,19 @@ class VespaEventIndex(
                             exact
                         }
                     }
-                val rerunVq = EventYql.build(rerun)?.let(::shaped) ?: return root
+                // An id-first page the rerun can carry whole reads its documents here
+                // ([ExactRerunDocuments]); [completeDocuments] then hydrates only its tie reads.
+                // Only a FULL first page bounds the rerun, and only one whose limit-th hit is
+                // newer than its oldest second ends the rerun short of a cut.
+                val documents =
+                    idOnly &&
+                        currentCoroutineContext()[ExactRerunDocuments]?.let { asked ->
+                            val full = root.children.size >= (q.limit ?: 0) && oldest != null
+                            val boundary = timestamps.sortedDescending().getOrNull(asked.limit - 1)
+                            hitsFor(q) <= asked.maxHits && full && boundary != null && boundary > checkNotNull(oldest)
+                        } == true
+                val rerunVq = EventYql.build(rerun)?.let { if (documents) withoutSortDegraderIfScanning(it) else shaped(it) } ?: return root
+                if (documents) IngestStats.tick(RERUN_DOCUMENTS_STAGE)
                 return searchRoot(rerunVq, hits = hitsFor(q))
             }
         }
@@ -4151,6 +4206,18 @@ class VespaEventIndex(
 
         /** Ids per hydration query (see [hydrate]): one query up to the match-phase band's width. */
         const val HYDRATE_CHUNK = 2_000
+
+        /**
+         * The most hits an id-first read's exact rerun may ask for as documents
+         * ([ExactRerunDocuments]): one [HYDRATE_CHUNK] and a quarter. At the defaults it never
+         * binds: a one-band read asks at most the band (2,000) and [TieSlackMemory.MAX_LEARNED_SLACK]
+         * (180). It does once an operator widens the band (`VESPA_MATCH_PHASE_MAX_HITS` past about
+         * 23,000), and keeps any rerun past it ids, hydrated in chunks.
+         */
+        const val RERUN_DOCUMENTS_MAX_HITS = HYDRATE_CHUNK + HYDRATE_CHUNK / 4
+
+        /** Booked once per exact rerun that read documents instead of ids ([ExactRerunDocuments]). */
+        const val RERUN_DOCUMENTS_STAGE = "recency.fetch.rerun"
 
         /**
          * The rows of a streamed read ([rawStream]) served by the ordinary read before the walk

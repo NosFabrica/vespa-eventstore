@@ -4,6 +4,29 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## An id-first page's exact rerun reads its documents (2026-12)
+
+A recency read of more than 200 rows reads ids first and their documents after
+(`VespaEventIndex.hydrate`). When its first, match-phase answer must be rerun exact (a
+degraded page on more than one content node, or one whose boundary second is tied, which
+every provider's cards are), that rerun now asks for the documents itself, and nothing is
+hydrated after it. That takes one query off such a read. It applies to a one-band read
+(limit up to 2,000), when the rerun asks for at most 2,500 hits, and when its first answer
+was full and the page will not end inside its boundary second. A paged read, a short first
+answer, and a page that ends inside a crowded second keep ids and hydrate as before. A
+streamed REQ's 2,000-row head is the read this was for: three sequential queries before
+its first row become two.
+
+What to look at:
+
+- `recency.fetch.rerun` (new) counts reruns that read documents. Hydration (`id in (…)`)
+  queries drop by the same count, and their document-summary time moves onto the rerun's
+  `unranked` / `recency_gated_exact` query in the cost ledger.
+- Such a rerun returns its tie slack as documents too: up to 180 more documents than the
+  hydration read (on a 2,000-row page, up to 9% more document reads in that query).
+- Measured locally, not on a deployment: one Vespa node, a 4.3M-event corpus, 50 ms added
+  to every Vespa query to stand in for a cluster's round trip. See the PR for the numbers.
+
 ## A termless recency REQ streams its rows as it reads them (2026-12)
 
 A REQ filter with a `limit`, no search terms and created_at order (the plain read and the
