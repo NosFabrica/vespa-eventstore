@@ -20,13 +20,17 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.metrics
 
+import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
+import com.vitorpamplona.quartz.nip01Core.store.RawEvent
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -149,5 +153,59 @@ class LoadSketchTest {
             // owner to charge and must not invent one.
             assertTrue(ledger.snapshot().topObservers.isEmpty())
             assertTrue(ledger.snapshot().topTerms.isEmpty())
+        }
+
+    /** An engine that streams: [streams] says whether it takes the read, [failAfter] throws after that many rows. */
+    private class Streaming(
+        private val streams: Boolean,
+        private val failAfter: Int? = null,
+        private val inner: InMemoryEventIndex = InMemoryEventIndex(),
+    ) : EventIndex by inner {
+        override suspend fun rawStream(
+            queries: List<EventQuery>,
+            onEach: (RawEvent) -> Unit,
+        ): Boolean {
+            if (!streams) return false
+            for ((i, doc) in queries.flatMap { inner.search(it) }.withIndex()) {
+                if (i == failAfter) error("engine refused mid-page")
+                onEach(doc.toRawEvent())
+            }
+            return true
+        }
+    }
+
+    /**
+     * A STREAMED READ IS BOOKED AS THE LIST READ IT REPLACES: one Search call with its rows, a
+     * failure included, and each lens charged. It once booked only a stream that finished and
+     * charged no lens, so a signed-in REQ fell out of "who is driving the load".
+     */
+    @Test
+    fun `a streamed read books its call and charges its lens, and a declined one books nothing`() =
+        runBlocking {
+            val streamed = CostLedger()
+            MeteredEventIndex(streamed, Streaming(streams = true)).let { index ->
+                index.put(doc("1"))
+                index.put(doc("2"))
+                assertTrue(index.rawStream(listOf(EventQuery(kinds = listOf(1), observer = lens, limit = 10))) {})
+            }
+            val snap = streamed.snapshot()
+            assertEquals(listOf(lens.take(16)), snap.topObservers.map { it.key }, "the lens is charged")
+            val call = assertNotNull(snap.port(Activity.Other, PortCall.Search))
+            assertEquals(1L, call.calls)
+
+            val failed = CostLedger()
+            MeteredEventIndex(failed, Streaming(streams = true, failAfter = 1)).let { index ->
+                index.put(doc("1"))
+                index.put(doc("2"))
+                assertFailsWith<IllegalStateException> { index.rawStream(listOf(EventQuery(kinds = listOf(1), limit = 10))) {} }
+            }
+            assertEquals(1L, assertNotNull(failed.snapshot().port(Activity.Other, PortCall.Search), "a failed stream is a call").calls)
+
+            val declined = CostLedger()
+            MeteredEventIndex(declined, Streaming(streams = false)).let { index ->
+                assertTrue(!index.rawStream(listOf(EventQuery(kinds = listOf(1), observer = lens, limit = 10))) {})
+            }
+            assertNull(declined.snapshot().port(Activity.Other, PortCall.Search), "the list read that follows books itself")
+            assertTrue(declined.snapshot().topObservers.isEmpty())
         }
 }

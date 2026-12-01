@@ -204,6 +204,35 @@ class MeteredEventIndex(
 
     override suspend fun search(query: EventQuery): List<EventDoc> = meterQuery(PortCall.Search, query, { inner.search(query) }, { it.size.toLong() })
 
+    override suspend fun rawStream(
+        queries: List<EventQuery>,
+        onEach: (RawEvent) -> Unit,
+    ): Boolean {
+        // Booked as [meterQuery] books the list reads it replaces, by hand because the row count
+        // is only known once the stream ENDS: one `port()` call, a failure included (with the rows
+        // it got out), and each query's lens charged its share of the time. A declined stream
+        // books nothing; the list read that follows books itself.
+        val activity = currentActivity()
+        val t0 = System.nanoTime()
+        var rows = 0L
+        var declined = false
+        try {
+            val streamed =
+                inner.rawStream(queries) {
+                    rows++
+                    onEach(it)
+                }
+            declined = !streamed
+            return streamed
+        } finally {
+            if (!declined) {
+                val took = System.nanoTime() - t0
+                ledger.port(activity, PortCall.Search, took, rows)
+                for (query in queries) bookLoad(query, took / queries.size)
+            }
+        }
+    }
+
     override suspend fun rawSearch(query: EventQuery): List<RawEvent> = meterQuery(PortCall.Search, query, { inner.rawSearch(query) }, { it.size.toLong() })
 
     override suspend fun searchRanked(query: EventQuery): List<Ranked<EventDoc>> = meterQuery(PortCall.Search, query, { inner.searchRanked(query) }, { it.size.toLong() })

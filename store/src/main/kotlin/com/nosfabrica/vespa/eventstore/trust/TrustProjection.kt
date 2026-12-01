@@ -104,6 +104,12 @@ class TrustProjection(
     // this decorator's search() and lose the raw passthrough (see EventIndex.rawSearch).
     override suspend fun rawSearch(query: EventQuery): List<RawEvent> = inner.rawSearch(query)
 
+    // Same rule: the default would never stream.
+    override suspend fun rawStream(
+        queries: List<EventQuery>,
+        onEach: (RawEvent) -> Unit,
+    ): Boolean = inner.rawStream(queries, onEach)
+
     // Same rule, and this is the production stack's only decorator: riding the
     // default would route through search()/rawSearch() above and hand the store
     // null scores for every hit, so a multi-filter REQ would silently fall back

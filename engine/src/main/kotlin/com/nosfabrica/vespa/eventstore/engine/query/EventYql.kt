@@ -470,6 +470,9 @@ object EventYql {
             // Vespa's totalCount is the whole match set, not the page.
             completeCoverage = q.complete,
             sampled = q.sampled,
+            // A client page streamed off the walk (VespaEventIndex.rawStream) takes the partial
+            // answer its list read would take; a snapshot never sets it and stays strict.
+            acceptsPartial = q.acceptsPartial,
             shape = clauseShape(q),
             authorFilter = authorFilterOf(q),
         )

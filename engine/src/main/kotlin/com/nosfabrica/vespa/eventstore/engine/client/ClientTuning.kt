@@ -60,6 +60,8 @@ class ClientTuning(
     val recencyStrategy: RecencyStrategy? = null,
     /** `VESPA_ID_FIRST`: resolve recency pages off the `idtime` summary first. */
     val idFirst: Boolean? = null,
+    /** `VESPA_STREAM_READS`: hand a termless recency REQ's rows on as they are read, not as one list. */
+    val streamReads: Boolean? = null,
     /** `VESPA_RECENCY_MEMORY`: remember per read shape where the last page was found. */
     val recencyMemory: Boolean? = null,
     /** `VESPA_SELECT_QUERIES`: send a text-free read as Vespa's JSON `select` instead of YQL. */
@@ -120,6 +122,8 @@ class ClientTuning(
 
     internal fun idFirstOrEnv(): Boolean = idFirst ?: envOn(ID_FIRST) ?: true
 
+    internal fun streamReadsOrEnv(): Boolean = streamReads ?: envOn(STREAM_READS) ?: true
+
     /** A negative or unparseable value is the default, as the other lenient integer reads treat garbage. */
     internal fun idFirstMaxDirectHitsOrEnv(): Int = idFirstMaxDirectHits ?: env(ID_FIRST_MAX_DIRECT_HITS)?.trim()?.toIntOrNull()?.takeIf { it >= 0 } ?: DEFAULT_ID_FIRST_MAX_DIRECT_HITS
 
@@ -170,6 +174,7 @@ class ClientTuning(
         const val QUERY_PLANNER = "VESPA_QUERY_PLANNER"
         const val RECENCY_STRATEGY = "VESPA_RECENCY_STRATEGY"
         const val ID_FIRST = "VESPA_ID_FIRST"
+        const val STREAM_READS = "VESPA_STREAM_READS"
         const val ID_FIRST_MAX_DIRECT_HITS = "VESPA_ID_FIRST_MAX_DIRECT_HITS"
         const val RECENCY_MEMORY = "VESPA_RECENCY_MEMORY"
         const val SELECT_QUERIES = "VESPA_SELECT_QUERIES"

@@ -92,6 +92,13 @@ class EngineTuning(
     val recencyStrategy: RecencyStrategy? = null,
     /** `VESPA_ID_FIRST` — resolve recency pages off the attribute-only summary first. Default on (`VespaEventIndex.recallSummaries`). */
     val idFirst: Boolean? = null,
+    /**
+     * `VESPA_STREAM_READS` — hand a termless recency REQ's rows to the relay as they are read
+     * instead of as one list at the end (`VespaEventIndex.rawStream`). Default on. Off, a large
+     * page is silent until its last row is read; on, an engine error mid-page arrives after
+     * some rows rather than before any (`docs/upgrading.md`).
+     */
+    val streamReads: Boolean? = null,
     /** `VESPA_RECENCY_MEMORY` — remember per read shape where its page was found. Default on (`RecencyWindowMemory`). */
     val recencyMemory: Boolean? = null,
     /** `VESPA_SELECT_QUERIES` — send a text-free read as Vespa's JSON `select` instead of YQL. Default on (`SelectForm`). */
@@ -193,6 +200,7 @@ class EngineTuning(
             queryPlanning = queryPlanning,
             recencyStrategy = recencyStrategy,
             idFirst = idFirst,
+            streamReads = streamReads,
             recencyMemory = recencyMemory,
             selectQueries = selectQueries,
             leanChain = leanChain,
@@ -261,6 +269,7 @@ class EngineTuning(
             "recencyStrategy" to recencyStrategy,
             "idFirst" to idFirst,
             "idFirstMaxDirectHits" to idFirstMaxDirectHits,
+            "streamReads" to streamReads,
             "recencyMemory" to recencyMemory,
             "selectQueries" to selectQueries,
             "leanChain" to leanChain,
@@ -327,6 +336,7 @@ class EngineTuning(
                 ClientTuning.RECENCY_STRATEGY,
                 ClientTuning.ID_FIRST,
                 ClientTuning.ID_FIRST_MAX_DIRECT_HITS,
+                ClientTuning.STREAM_READS,
                 ClientTuning.RECENCY_MEMORY,
                 ClientTuning.SELECT_QUERIES,
                 ClientTuning.LEAN_CHAIN,
@@ -421,6 +431,7 @@ class EngineTuning(
                             RecencyStrategy.entries.joinToString { it.name.lowercase() },
                         ),
                     idFirst = flag(ClientTuning.ID_FIRST),
+                    streamReads = flag(ClientTuning.STREAM_READS),
                     recencyMemory = flag(ClientTuning.RECENCY_MEMORY),
                     selectQueries = flag(ClientTuning.SELECT_QUERIES),
                     leanChain = flag(ClientTuning.LEAN_CHAIN),

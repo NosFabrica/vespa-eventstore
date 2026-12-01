@@ -4,6 +4,55 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A termless recency REQ streams its rows as it reads them (2026-12)
+
+A REQ filter with a `limit`, no search terms and created_at order (the plain read and the
+signed-in, recency-gated one) used to be read whole and then sent: a 100,000-row page reached
+the client as nothing for its whole read, then every row at once. It is now sent while it is
+read (`VespaEventIndex.rawStream`): the first `min(limit, 2,000)` rows by the ordinary read,
+the rest by the cursor walk, each walk page hydrated while the next is read. A REQ with several
+such filters streams them side by side and merges them, newest first, each event once. A REQ
+where any filter has terms or no limit, or is a pure id lookup (ids and nothing else), reads the
+old way; ids with other fields and a limit stream.
+
+Measured locally: one Vespa node and vespa-relay in Docker, a 150,000-card provider corpus, a Node
+client counting frames. "Before" is the median of 10 runs of the list read, "after" the median of 7
+runs of this change:
+
+| Read | First event, before → after | Whole page, before → after |
+|---|---|---|
+| 100,000 cards, `include:spam` | 3.6 s → 80 ms | 3,760 → 1,830 ms |
+| 100,000 cards, signed in | the whole page → 90 ms | 2,125 → 1,850 ms |
+| 20,000 cards, signed in | the whole page → 90 ms | 490 → 600 ms |
+| 5,000 cards, signed in | the whole page → 100 ms | 215 → 270 ms |
+
+The signed-in mid-size reads are slower in total: the walk gates every id it matches below
+its cursor, where the read it replaces stops early. The rows still start sooner.
+
+What changes for a client and an operator:
+
+- `VESPA_STREAM_READS` (`EngineTuning.streamReads`) turns it off; the default is on. It is the
+  only switch for the tail: `VESPA_ID_FIRST=0` and `VESPA_RECENCY_STRATEGY` shape the head (the
+  ordinary read) but not the walk.
+- The tail is the NIP-77 walk, so it books under the same `walk.*` stages; a relay serving large
+  REQs shows walk traffic where it used to show only snapshots. It does not teach the walk's
+  learned first slices (`RecencyWindowMemory`), so it cannot crowd a mirror's out.
+- A REQ with a limit over 2,000 whose head comes back short pays one more ordinary read below it,
+  which on a read that has really run out is one small query. A read whose rows end between
+  2,000 and its limit walks to the epoch: about 9 cheap empty slices, as a snapshot walk does.
+- Up to N + 4 queries are in flight for a REQ of N streaming filters (the walks' pages are not in
+  the shared pool of 4), against 4 to about 16 for the list read.
+- An engine error in the middle of a page used to arrive before any row; now it can arrive
+  after some. Those rows are always the newest rows of the answer, in order (a prefix of it),
+  never a page with a hole in it.
+- These reads book one `Search` port call per REQ in `MeteredEventIndex`, timed over the whole
+  stream (the relay's own writes of each row included), where the old read booked one per filter
+  and timed the engine alone. Each filter's lens is charged its share of that time.
+- The response decoder now accepts a non-finite relevance (`"relevance":"-Infinity"`), which
+  Vespa writes on some hits of a `recency_gated_exact` page past about 19,700 hits. It used to
+  fail the whole read. The same switch also admits `NaN`, which was not seen from Vespa; a NaN
+  score would sort first in a ranked merge.
+
 ## Cards and provider lists no longer hold the writer lock (2026-11)
 
 A kind-30382 card or a kind-10040 provider list now commits under the trust gate ALONE.

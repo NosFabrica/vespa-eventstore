@@ -158,7 +158,7 @@ class EngineTuningTest {
         assertEquals(500, EngineTuning.DEFAULT_DEDUP_CHUNK)
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(30, EngineTuning.VARIABLES.size)
+        assertEquals(31, EngineTuning.VARIABLES.size)
     }
 
     @Test
