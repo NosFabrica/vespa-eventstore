@@ -445,6 +445,14 @@ class MockVespaEngine(
     @Volatile var matchPhaseUnderdeliver: Int = 0
 
     /**
+     * Ids a match-phased answer (`ranking=recency` or `recency_gated`) silently leaves out, as a
+     * content node that cut early would on a multi-node cluster: the answer looks whole, and only
+     * the exact rerun sees them. Pair with [matchPhaseUnderdeliver] and [matchPhaseNodes] to mark
+     * the answer degraded and unprovable. Empty = off.
+     */
+    @Volatile var matchPhaseMiss: Set<String> = emptySet()
+
+    /**
      * Nodes reported in [matchPhaseUnderdeliver]'s coverage block. max-hits is
      * per content node, so a FULL degraded page proves exactness only on ONE
      * node — with more, the client must rerun exact even when the page is full.
@@ -942,6 +950,9 @@ class MockVespaEngine(
                         params["ranking.features.query(user_q)"] == "{}" -> emptyList()
                         else -> docs.filter { it.pubkey !in belowFloorAuthors }
                     }
+                }.let { docs ->
+                    val matchPhased = params["ranking"] == "recency" || params["ranking"] == "recency_gated"
+                    if (matchPhased && matchPhaseMiss.isNotEmpty()) docs.filter { it.id !in matchPhaseMiss } else docs
                 }.let { docs -> relevanceOf?.let { score -> docs.sortedByDescending(score) } ?: docs }
                 .let { sorted ->
                     if (scrambleTieOrder && !grouped) {
