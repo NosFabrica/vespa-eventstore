@@ -8,24 +8,28 @@ since when, and what to compare against what.
 
 A recency read of more than 200 rows reads ids first and their documents after
 (`VespaEventIndex.hydrate`). When its first, match-phase answer must be rerun exact (a
-degraded page on more than one content node, or one whose boundary second is tied, which
-every provider's cards are), that rerun now asks for the documents itself, and nothing is
-hydrated after it. That takes one query off such a read. It applies to a one-band read
-(limit up to 2,000), when the rerun asks for at most 2,500 hits, and when its first answer
-was full and the page will not end inside its boundary second. A paged read, a short first
-answer, and a page that ends inside a crowded second keep ids and hydrate as before. A
-streamed REQ's 2,000-row head is the read this was for: three sequential queries before
-its first row become two.
+degraded page on more than one content node, or a degraded page whose boundary second is
+tied), that rerun can now ask for the documents itself, so nothing is hydrated after it:
+one query fewer. It does so only for a one-band read (limit up to 2,000) that carries no
+rows from an earlier speculative attempt, when the rerun asks for at most 2,500 hits, and
+when the first answer was full with its limit-th hit newer than its oldest second. Every
+other read keeps ids and hydrates as before: a paged read, a short first answer, a head
+inside one bulk second (every hit on one `created_at`), a shape whose pages were cut
+before. Whether a given deployment reruns at all depends on its match sets: a read whose
+match set stays under the profile's depth on every node is never degraded, and is
+unchanged.
 
 What to look at:
 
-- `recency.fetch.rerun` (new) counts reruns that read documents. Hydration (`id in (…)`)
-  queries drop by the same count, and their document-summary time moves onto the rerun's
-  `unranked` / `recency_gated_exact` query in the cost ledger.
-- Such a rerun returns its tie slack as documents too: up to 180 more documents than the
-  hydration read (on a 2,000-row page, up to 9% more document reads in that query).
-- Measured locally, not on a deployment: one Vespa node, a 4.3M-event corpus, 50 ms added
-  to every Vespa query to stand in for a cluster's round trip. See the PR for the numbers.
+- `recency.fetch.rerun` (new) counts reruns that read documents. Most of them remove one
+  hydration (`id in (…)`) query, and their document-summary time moves onto the rerun's
+  `unranked` / `recency_gated_exact` query in the cost ledger. Not all: where a node's cut
+  missed members, the exact page can still end inside a crowded second; it is then completed
+  by a tie read and a hydration as before, and the rerun's documents were read for nothing.
+- A rerun that reads documents returns its tie slack as documents too: up to 180 more than
+  the hydration read (64 at the default slack).
+- Numbers, measured on one local Vespa node with latency added: `benchmark/README.md`,
+  "An id-first page's exact rerun reads its documents".
 
 ## A termless recency REQ streams its rows as it reads them (2026-12)
 

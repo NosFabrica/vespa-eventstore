@@ -1562,7 +1562,7 @@ a cold document read), and costs where the fetch is small (one 20-hit query
 against a 20-hit `idtime` query plus a 10-id hydrate: +60–75% REQ/s off). So the
 choice is made per read. Every query of the read (speculative attempts, carried
 pages, the `[T,T]` tie read, a match-phase rerun, the fallback) runs in the one
-mode, and both are exact, so the page does not change (`VespaEventIndexTest`, "a
+mode (one exception since 2026-12: the next section), and both are exact, so the page does not change (`VespaEventIndexTest`, "a
 tie-heavy boundary serves the same page in both modes" and its neighbours;
 `RecencyStrategyIT` runs every strategy in every mode against the page computed
 from the corpus).
@@ -1718,6 +1718,37 @@ So the round trip one query saves is worth more than its extra reads until the d
 bottleneck, and there it is the extra documents that lose: (limit + 8) of them at ~8 KB
 each, where id-first reads exactly the page. That floor of 8 was the lever, and it moved:
 next section. `0` still restores id-first for a store whose disk is the bottleneck.
+
+### An id-first page's exact rerun reads its documents (2026-12)
+
+An id-first read whose match-phase answer must be rerun exact used to make three sequential
+queries: the ids answer, the ids rerun, the hydration. The rerun is the page, so for a
+one-band read it now asks for documents (`ExactRerunDocuments`), when the first answer was
+full with its limit-th hit newer than its oldest second and no earlier attempt's rows are
+carried. A streamed REQ's 2,000-row head is the read this was for.
+
+Measured on one local Vespa node (vespaengine/vespa 8.763.13, a 4.3M-event corpus holding one
+provider's 157,632 kind-30382 cards), through vespa-relay, with 50 ms added to every
+relay-to-Vespa request by a proxy (responses and concurrency untouched) to stand in for a
+cluster's round trip. Two alternating rounds of 3 runs per arm, medians per round,
+anonymous / signed in:
+
+| | before | after |
+|---|---|---|
+| first event | 0.23–0.29 s | 0.16–0.18 s |
+| 5,000 cards | 0.82–0.83 / 0.81 s | 0.73–0.74 / 0.74–0.76 s |
+| 20,000 cards | 1.24–1.33 / 1.27–1.53 s | 1.19 / 1.19–1.22 s |
+| 100,000 cards | 2.88–3.15 / 2.96–3.22 s | 2.82–2.84 / 2.87–2.97 s |
+
+Content-node CPU per REQ was the same or lower. 23 REQ cases returned the same ids in the
+same order. Not measured on a deployment.
+
+Where it saves nothing: a head inside one bulk second (the rule cannot pass, the read keeps
+ids). Where it costs: a rerun reads its tie slack as documents (up to 180), and a page whose
+first answer a node's cut misjudged ends in a crowded second anyway, so the rerun's
+documents are read and a tie read and a hydration follow, as before. That case is pinned by
+`VespaEventIndexTest`, "a page a node's cut misjudged is still exact, and its shape keeps
+ids after".
 
 ### The least tie slack, on disk (2026-11-25)
 

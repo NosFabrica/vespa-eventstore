@@ -1675,7 +1675,8 @@ class VespaEventIndexTest {
             val author = "a4".repeat(32)
             // Three to a second, so the first answer (20 and its slack) is FULL and its 20th hit
             // is seconds newer than its oldest: the rerun ends inside its slack, uncut.
-            seedBulk((1..200).map { doc(kind = 1, pubkey = author, at = 1_700_000_000L + it / 3) })
+            val spam = "a7".repeat(32)
+            seedBulk((1..200).map { doc(kind = 1, pubkey = author, at = 1_700_000_000L + it / 3) } + (1..30).map { doc(kind = 1, pubkey = spam, at = 1_700_000_000L + 2 * it) })
             // Anchored where the data ends, as a live store's reads are, so the speculative
             // strategy's first window holds the page rather than walking empty ones down to it.
             val plain = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 20, nowSecs = 1_700_000_067L)
@@ -1684,8 +1685,9 @@ class VespaEventIndexTest {
                 val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = strategy, idFirstMaxDirectHits = 0)
                 mock.matchPhaseUnderdeliver = 10_000 // a FULL degraded page...
                 mock.matchPhaseNodes = 2 // ...that two nodes prove nothing about
+                mock.belowFloorAuthors = setOf(spam) // and a gate that drops someone
                 try {
-                    for (q in listOf(plain, gated(plain))) {
+                    for (q in listOf(plain, gated(plain.copy(authors = listOf(author, spam))))) {
                         val before = mock.searchRequests.size
                         assertEquals(reference.search(plain).map { it.wire() }, idFirst.search(q).map { it.wire() }, "$strategy $q")
                         val sent = mock.searchRequests.drop(before)
@@ -1700,6 +1702,7 @@ class VespaEventIndexTest {
                 } finally {
                     mock.matchPhaseUnderdeliver = 0
                     mock.matchPhaseNodes = 1
+                    mock.belowFloorAuthors = emptySet()
                     idFirst.close()
                 }
             }
@@ -1736,6 +1739,84 @@ class VespaEventIndexTest {
                 mock.matchPhaseUnderdeliver = 0
                 mock.matchPhaseNodes = 1
                 mock.scrambleTieOrder = false
+                idFirst.close()
+            }
+        }
+
+    /**
+     * A PAGE A NODE'S CUT MISJUDGED. The boundary rule reads the first answer, which is exact only
+     * when it missed nothing newer than its oldest second; here the match phase missed a crowded
+     * second (as a node that cut early would), so the rule passes, the rerun reads documents, and
+     * the exact page ends in that crowded second anyway: a tie read and a hydration follow, as
+     * before, and the rerun's documents were read for nothing. What this pins is that the page is
+     * still exact, field for field, and that the shape's NEXT read, its cut now learned
+     * ([ReadStart.cutBefore] in VespaEventIndex), keeps its rerun ids.
+     *
+     * Verified to fail with the cutBefore check removed (the second read's rerun asked documents).
+     */
+    @Test
+    fun `a page a node's cut misjudged is still exact, and its shape keeps ids after`() =
+        runBlocking {
+            val author = "a8".repeat(32)
+            val crowded = (1..400).map { doc(kind = 1, pubkey = author, at = 1_700_000_900L) }
+            seedBulk((1..10).map { doc(kind = 1, pubkey = author, at = 1_700_002_000L + it) } + crowded + (1..600).map { doc(kind = 1, pubkey = author, at = 1_700_000_200L + it) })
+            // The default direct cap, so the read plans a start and learns its cut.
+            val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.MATCH_PHASE)
+            mock.matchPhaseUnderdeliver = 100_000
+            mock.matchPhaseNodes = 2
+            mock.matchPhaseMiss = crowded.mapTo(HashSet()) { it.id }
+            try {
+                val q = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 250)
+                val expected = reference.search(q).map { it.wire() }
+
+                fun reruns(sent: List<Map<String, String>>) = sent.pageQueries().filter { it["ranking"] == EventYql.RANK_UNRANKED && "created_at >=" in it.getValue("yql") && "created_at <=" !in it.getValue("yql") }
+
+                var before = mock.searchRequests.size
+                assertEquals(expected, idFirst.search(q).map { it.wire() }, "first read")
+                var sent = mock.searchRequests.drop(before)
+                assertTrue(reruns(sent).any { !it.isIdTime() }, "the rule passed, so the rerun read documents: $sent")
+                assertTrue(sent.any { it.isHydrate() }, "and the crowded second still cost a hydration: $sent")
+
+                before = mock.searchRequests.size
+                assertEquals(expected, idFirst.search(q).map { it.wire() }, "second read")
+                sent = mock.searchRequests.drop(before)
+                assertTrue(reruns(sent).isNotEmpty() && reruns(sent).all { it.isIdTime() }, "a shape cut before keeps its rerun ids: $sent")
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseNodes = 1
+                mock.matchPhaseMiss = emptySet()
+                idFirst.close()
+            }
+        }
+
+    /**
+     * NOT ONCE A SPECULATIVE READ CARRIES ROWS. A short first attempt's rows are ids, hydrated
+     * whatever the next page reads, so a documents rerun of that page saves no query; and it asks
+     * for less than the read's limit, which the boundary rule reads by. Every rerun of such a
+     * read stays ids.
+     *
+     * Verified to fail with [withoutRerunDocumentsOnceCarried] in VespaEventIndex a pass-through
+     * (the fallback's rerun asked documents, and the carried ids were hydrated after it anyway).
+     */
+    @Test
+    fun `a speculative read that carries rows keeps its reruns ids`() =
+        runBlocking {
+            val author = "a9".repeat(32)
+            val now = 1_700_500_000L
+            seedBulk((1..5).map { doc(kind = 1, pubkey = author, at = now - 60L * it) } + (1..300).map { doc(kind = 1, pubkey = author, at = now - 5_400L - 10L * it) })
+            val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.SPECULATIVE, idFirstMaxDirectHits = 0)
+            mock.matchPhaseUnderdeliver = 100_000
+            mock.matchPhaseNodes = 2
+            try {
+                val q = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 20, nowSecs = now)
+                val before = mock.searchRequests.size
+                assertEquals(reference.search(q).map { it.wire() }, idFirst.search(q).map { it.wire() })
+                val sent = mock.searchRequests.drop(before)
+                assertTrue(sent.pageQueries().size > 2, "the read carried a short attempt into a later page: $sent")
+                assertTrue(sent.pageQueries().all { it.isIdTime() }, "and no rerun of it read documents: $sent")
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseNodes = 1
                 idFirst.close()
             }
         }
