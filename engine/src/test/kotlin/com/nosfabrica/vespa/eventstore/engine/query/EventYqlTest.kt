@@ -1902,6 +1902,20 @@ class EventYqlTest {
     }
 
     @Test
+    fun `a ranked page deeper than the rerank window is reranked to its own depth`() {
+        val observer = "a".repeat(64)
+
+        fun rerank(q: EventQuery) = EventYql.build(q)!!.params["ranking.rerankCount"]
+        assertEquals("20000", rerank(EventQuery(search = "bitcoin", observer = observer, limit = 20_000)), "search, past the window")
+        assertEquals("5000", rerank(EventQuery(search = "bitcoin", ranking = EventYql.RANK_TEXT2, limit = 5_000)), "text2, past the window")
+        assertNull(rerank(EventQuery(search = "bitcoin", observer = observer, limit = EventYql.PROFILE_RERANK_COUNT)), "inside the window, the profile's own")
+        assertNull(rerank(EventQuery(search = "bitcoin", observer = observer)), "no limit: the profile's own")
+        assertNull(rerank(EventQuery(search = "bitcoin", limit = 20_000)), "text has no second phase")
+        assertNull(rerank(EventQuery(kinds = listOf(1), limit = 20_000)), "plain recall ranks nothing")
+        assertEquals("300", rerank(EventQuery(search = "bitcoin", observer = observer, limit = 20_000, rerankCount = 300)), "the harness's override wins")
+    }
+
+    @Test
     fun `owners and expiry map to their attributes`() {
         val q = EventYql.build(EventQuery(owners = listOf(hexA), expiresBefore = 500))!!
         assertEquals("select ${EventYql.SUMMARY_FIELDS} from event where owner in (\"$hexA\") and expires_at < 500 order by created_at desc", q.yql)
