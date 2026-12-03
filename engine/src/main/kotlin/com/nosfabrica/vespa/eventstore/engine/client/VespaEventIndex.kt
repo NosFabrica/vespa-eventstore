@@ -24,6 +24,7 @@ import ai.vespa.feed.client.OperationParameters
 import ai.vespa.feed.client.Result
 import com.nosfabrica.vespa.eventstore.engine.DocRef
 import com.nosfabrica.vespa.eventstore.engine.DocsPage
+import com.nosfabrica.vespa.eventstore.engine.EngineDeadline
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.LinkScore
 import com.nosfabrica.vespa.eventstore.engine.LinkTarget
@@ -50,6 +51,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.SelectForm
 import com.nosfabrica.vespa.eventstore.engine.query.VespaQuery
 import com.nosfabrica.vespa.eventstore.engine.removalStub
 import com.nosfabrica.vespa.eventstore.engine.requirePlainReplaceable
+import com.nosfabrica.vespa.eventstore.engine.withDeadline
 import com.vitorpamplona.quartz.nip01Core.core.isAddressable
 import com.vitorpamplona.quartz.nip01Core.core.isReplaceable
 import com.vitorpamplona.quartz.nip01Core.store.RawEvent
@@ -3641,9 +3643,10 @@ class VespaEventIndex(
      * with hundreds of ids or authors builds YQL far past any sane URL length.
      */
     private suspend fun queryBody(
-        built: VespaQuery,
+        asked: VespaQuery,
         hits: Int,
     ): VespaHttp.HttpResp {
+        val built = asked.withDeadline(currentCoroutineContext()[EngineDeadline])
         val vq = EventYql.onSummaryClass(built, fallbacks.eventSummaryAvailable)
         if (vq === built || vq.params["presentation.summary"] != EventYql.SUMMARY_EVENT) return queryBodyAsIs(vq, hits)
         return try {
