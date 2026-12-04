@@ -8,7 +8,44 @@ mavenPublish = "0.37.0"
 # FROM MAGPIE, so the published POM names com.vitorpamplona.quartz:quartz-jvm:<pin> and a consumer of
 # this store needs Magpie serving quartz's groups (settings.gradle.kts); it needs no JitPack.
 #
-# 2.28.0 = vitorpamplona/quartz's release 2.28.0 (the v2.28.0 tag 0756eabe7, quartz main's head), 9
+# 2.34.0 = vitorpamplona/quartz's release 2.34.0 (the v2.34.0 tag 51ba92d2b), 69 commits over 2.28.0
+# (below) plus 31 merges, which it descends from, through 2.29.0, 2.30.0, 2.31.0, 2.32.0, 2.32.1, 2.33.0
+# and 2.33.1, never pinned. quartz main is one fix past it (a UrlDetector loop, 8e1b4bffa), unreleased.
+# Nothing this store calls changes contract:
+#  - SEARCH. ONE KIND JOINS: 30029, a NIP-51 mute set (MuteSetEvent, quartz#178, new in 2.33.0;
+#    EventFactory parses it, SearchableKinds lists it), title + description, and its `t` tags take NO
+#    hashtag role (markerTaggedTiers: a spam list must not be found by the spam it lists); its words are
+#    never indexed. Its list kind 10029 (SubscribedMuteSetsListEvent) is not SearchableEvent. Quartz
+#    reports no relay held a 30029 when it picked the number, so there is nothing to roll out; a store
+#    that did take some indexes them after store.reindexFullTextSearch(listOf(30029)). README's kind
+#    table gains the row. No other extractor branch, indexableContent() or forEachIndexableField moves:
+#    the many event classes whose header changes gain FormattedContentEvent (kinds.ContentFormats, the
+#    markup each NIP names for `content`) beside SearchableEvent, nothing else; EmojiPackEvent's
+#    publicEmojiCodes reads EmojiUrlTag.parseCode, which has no diff.
+#  - EMOJI BADGES (mapping/SearchExtractors.Emoji). nip30CustomEmoji.emojis() now drops an `emoji` tag
+#    whose shortcode breaks NIP-30's ASCII alphabet or whose url is not http(s):// or data:image/ (about
+#    1.5% of the emoji tags on relays, quartz says). Such a tag no longer declares a badge here: its
+#    `:run:` stays the words it is instead of becoming one secondary-tier term. A new write only; a stored
+#    event keeps its terms until reindexed, and a shortcode `:shortcode:` text can't hold was never met.
+#  - STORE CONTRACT. IEventStore, the conformance battery (nip01Core.store.conformance, still 156 checks),
+#    filter matching (relay.filters), nip85TrustedAssertions, nip40Expiration, nip09Deletions,
+#    nip62RequestToVanish, the relay server (LiveEventStore, NegentropySnapshotCache), SubjectReferences,
+#    the hint providers, Event, EventFactory's other kinds and Kite's public reader have no diff.
+#    Quartz's SQLite store changes two comments.
+#  - RELAY CLIENT (the benchmark's NostrClient and fetchAll / fetchAllPages). NostrClient's relay-set
+#    watcher reacts to changes instead of sampling every 300 ms for its whole life (quartz#167): a change
+#    reaches the pool 300 ms after it lands, with what lands meanwhile conflated. publishAndCollectResults
+#    and publishAwaitingOkThroughAuth keep an AUTH `blocked:` that arrives before onSent (AuthBlockTracker).
+#  - Also in the range, nothing this store calls: the NIP-5F Unix socket signer (client, server, JVM
+#    transport), NIP-55 large payloads, the NIP-34 git client on every target, Namecoin's iOS ElectrumX
+#    transport, Cashu / NIP-60 fixes, NIP-30 emoji lists, NIP-02's unfollow (only the key's `p` tags),
+#    NIP-72 approvals, NIP-90 status, NIP-54 fork tags, and checkKotlinAbi with committed API dumps. The
+#    POM's runtime dependencies have no diff (quartz's new Ktor entries are test-only).
+#  - The distributed skill (.claude/skills/quartz) is re-copied from the v2.34.0 tag: SKILL.md gains
+#    ContentFormats and the NIP-5F / NIP-55 signers and labels its Gradle blocks; the NIP-85 reference's
+#    builder block gains its imports. search-and-stores.md has no diff.
+#
+# Prev 2.28.0 = vitorpamplona/quartz's release 2.28.0 (the v2.28.0 tag 0756eabe7, quartz main's head), 9
 # commits over 2.25.2 (below) plus 6 merges, which it descends from, through 2.26.0 (v2.26.0 =
 # a84b9b161) and 2.27.0 (v2.27.0 = 762cf50d8), never pinned. Nothing this store calls changes contract:
 #  - SEARCH. nip50Search (SearchQuery) has no diff, and no event class or SearchFieldExtractor is
@@ -492,7 +529,7 @@ mavenPublish = "0.37.0"
 # catch-all; SearchableEvent grows the read-path forEachIndexableField, no reindex).
 # Prev cecc3287b2 (2026-09-01: 17 catch-all kinds split into title/body roles, four
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
-quartz = "2.28.0"
+quartz = "2.34.0"
 coroutines = "1.11.0"
 serialization = "1.12.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.

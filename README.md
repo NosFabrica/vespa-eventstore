@@ -380,6 +380,7 @@ place column. URLs listed below fill the website column a profile's website does
 | **5** | deletion request (NIP-09) | content (the reason) |
 | **62** | request to vanish (NIP-62) | content |
 | **30000 / 39089** | people list / follow pack | title (30000: or name), description |
+| **30029** | mute set (NIP-51) | title, description (its `t` tags are hashtags to mute, not topics, so they take no hashtag role; its `word` tags are never indexed) |
 | **10003 / 30001** | bookmark list (current / legacy) | title (10003: or the legacy `name`) |
 | **30003** | bookmark set | title or name, description |
 | **30015** | interest set | title, description + hashtags |
