@@ -4,6 +4,29 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A deep ranked page is reranked to its own depth; a caller can bound the engine's work (2026-12)
+
+**Deep ranked pages.** A ranked read (`search` or `text2`) with `limit` above the profile's
+`rerank-count` (1,000) used to get the second phase on its top 1,000 hits per content node
+only, so every hit past that kept the first phase's order. It is now reranked to its own
+depth: `EventYql` sends `ranking.rerankCount = limit` for such a page (a caller's own
+`rerankCount` still wins; shallower pages are unchanged). What a consumer sees: results past
+position ~1,000 of a deep page come back in a different, consistent order (on a long-form
+sample, 7,027 of 20,000 positions moved, the first at 987; on a notes query, none). What it
+costs: nothing measurable. A deep read's cost is materialising its hits, which the window does
+not change (16.0 s vs 15.6 s median for 20,000 long-form hits at rerank 1,000 vs 20,000).
+
+**`EngineDeadline` / `ReadDeadline` (new, opt-in).** Every `/search/` request still goes out
+under the query profile's timeout (about 11.5 days) unless a caller sets a deadline. Under
+`withContext(ReadDeadline(d))` (or `EngineReads.group(..., timeout = d)`), every engine
+request the read makes carries `d` as the query's own `timeout`, so Vespa stops working at it
+instead of finishing a query nobody waits for. Soft timeout stays off, so a query past its
+deadline is refused (`PartialAnswer`, "Timed out"), never answered with part of its matches.
+Unset, every request is byte-identical to before. Measured: a ranked 20,000-hit read whose
+caller gave up at 3 s used 11.1 s of proton CPU in all; under a 3 s deadline, 3.2 s. A
+grouping over every event stops within about a second of its deadline (proton checks it
+coarsely while grouping) instead of walking to the end.
+
 ## An id-first page's exact rerun reads its documents (2026-12)
 
 A recency read of more than 200 rows reads ids first and their documents after
