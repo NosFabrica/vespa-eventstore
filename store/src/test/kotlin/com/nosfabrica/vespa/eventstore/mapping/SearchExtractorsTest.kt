@@ -44,6 +44,7 @@ import com.vitorpamplona.quartz.nip30CustomEmoji.pack.EmojiPackEvent
 import com.vitorpamplona.quartz.nip34Git.repository.GitRepositoryEvent
 import com.vitorpamplona.quartz.nip35Torrents.TorrentEvent
 import com.vitorpamplona.quartz.nip51Lists.bookmarkList.BookmarkListEvent
+import com.vitorpamplona.quartz.nip51Lists.muteSet.MuteSetEvent
 import com.vitorpamplona.quartz.nip51Lists.releaseArtifactSet.ReleaseArtifactSetEvent
 import com.vitorpamplona.quartz.nip71Video.textTrack.TextTrackEvent
 import com.vitorpamplona.quartz.nip84Highlights.HighlightEvent
@@ -350,6 +351,46 @@ class SearchExtractorsTest {
             SearchFields(primary = "My Reads"),
             SearchExtractors.extract(build(BookmarkListEvent.KIND, arrayOf(arrayOf("name", "My Reads")), "")),
         )
+    }
+
+    /**
+     * What the 2.34.0 pin moves. A NIP-51 mute set (30029) becomes searchable on its title and
+     * description; its `t` tags are hashtags to MUTE, so they take no hashtag role (a spam list
+     * must not be found by the spam it lists), and its `word` tags are never indexed.
+     */
+    @Test
+    fun `the 2_34_0 pin indexes a mute set without the hashtags and words it mutes`() {
+        val muteSet =
+            EventFactory.create<Event>(
+                "7".repeat(64),
+                alice,
+                1L,
+                MuteSetEvent.KIND,
+                arrayOf(
+                    arrayOf("d", "spam"),
+                    arrayOf("title", "Airdrop spam"),
+                    arrayOf("description", "coins nobody asked for"),
+                    arrayOf("t", "freecoins"),
+                    arrayOf("word", "giveaway"),
+                ),
+                "",
+                "",
+            )
+        assertEquals(SearchFields(primary = "Airdrop spam", secondary = "coins nobody asked for"), SearchExtractors.extract(muteSet))
+    }
+
+    /**
+     * Also the 2.34.0 pin: quartz's `emojis()` drops an `emoji` tag whose shortcode breaks NIP-30's
+     * ASCII alphabet or whose url is not an image url, so such a tag declares no badge and its
+     * `:run:` stays the words it is.
+     */
+    @Test
+    fun `the 2_34_0 pin declares no badge for an emoji tag that is not an image`() {
+        val content = """{"name":"Em :verified:"}"""
+        val tags = arrayOf(arrayOf("emoji", "verified", "verified.png"))
+        val fields = SearchExtractors.extract(MetadataEvent("8".repeat(64), alice, 1L, tags, content, ""))
+        assertEquals("Em :verified:", fields.name)
+        assertEquals(null, fields.secondary)
     }
 
     /**
