@@ -8,7 +8,40 @@ mavenPublish = "0.37.0"
 # FROM MAGPIE, so the published POM names com.vitorpamplona.quartz:quartz-jvm:<pin> and a consumer of
 # this store needs Magpie serving quartz's groups (settings.gradle.kts); it needs no JitPack.
 #
-# 2.34.0 = vitorpamplona/quartz's release 2.34.0 (the v2.34.0 tag 51ba92d2b), 69 commits over 2.28.0
+# 2.35.0 = vitorpamplona/quartz's release 2.35.0 (the v2.35.0 tag f1956528f, quartz main's head), 18
+# commits over 2.34.0 (below) plus 11 merges, which it descends from. Nothing this store calls changes
+# contract:
+#  - SEARCH. No kind joins or leaves, and no extractor branch, indexableContent() or
+#    forEachIndexableField moves: the event classes that change (NIP-51 sets, NIP-85 lists, the
+#    experimental kinds) only append a tag with plusElement in their builders, write doubles in tags
+#    as the JVM always did (toJvmString, for the new web targets) or take Dispatchers.IO through
+#    ioDispatcher. nip50Search, nip30CustomEmoji's reader (a regex respelled, the same alphabet) and
+#    the hashtag regex (braces escaped, the same set) index nothing differently: no reindex.
+#  - STORE CONTRACT. IEventStore, the conformance battery, filter matching (relay.filters), Event,
+#    nip85TrustedAssertions' readers, nip40Expiration, nip09Deletions and nip62RequestToVanish have no
+#    diff. Quartz's SQLite store moves from commonMain to nonWebMain, unchanged (the js and wasmJs
+#    targets have no SQLite); it is still in quartz-jvm, where the benchmark's Backends finds it.
+#    The relay server's LiveEventStore recognises that store through an internal expect function
+#    instead of `is EventStore`, the same answer on the JVM.
+#  - RELAY CLIENT (the benchmark's NostrClient and fetchAll / fetchAllPages). NIP-42: a request to
+#    answer a relay's stored challenge while a round that declined it is still signing is queued and
+#    signed when the round ends, instead of dropped (quartz#194, the vespa-relay GatedPeerTest race);
+#    publishAwaitingOkThroughAuth keeps its relays connected until it returns, so a pool update
+#    can't close the socket between the AUTH and the retry. ReqStatsRepository's recency stamp
+#    moves forward by compare-and-set. UrlDetector no longer loops forever on an ASCII-then-non-ASCII
+#    host before ':' (`ws://rñ:`).
+#  - DEPENDENCIES. Quartz is built with Kotlin 2.5.0 (this store compiles with 2.4.21, which reads
+#    it), so the POM brings kotlin-stdlib 2.5.0 and kotlinx-serialization 1.13.0, above this
+#    catalog's 1.12.0, which Gradle resolves up. crypto-kmp 2.1.1 -> 2.1.2, libschnorr256k1-kotlin
+#    1.0.3 -> 1.1.0, negentropy-kmp v1.2.3 -> v1.3.0 and secp256k1-kmp 0.24.0 -> 0.25.0;
+#    magpie.lock pins the new Magpie releases. libsecp256k1 now sits behind an internal backend,
+#    still ACINQ's secp256k1-kmp on the JVM (a pure-Kotlin one is for the web targets only).
+#  - Also in the range, nothing this store calls: the js and wasmJs targets, a pure-Kotlin zlib
+#    and gzip (KotlinCompression) for them, and CI's macOS runner. The JVM API dump has no diff.
+#  - The distributed skill (.claude/skills/quartz) is re-copied from the v2.35.0 tag: SKILL.md lists
+#    the web targets, which have no SQLite store. Its references have no diff.
+#
+# Prev 2.34.0 = vitorpamplona/quartz's release 2.34.0 (the v2.34.0 tag 51ba92d2b), 69 commits over 2.28.0
 # (below) plus 31 merges, which it descends from, through 2.29.0, 2.30.0, 2.31.0, 2.32.0, 2.32.1, 2.33.0
 # and 2.33.1, never pinned. quartz main is one fix past it (a UrlDetector loop, 8e1b4bffa), unreleased.
 # Nothing this store calls changes contract:
@@ -529,7 +562,7 @@ mavenPublish = "0.37.0"
 # catch-all; SearchableEvent grows the read-path forEachIndexableField, no reindex).
 # Prev cecc3287b2 (2026-09-01: 17 catch-all kinds split into title/body roles, four
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
-quartz = "2.34.0"
+quartz = "2.35.0"
 coroutines = "1.11.0"
 serialization = "1.12.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.
