@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore.engine.app
 
 import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
+import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
@@ -279,6 +280,34 @@ class VespaAppTest {
         assertTrue("services.xml" in names, "package must declare its services: $names")
         assertTrue("schemas/event.sd" in names, "package must carry the event schema: $names")
         assertTrue("schemas/reputation.sd" in names, "package must carry the reputation schema: $names")
+    }
+
+    /**
+     * EventYql reranks a deep page to its own depth only on the profiles it believes have a second phase,
+     * and only past the window it believes they declare. A profile that gains a second phase, or a
+     * `rerank-count` that moves, would leave deep pages ordered by the first phase again, unnoticed.
+     */
+    @Test
+    fun `the two-phase profiles and their rerank window are the ones EventYql deepens`() {
+        val sd = entry("schemas/event.sd")
+        val profiles = Regex("""rank-profile\s+(\w+)[^{]*\{""").findAll(sd).toList()
+        val twoPhase =
+            profiles
+                .mapIndexed { i, m ->
+                    val body = sd.substring(m.range.last, profiles.getOrNull(i + 1)?.range?.first ?: sd.length)
+                    m.groupValues[1] to body
+                }.filter { (_, body) -> Regex("""^\s*second-phase\s*\{""", RegexOption.MULTILINE).containsMatchIn(body) }
+                .toMap()
+        assertEquals(EventYql.TWO_PHASE_PROFILES, twoPhase.keys, "the profiles with a second phase")
+        twoPhase.forEach { (name, body) ->
+            val count =
+                Regex("""rerank-count:\s*(\d+)""")
+                    .find(body)
+                    ?.groupValues
+                    ?.get(1)
+                    ?.toInt()
+            assertEquals(EventYql.PROFILE_RERANK_COUNT, count, "$name's rerank-count")
+        }
     }
 
     /**

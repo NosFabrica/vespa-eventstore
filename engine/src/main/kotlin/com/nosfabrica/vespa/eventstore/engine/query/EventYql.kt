@@ -73,6 +73,9 @@ object EventYql {
     /** Pure text relevance, no trust (`sort:text`). */
     const val RANK_TEXT = "text"
 
+    /** The ranking harness's two-phase text profile: [RANK_TEXT] with the tuned relevance reapplied in a second phase. */
+    const val RANK_TEXT2 = "text2"
+
     /**
      * WHERE A SPLICED MEMBER IS SCORED — the profile that places a Trusted
      * List's member on the affiliation rung rather than deriving its score from
@@ -212,6 +215,22 @@ object EventYql {
      * 1936 served, limit 1937 refused outright.
      */
     val MATCH_PHASE_BAND: Int get() = MATCH_PHASE_MAX_HITS / MATCH_PHASE_HEADROOM
+
+    /** The two-phase profiles in event.sd, each reranking its top [PROFILE_RERANK_COUNT] hits per content node. */
+    val TWO_PHASE_PROFILES: Set<String> = setOf(RANK_SEARCH, RANK_TEXT2)
+
+    /** event.sd's `rerank-count` on every profile in [TWO_PHASE_PROFILES]. */
+    const val PROFILE_RERANK_COUNT = 1_000
+
+    /**
+     * The rerank window [q] is sent under [ranking]: the caller's own [EventQuery.rerankCount], else, for a page
+     * deeper than the profile's window on a two-phase profile, the page's depth, so every hit it returns is
+     * ordered by the same score. Per content node, which is what makes the page's depth enough on any cluster.
+     */
+    fun rerankCountOf(
+        q: EventQuery,
+        ranking: String,
+    ): Int? = q.rerankCount ?: q.limit?.takeIf { it > PROFILE_RERANK_COUNT && ranking in TWO_PHASE_PROFILES }
 
     /** The query parameter that overrides the rank profile's match-phase `max-hits` for one request. */
     const val P_MATCH_PHASE_MAX_HITS = "ranking.matchPhase.maxHits"
@@ -765,7 +784,7 @@ object EventYql {
         // that reads it, and only when it moves anything: 0 is the default.
         if (ranking == RANK_SEARCH) q.topical?.takeIf { it > 0.0 }?.let { params[F_TOPICAL] = it.toString() }
         // Two-phase profiles only; the engine ignores it elsewhere.
-        q.rerankCount?.let { params["ranking.rerankCount"] = it.toString() }
+        rerankCountOf(q, ranking)?.let { params["ranking.rerankCount"] = it.toString() }
         // Harness overrides last, so a sweep can also move a feature the
         // builder just set (min_rank, now_secs) — that is what a sweep is for.
         // The NAME is validated here, not trusted: every other caller-supplied

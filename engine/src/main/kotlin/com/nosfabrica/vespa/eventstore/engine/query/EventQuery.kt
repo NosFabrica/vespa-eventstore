@@ -184,7 +184,8 @@ data class EventQuery(
     /**
      * Overrides a two-phase profile's rerank window (`ranking.rerankCount`, PER
      * CONTENT NODE); ignored on single-phase profiles. For the ranking A/B
-     * harness — production queries should trust the profile.
+     * harness. Unset, a page deeper than the profile's window is reranked to
+     * its own depth ([EventYql.rerankCountOf]).
      */
     val rerankCount: Int? = null,
     /**

@@ -34,7 +34,9 @@ import com.nosfabrica.vespa.eventstore.engine.metrics.PortCall
 import com.nosfabrica.vespa.eventstore.engine.metrics.withActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.Duration
 
 /**
  * THE ENGINE, READ DIRECTLY — under the trust projection, for the jobs that
@@ -176,11 +178,13 @@ class EngineReads internal constructor(
         pipeline: String,
         query: EventQuery = EventQuery(),
         source: Source = Source.EVENTS,
+        /** How long the engine may work on it ([ReadDeadline]); null leaves the query profile's. */
+        timeout: Duration? = null,
     ): JsonObject =
         withActivity(Activity.Aggregate) {
             val t0 = System.nanoTime()
             try {
-                index.group(query, pipeline, source.docType)
+                if (timeout == null) index.group(query, pipeline, source.docType) else withContext(ReadDeadline(timeout)) { index.group(query, pipeline, source.docType) }
             } finally {
                 ledger?.port(Activity.Aggregate, PortCall.Group, System.nanoTime() - t0)
             }
