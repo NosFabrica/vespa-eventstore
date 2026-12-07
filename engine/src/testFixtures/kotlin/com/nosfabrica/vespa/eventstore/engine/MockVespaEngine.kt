@@ -938,7 +938,7 @@ class MockVespaEngine(
             if (cutAboveUntil) {
                 val depth = params[EventYql.P_MATCH_PHASE_MAX_HITS]?.toIntOrNull() ?: EventYql.MATCH_PHASE_MAX_HITS
                 val candidates = runBlocking { inner.search(query.copy(until = null, limit = null)) }
-                candidates.take(depth).filter { it.createdAt <= query.until!! }.also { if (candidates.size > depth) cutAboveUntilFired = true }
+                candidates.take(depth).filter { it.createdAt <= query.until }.also { if (candidates.size > depth) cutAboveUntilFired = true }
             } else {
                 runBlocking { inner.search(query.copy(limit = null)) }
             }

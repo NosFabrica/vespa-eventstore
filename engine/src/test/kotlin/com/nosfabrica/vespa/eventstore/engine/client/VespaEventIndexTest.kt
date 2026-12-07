@@ -2248,7 +2248,7 @@ class VespaEventIndexTest {
                 val asked = batched.batchFeed!!.notFound
                 batched.putAll(List(150) { doc() })
                 assertEquals(0, mock.batchRequests, "parked: the next put does not try the handler")
-                assertEquals(asked, batched.batchFeed?.notFound, "parked: no 404 asked again")
+                assertEquals(asked, batched.batchFeed.notFound, "parked: no 404 asked again")
             } finally {
                 mock.batchHandlerAbsent = false
                 batched.close()

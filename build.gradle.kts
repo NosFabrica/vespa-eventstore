@@ -1,4 +1,5 @@
 import com.diffplug.gradle.spotless.SpotlessExtensionPredeclare
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask
 import java.io.File
 
 plugins {
@@ -66,5 +67,25 @@ val installGitHook =
 subprojects {
     tasks.matching { it.name == "compileKotlin" }.configureEach {
         dependsOn(installGitHook)
+    }
+}
+
+// Compiler warnings are errors in every compilation (main, test, testFixtures; Kotlin and
+// javac). Default on so pre-push, CI and local builds share compiler args (no recompile when
+// switching); `-PwarningsAsErrors=false` is a local escape hatch while iterating.
+val warningsAsErrors =
+    providers
+        .gradleProperty("warningsAsErrors")
+        .map { it.toBoolean() }
+        .orElse(true)
+
+subprojects {
+    tasks.withType<KotlinCompilationTask<*>>().configureEach {
+        compilerOptions.allWarningsAsErrors.set(warningsAsErrors)
+    }
+    tasks.withType<JavaCompile>().configureEach {
+        options.compilerArgumentProviders.add(
+            CommandLineArgumentProvider { if (warningsAsErrors.get()) listOf("-Werror") else emptyList() },
+        )
     }
 }

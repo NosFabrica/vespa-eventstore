@@ -66,14 +66,15 @@ tasks.test {
 // `vespa-app.zip`, so the library can deploy the schema to a running Vespa. It is
 // zipped at build time from app/ — the very directory the CLI's docker flow
 // deploys — so there is a single source of truth for the schema.
-val vespaAppZip by tasks.registering(Zip::class) {
-    archiveFileName.set("vespa-app.zip")
-    destinationDirectory.set(layout.buildDirectory.dir("vespa-app"))
-    from(layout.projectDirectory.dir("app"))
-    // The container bundle (:bundle) the package's services.xml declares handlers from; Vespa
-    // loads a package's bundles from components/.
-    from(project(":bundle").tasks.named("jar")) { into("components") }
-}
+val vespaAppZip =
+    tasks.register<Zip>("vespaAppZip") {
+        archiveFileName.set("vespa-app.zip")
+        destinationDirectory.set(layout.buildDirectory.dir("vespa-app"))
+        from(layout.projectDirectory.dir("app"))
+        // The container bundle (:bundle) the package's services.xml declares handlers from; Vespa
+        // loads a package's bundles from components/.
+        from(project(":bundle").tasks.named("jar")) { into("components") }
+    }
 
 tasks.named<Copy>("processResources") {
     from(vespaAppZip)

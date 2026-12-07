@@ -116,9 +116,9 @@ class CountingEventIndex(
 
     override suspend fun visitDocsPage(
         query: EventQuery,
-        continuation: String?,
-        pageSize: Int,
-    ): DocsPage = inner.visitDocsPage(query, continuation, pageSize)
+        resumeFrom: String?,
+        maxDocs: Int,
+    ): DocsPage = inner.visitDocsPage(query, resumeFrom, maxDocs)
 
     override suspend fun distinctTagIndexValues(
         query: EventQuery,

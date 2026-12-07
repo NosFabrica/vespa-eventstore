@@ -24,7 +24,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
 import com.nosfabrica.vespa.eventstore.engine.text.StemText
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
 
 /** Whether [this] recalls through one of the observer-gate profiles. */
 internal fun EventQuery.usesGatedProfile(): Boolean = ranking == EventYql.RANK_RECENCY_GATED || ranking == EventYql.RANK_RECENCY_GATED_EXACT
@@ -63,6 +63,9 @@ internal class SchemaFallbacks(
          * request per interval and an upgraded one has it back within one.
          */
         const val SELECT_RETRY_AFTER_MS = 300_000L
+
+        /** A park slot's value while nothing is parked (an `AtomicLong` has no null). */
+        private const val NOT_PARKED = Long.MIN_VALUE
 
         /**
          * The query container's wording for a `searchChain` the package does not define —
@@ -127,10 +130,10 @@ internal class SchemaFallbacks(
      * still predates `select.fields` (Vespa 8.680.18), and a client that gave up then would pay
      * YQL's parse cost until it restarted.
      */
-    val selectAvailable: Boolean get() = selectParkedUntil.get()?.let { clock() - it >= 0 } ?: true
+    val selectAvailable: Boolean get() = selectParkedUntil.get().let { it == NOT_PARKED || clock() - it >= 0 }
 
-    /** When `select` may be tried again, on [clock]; null until a refusal parks it. */
-    private val selectParkedUntil = AtomicReference<Long?>(null)
+    /** When `select` may be tried again, on [clock]; [NOT_PARKED] until a refusal parks it. */
+    private val selectParkedUntil = AtomicLong(NOT_PARKED)
 
     /**
      * Parks `select` ([selectAvailable]). True for the one call that parked it, so a refusal met by
@@ -138,7 +141,7 @@ internal class SchemaFallbacks(
      */
     fun markSelectRefused(): Boolean {
         val current = selectParkedUntil.get()
-        if (current != null && clock() - current < 0) return false
+        if (current != NOT_PARKED && clock() - current < 0) return false
         return selectParkedUntil.compareAndSet(current, clock() + SELECT_RETRY_AFTER_MS)
     }
 
@@ -149,14 +152,14 @@ internal class SchemaFallbacks(
      * and the chain is parked for [SELECT_RETRY_AFTER_MS], as `select` is, so a redeploy that adds
      * it is picked up without a restart.
      */
-    val leanChainAvailable: Boolean get() = leanChainParkedUntil.get()?.let { clock() - it >= 0 } ?: true
+    val leanChainAvailable: Boolean get() = leanChainParkedUntil.get().let { it == NOT_PARKED || clock() - it >= 0 }
 
-    private val leanChainParkedUntil = AtomicReference<Long?>(null)
+    private val leanChainParkedUntil = AtomicLong(NOT_PARKED)
 
     /** Parks the lean chain ([leanChainAvailable]); true for the one call that parked it. */
     fun markLeanChainRefused(): Boolean {
         val current = leanChainParkedUntil.get()
-        if (current != null && clock() - current < 0) return false
+        if (current != NOT_PARKED && clock() - current < 0) return false
         return leanChainParkedUntil.compareAndSet(current, clock() + SELECT_RETRY_AFTER_MS)
     }
 

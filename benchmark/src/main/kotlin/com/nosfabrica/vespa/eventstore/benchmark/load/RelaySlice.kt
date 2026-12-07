@@ -63,7 +63,7 @@ object RelaySlice {
     @JvmStatic
     fun main(args: Array<String>): Unit =
         runBlocking {
-            val relay = (System.getenv("SLICE_RELAY") ?: "wss://search.brainstorm.world").normalizeRelayUrl()!!
+            val relay = (System.getenv("SLICE_RELAY") ?: "wss://search.brainstorm.world").normalizeRelayUrl()
             val dir = File(System.getenv("SLICE_DIR") ?: "build/relay-slice").apply { mkdirs() }
             val serviceCount = System.getenv("SLICE_SERVICES")?.toInt() ?: 3
             val cardCap = System.getenv("SLICE_CARDS")?.toInt() ?: 150_000

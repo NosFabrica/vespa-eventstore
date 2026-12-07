@@ -9,7 +9,8 @@ echo "JAVA_HOME = $JAVA_HOME"
 java -version
 
 echo "Running tests..."
-./gradlew test --daemon
+# Warnings are errors; pass it explicitly so ~/.gradle/gradle.properties cannot turn it off.
+./gradlew test --daemon -PwarningsAsErrors=true
 status=$?
 
 if [ "$status" = 0 ]; then

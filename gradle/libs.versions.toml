@@ -585,7 +585,7 @@ lucene = "9.12.3"
 # MUST match the Jetty line the feed client itself uses, or its client half breaks:
 # jetty.vespa.version in com.yahoo.vespa:parent at the vespa-feed version above.
 jetty = "12.0.40"
-spotless = "8.11.0"
+spotless = "8.12.0"
 ktlint = "1.8.0"
 # Test-only: spins up a real Vespa container for the CI parity integration test.
 testcontainers = "2.0.5"

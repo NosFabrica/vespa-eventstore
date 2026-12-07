@@ -195,7 +195,7 @@ class TrustProgressReportedTest {
             assertTrue(sawFraction, "the walk must report a denominator taken from the service's own card count")
             val done = TrustProgress.snapshot().firstOrNull { it.op == TrustRecompute.WALK }
             assertTrue(done != null && done.finished, "and finish")
-            assertEquals(subjects.size.toLong(), done!!.done, "counting the cards it actually applied")
+            assertEquals(subjects.size.toLong(), done.done, "counting the cards it actually applied")
         }
 
     /**
