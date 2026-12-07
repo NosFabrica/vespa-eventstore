@@ -226,7 +226,7 @@ object TrustProbe {
                         store.awaitTrustProjection()
                         println("  loaded and settled")
                     }
-                    val stored = cardsA.filterIsInstance<UserAssertionEvent>().associateBy { it.pubKey + (it.aboutUser() ?: "") }.values
+                    val stored = cardsA.filterIsInstance<UserAssertionEvent>().associateBy { it.pubKey + it.aboutUser() }.values
                     val republished = stored.map { c -> UserAssertionEvent(hexId(), c.pubKey, c.createdAt + 100_000, c.tags, "", "") }
                     println("== 6. the provider republishes ${republished.size} cards (every one a supersession)")
                     val derive0 = stage("proj.fetch.derive")
@@ -296,7 +296,7 @@ object TrustProbe {
                 }
                 val page1 = stage("proj.fetch.page")
                 println("  walk pages: %d (%.1fs); cells: %s".format(page1.calls - page0.calls, (page1.totalNanos - page0.totalNanos) / 1e9, statsLine("proj.write")))
-                val sampleC = cardsC.take(5).map { it.aboutUser()!! }
+                val sampleC = cardsC.take(5).map { it.aboutUser() }
                 val cellsC =
                     VespaReputationIndex(url).use { reps ->
                         sampleC.map { s ->
@@ -333,7 +333,7 @@ object TrustProbe {
                 doomed.chunked(500).forEach { chunk -> store.delete(Filter(ids = chunk.map { it.id })) }
                 store.awaitTrustProjection()
                 println("  deleted and settled in %.1fs; derive calls total now %d".format((System.nanoTime() - delT0) / 1e9, stage("proj.fetch.derive").calls))
-                val gone = doomed.first().aboutUser()!!
+                val gone = doomed.first().aboutUser()
                 println("  a deleted card's cell: ${VespaReputationIndex(url).use { it.get(gone) }?.influenceScores?.get(ServiceKey(providerC)) ?: "gone"}")
 
                 // ---- 9. reconcile (the relay's boot repair) on a loaded, healthy store.
@@ -389,7 +389,7 @@ object TrustProbe {
             val byRank = LinkedHashMap<Int, String>()
             for (c in cards.sortedBy { it.id }) {
                 val r = rankOf(c) ?: continue
-                val subject = (c as UserAssertionEvent).aboutUser() ?: continue
+                val subject = (c as UserAssertionEvent).aboutUser()
                 if (r in listOf(95, 70, 45, 20, 5) && r !in byRank) byRank[r] = subject
                 if (byRank.size == 5) break
             }
@@ -397,8 +397,8 @@ object TrustProbe {
         }
         val fromB = pick(cardsB)
         val fromA = pick(cardsA).filter { (s, _) -> fromB.none { it.first == s } }
-        val ranksB = cardsB.associate { ((it as UserAssertionEvent).aboutUser() ?: "") to rankOf(it) }
-        val ranksA = cardsA.associate { ((it as UserAssertionEvent).aboutUser() ?: "") to rankOf(it) }
+        val ranksB = cardsB.associate { (it as UserAssertionEvent).aboutUser() to rankOf(it) }
+        val ranksA = cardsA.associate { (it as UserAssertionEvent).aboutUser() to rankOf(it) }
         val authors = (fromB + fromA).map { it.first }
         val notes =
             authors.mapIndexed { i, a ->

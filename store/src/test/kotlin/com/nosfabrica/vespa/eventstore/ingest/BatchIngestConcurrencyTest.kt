@@ -28,6 +28,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.runtime.WriterTopology
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.normalizeRelayUrl
 import com.vitorpamplona.quartz.nip85TrustedAssertions.users.UserAssertionEvent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -51,6 +52,7 @@ import kotlin.test.assertTrue
  * lock: the concurrency assertion below fails while reads are serialized and
  * passes once they run beside each other.
  */
+@OptIn(ExperimentalCoroutinesApi::class) // runTest's testScheduler.currentTime
 class BatchIngestConcurrencyTest {
     private val relayUrl = "wss://sot.test/".normalizeRelayUrl()
 

@@ -35,7 +35,9 @@ class PartialAnswerTest {
     @Test
     fun `a partial answer is typed, so a caller with another way to read can take it`() {
         val cut = assertFailsWith<PartialAnswer> { throw PartialAnswer("vespa searched only 54% of the corpus") }
-        assertTrue(cut is IllegalArgumentException, "still an IAE, so existing handlers keep working")
+        // Checked as a plain Throwable, so the assertion is made at run time, not by the compiler.
+        val thrown: Throwable = cut
+        assertTrue(thrown is IllegalArgumentException, "still an IAE, so existing handlers keep working")
         assertTrue(cut.message!!.contains("54%"))
     }
 

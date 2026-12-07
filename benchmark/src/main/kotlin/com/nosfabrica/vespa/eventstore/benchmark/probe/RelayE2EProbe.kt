@@ -195,20 +195,6 @@ object RelayE2EProbe {
         return System.nanoTime() - t0
     }
 
-    /** A Nostr filter as NIP-01 JSON — the handful of fields these shapes use. */
-    private fun Filter.toJson(): String =
-        buildString {
-            append('{')
-            val parts = ArrayList<String>()
-            kinds?.let { parts += "\"kinds\":${it.joinToString(",", "[", "]")}" }
-            authors?.let { parts += "\"authors\":${it.joinToString(",", "[", "]") { a -> "\"$a\"" }}" }
-            tags?.forEach { (k, v) -> parts += "\"#$k\":${v.joinToString(",", "[", "]") { x -> "\"$x\"" }}" }
-            limit?.let { parts += "\"limit\":$it" }
-            search?.let { parts += "\"search\":\"$it\"" }
-            append(parts.joinToString(","))
-            append('}')
-        }
-
     /** One WebSocket to a relay, one REQ at a time: REQ -> the ids it streamed -> EOSE. */
     private class Wire(
         url: String,

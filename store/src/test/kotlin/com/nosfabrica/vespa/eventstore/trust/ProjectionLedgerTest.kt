@@ -293,7 +293,7 @@ class ProjectionLedgerTest {
         }
 
         override suspend fun search(query: EventQuery): List<EventDoc> {
-            if (query.ids != null) searches++
+            searches++
             return inner.search(query)
         }
     }

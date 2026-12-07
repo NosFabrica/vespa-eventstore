@@ -109,8 +109,8 @@ class PhraseBandIT {
                     VespaEventStore.open(queryUrl, configUrl = configUrl).use { store ->
                         store.batchInsert(events)
                         var waited = 0
-                        while (store.count(Filter()).toInt() < events.size && waited++ < 120) delay(500)
-                        assertEquals(events.size, store.count(Filter()).toInt(), "the whole fixture is admitted")
+                        while (store.count(Filter()) < events.size && waited++ < 120) delay(500)
+                        assertEquals(events.size, store.count(Filter()), "the whole fixture is admitted")
                     }
                     VespaReputationIndex(queryUrl).use { reputation ->
                         reputation.putAll(scores.map { (pk, rank) -> ReputationDoc(pk, influenceScores = mapOf(ServiceKey(PROVIDER) to rank)) })

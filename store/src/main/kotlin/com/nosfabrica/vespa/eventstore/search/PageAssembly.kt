@@ -133,7 +133,7 @@ internal class PageAssembly(
             linkRerank
                 ?.takeIf { rerank -> queries.isNotEmpty() && queries.all { it.keepsEngineOrder() } && queries.any { rerank.linkersOf(it) != null } }
                 ?.requested(filters)
-        val recall = if (strength != null) queries.map(linkRerank!!::widened) else queries
+        val recall = if (strength != null) queries.map(linkRerank::widened) else queries
         val recalled =
             recallOrdered(
                 // Companions are deduplicated against the UNWIDENED queries they

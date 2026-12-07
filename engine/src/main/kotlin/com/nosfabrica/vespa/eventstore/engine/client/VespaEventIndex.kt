@@ -1657,7 +1657,7 @@ class VespaEventIndex(
             // speculative read installs its own) cannot tell, and learns nothing.
             val tracker = currentCoroutineContext()[ServedDegraded]
             val teaches = lease != null && slackShape != null && (if (q.acceptsPartial) tracker != null && !tracker.seen else tracker?.seen != true)
-            if (complete && teaches) slackMemory?.learn(slackShape!!, lease!!, hits.count { it.createdAt >= t } - limit, cut = false)
+            if (complete && teaches) slackMemory?.learn(slackShape, lease, hits.count { it.createdAt >= t } - limit, cut = false)
             if (!complete) {
                 // A gated query's tie window must stay gated (the exact variant
                 // — a [t,t] window is tiny) or the rerun would resurrect
@@ -1671,7 +1671,7 @@ class VespaEventIndex(
                 // Members already in hand whole stay whole: nothing to read for them again.
                 val whole = if (direct == null) null else hits.filter { it.createdAt == t && !it.isIdOnly() }.associateBy { it.id }
                 hits = newer + (if (whole.isNullOrEmpty()) ties else ties.map { whole[it.id] ?: it })
-                if (teaches && tracker?.seen != true) slackMemory?.learn(slackShape!!, lease!!, newer.size + group.size - limit, cut = true)
+                if (teaches && tracker?.seen != true) slackMemory?.learn(slackShape, lease, newer.size + group.size - limit, cut = true)
             }
         }
         return hits.sortedWith(SUMMARY_NEWEST_FIRST).take(limit)
@@ -1973,9 +1973,7 @@ class VespaEventIndex(
                 }
 
                 // The caller's own `since` decided it; the shape learned nothing.
-                else -> {
-                    Unit
-                }
+                else -> {}
             }
             answer
         }
@@ -2873,7 +2871,7 @@ class VespaEventIndex(
             }
             // Strictly past the group just emitted in full.
             if (boundary <= (query.since ?: Long.MIN_VALUE)) return
-            span = spanOfPage(hits, pageSize, boundary, previous = span).also { walkShape?.let { shape -> walkMemory?.remember(shape, RecencyWindowMemory.Recall.Window(it, pageSize)) } }
+            span = spanOfPage(hits, pageSize, boundary, previous = span).also { walkShape?.let { shape -> walkMemory.remember(shape, RecencyWindowMemory.Recall.Window(it, pageSize)) } }
             until = boundary - 1
         }
     }
