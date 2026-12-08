@@ -294,6 +294,33 @@ open class NostrSemanticsStoreTest {
         }
 
     /**
+     * A second domain pointed at this relay is this relay: a vanish sent to that name reached the
+     * server it names, so it erases and blocks here, on both the per-event and the bulk paths. One
+     * naming an unrelated relay is still stored inert.
+     */
+    @Test
+    fun `a vanish naming an alias of this relay erases and blocks, one naming another relay does not`() =
+        runBlocking {
+            val aliased = NostrSemanticsStore(index, relay = "wss://sot.test/".normalizeRelayUrl(), relayAliases = setOf("wss://alias.test/".normalizeRelayUrl()))
+            aliased.insert(note(at = 100))
+            aliased.insert(note(author = bob, at = 100))
+
+            aliased.insert(RequestToVanishEvent(id(), bob, 200, arrayOf(arrayOf("relay", "wss://elsewhere.test")), "", ""))
+            assertEquals(2, aliased.count(Filter(kinds = listOf(1))), "a vanish naming another relay is stored inert")
+
+            aliased.insert(RequestToVanishEvent(id(), alice, 200, arrayOf(arrayOf("relay", "wss://alias.test")), "", ""))
+            assertEquals(setOf(bob), aliased.query<Event>(Filter(kinds = listOf(1))).map { it.pubKey }.toSet(), "the alias's vanish erased alice's history")
+            val rejected = assertFailsWith<RejectedException> { aliased.insert(note(at = 150)) }
+            assertTrue(rejected.message!!.startsWith("blocked:"))
+            val bulk = aliased.batchInsert(listOf(note(at = 160)))
+            assertTrue(bulk.single() !is IEventStore.InsertOutcome.Accepted, "the bulk path blocks it too: $bulk")
+
+            // A vanish arriving in a batch erases through the alias as well.
+            aliased.batchInsert(listOf(RequestToVanishEvent(id(), bob, 300, arrayOf(arrayOf("relay", "wss://alias.test/")), "", ""), note(at = 400)))
+            assertEquals(setOf(alice), aliased.query<Event>(Filter(kinds = listOf(1))).map { it.pubKey }.toSet(), "bob's history went with the batch's vanish")
+        }
+
+    /**
      * Kind 38000 picks its class by tags (Quartz d792ebc4bf). The d-only spam that is most of the
      * kind on a live relay is still ADDRESSABLE: a newer one replaces the older by `d`. It is no
      * longer searchable. A ballot under the same kind number is found by its election.

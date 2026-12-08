@@ -89,6 +89,8 @@ internal class BulkRecordInsert(
     private val nowSecs: () -> Long,
     /** Addresses whose sweep a failed write left owing — see [OwedSweeps]. */
     private val owed: OwedSweeps = OwedSweeps(),
+    /** The other urls this relay answers at, inside NIP-62's scope like [relay]. */
+    private val aliases: Set<NormalizedRelayUrl> = emptySet(),
 ) {
     /** Stage D's attribute-only version reads, shared with [BulkMixedInsert]'s preload. */
     private val versionReads = VersionReads(index)
@@ -324,7 +326,7 @@ internal class BulkRecordInsert(
                 }
                 val vanishAt =
                     vanishes
-                        .mapNotNull { doc -> (doc.toEvent() as? RequestToVanishEvent)?.takeIf { it.shouldVanishFrom(relay) }?.createdAt }
+                        .mapNotNull { doc -> (doc.toEvent() as? RequestToVanishEvent)?.takeIf { it.vanishesFrom(relay, aliases) }?.createdAt }
                         .maxOrNull() ?: Long.MIN_VALUE
                 for (i in idxs) {
                     val e = events[i]

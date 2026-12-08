@@ -69,9 +69,11 @@ internal class BulkMixedInsert(
     private val sweepPage: Int,
     /** Addresses whose sweep a failed write left owing — see [OwedSweeps]. */
     private val owed: OwedSweeps = OwedSweeps(),
+    /** The other urls this relay answers at, inside NIP-62's scope like [relay]. */
+    private val aliases: Set<NormalizedRelayUrl> = emptySet(),
 ) {
     /** The vanish erase against the REAL index — the per-event path's paged [Deletions.sweep]. */
-    private val erase = Deletions(index, relay, sweepPage)
+    private val erase = Deletions(index, relay, sweepPage, aliases)
 
     /**
      * Preload, replay, write the diff. Callers hold the store's writer lock across the whole run,
@@ -88,7 +90,7 @@ internal class BulkMixedInsert(
         // per-event path runs, so the two cannot drift. Its guards are the
         // snapshot's own (SHARED_STRICT: no cache, probe every time), built
         // without reading the environment ([GuardOwners.forReplay]).
-        val replay = EventAdmission(snapshot, Deletions(snapshot, relay, sweepPage), GuardOwners.forReplay(snapshot), nowSecs)
+        val replay = EventAdmission(snapshot, Deletions(snapshot, relay, sweepPage, aliases), GuardOwners.forReplay(snapshot), nowSecs)
         val outcomes = events.map { replay.tryAdmit(it) }
         val after = snapshot.search(EventQuery())
         val afterIds = after.mapTo(HashSet()) { it.id }
@@ -114,7 +116,7 @@ internal class BulkMixedInsert(
         val vanishes =
             outcomes
                 .zip(events)
-                .mapNotNull { (outcome, e) -> (e as? RequestToVanishEvent)?.takeIf { outcome is IEventStore.InsertOutcome.Accepted && it.shouldVanishFrom(relay) } }
+                .mapNotNull { (outcome, e) -> (e as? RequestToVanishEvent)?.takeIf { outcome is IEventStore.InsertOutcome.Accepted && it.vanishesFrom(relay, aliases) } }
                 .groupBy { it.pubKey }
                 .values
                 .map { owned -> owned.maxBy { it.createdAt } }

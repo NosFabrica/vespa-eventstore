@@ -228,10 +228,16 @@ class NostrSemanticsStore(
     /**
      * Ids removed per lock hold by [deleteExpiredEvents], or null — the
      * default — for `VESPA_EXPIRY_SWEEP_PAGE` ([EngineTuning.expirySweepPage]).
-     * Internal — a test seam, like [sweepPage]. LAST, so no positional
-     * argument shifts.
+     * Internal — a test seam, like [sweepPage]. After every earlier
+     * parameter, so no positional argument shifts.
      */
     internal val expirySweepPage: Int? = null,
+    /**
+     * Other urls that reach this same relay besides [relay] (a second domain
+     * pointed at it). NIP-62 honours a vanish naming any of them, since the
+     * request reached the server it names. LAST, so no positional argument shifts.
+     */
+    val relayAliases: Set<NormalizedRelayUrl> = emptySet(),
 ) : LensedEventStore {
     init {
         require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
@@ -290,7 +296,7 @@ class NostrSemanticsStore(
      */
     private suspend fun lensedRanked(queries: List<EventQuery>): List<EventQuery> = lensed(queries).let { lensedQueries -> intent?.apply(lensedQueries) ?: lensedQueries }
 
-    private val deletions = Deletions(index, relay, sweepPage)
+    private val deletions = Deletions(index, relay, sweepPage, relayAliases)
 
     /** Addresses a failed write left owing the sweep of the versions its winner replaced — every write path's. */
     private val owedSweeps = OwedSweeps()
@@ -476,9 +482,9 @@ class NostrSemanticsStore(
     /** Which split path holds an id — the guard for ids that do not fix their kind ([CrossPathIds]). */
     private val crossPathIds = CrossPathIds()
 
-    private val bulkRecords = BulkRecordInsert(index, relay, guards, nowSecs, owedSweeps)
+    private val bulkRecords = BulkRecordInsert(index, relay, guards, nowSecs, owedSweeps, relayAliases)
 
-    private val bulkMixed = BulkMixedInsert(index, relay, nowSecs, guards, sweepPage, owedSweeps)
+    private val bulkMixed = BulkMixedInsert(index, relay, nowSecs, guards, sweepPage, owedSweeps, relayAliases)
 
     /**
      * Trust-relevant writes take the trust gate; everything else takes only
