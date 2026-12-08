@@ -20,12 +20,17 @@
  */
 package com.nosfabrica.vespa.eventstore.trust
 
+import com.nosfabrica.vespa.eventstore.AcceptPartial
+import com.nosfabrica.vespa.eventstore.PartialServed
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.ReputationIndex
+import com.nosfabrica.vespa.eventstore.engine.ServedDegraded
 import com.nosfabrica.vespa.eventstore.engine.doc.ServiceKey
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.vitorpamplona.quartz.nip85TrustedAssertions.list.TrustProviderListEvent
 import com.vitorpamplona.quartz.nip85TrustedAssertions.users.UserAssertionEvent
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
 
 /**
  * WHY THIS PUBKEY SEES WHAT IT SEES — every fact behind one ranked read, in
@@ -41,6 +46,14 @@ import com.vitorpamplona.quartz.nip85TrustedAssertions.users.UserAssertionEvent
  *
  * Read-only. Every field is a fact, not a verdict — [Explanation.summary] says
  * which fact is the reason, and says nothing when none of them is.
+ *
+ * WHILE A NODE IS DOWN, under the caller's [AcceptPartial]: the engine reads
+ * take what the cluster can still search, the lens comes from the pass a
+ * served read would use ([TrustRecompute.servingProviderMap]), and the answer
+ * says it is partial ([Explanation.partial], and the caller's [PartialServed]). Strict, it refused for the whole
+ * outage, which is exactly when an operator asks why ranked pages are empty.
+ * The reputation parent is a document get, never a search, so its cells are
+ * exact either way; a COUNT of zero lists or cards may be the missing node.
  */
 internal class TrustExplain(
     private val index: EventIndex,
@@ -71,6 +84,13 @@ internal class TrustExplain(
         val storedFollowersService: String? = followersService,
         /** Seconds since the cached pass was issued; null while none is cached. */
         val passAgeSecs: Long? = null,
+        /**
+         * Whether any fact here was read from PART of the corpus (a node down,
+         * the read under [AcceptPartial]): a zero among [profiles],
+         * [providerLists] and [cardsAbout] may then be documents on the node
+         * that did not answer, and the lens may come from the lists that did.
+         */
+        val partial: Boolean = false,
     ) {
         /** Whether the cached pass resolves this observer differently than their stored 10040 does. */
         val passDisagrees: Boolean
@@ -84,6 +104,11 @@ internal class TrustExplain(
         val summary: String
             get() =
                 when {
+                    providerLists == 0 && partial -> {
+                        "no kind-10040 among the lists the cluster could still search: this observer may have none, " +
+                            "or theirs may be on the node that is down"
+                    }
+
                     providerLists == 0 -> {
                         "no kind-10040: this observer has no lens, so a ranked read has nothing to resolve"
                     }
@@ -118,18 +143,37 @@ internal class TrustExplain(
                 "lens(rank=${rankService?.take(16) ?: "-"}, followers=${followersService?.take(16) ?: "-"}) " +
                 "pass=${passAgeSecs?.let { "${it}s" } ?: "-"} " +
                 "cardsAbout=$cardsAbout parent=$parentExists cells=$influenceCells/$followerCells " +
-                "fromLens(rank=${rankCellFromLens ?: "-"}, followers=${followersCellFromLens ?: "-"}) — $summary"
+                "fromLens(rank=${rankCellFromLens ?: "-"}, followers=${followersCellFromLens ?: "-"}) — $summary" +
+                (if (partial) " [partial: read while part of the corpus was unreachable]" else "")
     }
 
     suspend fun explain(pubkey: String): Explanation {
-        val profiles = index.search(EventQuery(kinds = listOf(0), authors = listOf(pubkey), limit = 1)).size
+        val acceptsPartial = currentCoroutineContext()[AcceptPartial] != null
+        // Its own tracker, so [Explanation.partial] covers this call's reads and no other.
+        val degraded = ServedDegraded()
+        val explanation = withContext(degraded) { explainUnder(pubkey, acceptsPartial) { degraded.seen } }
+        // Told to the caller's [PartialServed] too, as a served read tells it.
+        if (explanation.partial) currentCoroutineContext()[PartialServed]?.served = true
+        return explanation
+    }
+
+    private suspend fun explainUnder(
+        pubkey: String,
+        acceptsPartial: Boolean,
+        servedPartial: () -> Boolean,
+    ): Explanation {
+        fun read(q: EventQuery) = if (acceptsPartial) q.copy(acceptsPartial = true) else q
+        val profiles = index.search(read(EventQuery(kinds = listOf(0), authors = listOf(pubkey), limit = 1))).size
         // Live lists only, as the pass reads them: an expired 10040 not yet swept
         // would otherwise read as a pass that disagrees with it, which no
         // refresh can ever fix.
-        val lists = index.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(pubkey), notExpiredAt = nowSecs(), limit = 1))
-        val lens = recompute.providerMap().lensOf(pubkey)
+        val lists = index.search(read(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(pubkey), notExpiredAt = nowSecs(), limit = 1)))
+        // The pass a served read resolves through: strict when it can be built, else (under
+        // AcceptPartial, a node down, the cache cold) the one read from the lists that answered.
+        val providers = if (acceptsPartial) recompute.servingProviderMap() else recompute.providerMap()
+        val lens = providers.lensOf(pubkey)
         val stored = ProviderMap.providersOf(lists).lensOf(pubkey)
-        val cards = index.search(EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to listOf(pubkey)), limit = MAX_CARDS)).size
+        val cards = index.search(read(EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to listOf(pubkey)), limit = MAX_CARDS))).size
         val parent = reputations.get(pubkey)
         return Explanation(
             pubkey = pubkey,
@@ -146,6 +190,7 @@ internal class TrustExplain(
             storedRankService = stored.rank,
             storedFollowersService = stored.followers,
             passAgeSecs = recompute.providerAgeSecs(),
+            partial = providers.partial || servedPartial(),
         )
     }
 

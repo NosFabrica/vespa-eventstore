@@ -4,6 +4,19 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## The trust explanation answers while a content node is down (2026-12)
+
+`VespaEventStore.explainTrust` refused for as long as any content node was missing, because
+its reads were strict: during an outage, the one call that says why ranked pages are empty
+answered `PartialAnswer`. Under the caller's `withContext(AcceptPartial)` it now reads what the
+cluster can still search, resolves the lens from the pass a served read uses (the cached one,
+else the 30 s pass read from the lists that answered), and ends its line with
+`[partial: read while part of the corpus was unreachable]`. A `PartialServed` beside it reports
+the same. The parent's cells are a document get and stay exact; a zero list or card count on a
+partial line may be the missing node, and the summary says so for a missing 10040. Without
+`AcceptPartial` nothing changes: it still refuses. For up to 30 s after the node returns the
+line can still say partial, because the lens comes from that held pass, as served reads' do.
+
 ## A deep ranked page is reranked to its own depth; a caller can bound the engine's work (2026-12)
 
 **Deep ranked pages.** A ranked read (`search` or `text2`) with `limit` above the profile's
