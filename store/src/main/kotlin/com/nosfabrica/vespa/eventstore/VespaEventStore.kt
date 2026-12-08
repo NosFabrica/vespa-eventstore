@@ -468,6 +468,8 @@ class VespaEventStore internal constructor(
              * deploy throws [SchemaDeployException].
              */
             schema: SchemaDeploy = if (autoDeploy) SchemaDeploy.IF_ABSENT else SchemaDeploy.NEVER,
+            /** Other urls that reach this relay besides [relay]; NIP-62 honours a vanish naming any of them. */
+            relayAliases: Set<NormalizedRelayUrl> = emptySet(),
         ): VespaEventStore {
             require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
                 "readOnly with writers = SINGLE_WRITER: a store that writes nothing cannot be the only writer of its index"
@@ -501,6 +503,7 @@ class VespaEventStore internal constructor(
                 NostrSemanticsStore(
                     trust,
                     relay = relay,
+                    relayAliases = relayAliases,
                     writers = writers,
                     guardRefreshMillis = guardRefreshSeconds * 1000,
                     providerRefreshMillis = providerRefreshSeconds * 1000,

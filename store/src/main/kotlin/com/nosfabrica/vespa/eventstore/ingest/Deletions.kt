@@ -55,6 +55,8 @@ internal class Deletions(
      * materialize every doomed event in one list.
      */
     private val sweepPage: Int,
+    /** The other urls this relay answers at; a vanish naming one is a vanish from [relay]. */
+    private val aliases: Set<NormalizedRelayUrl> = emptySet(),
 ) {
     /** How an a-tag deletion reads its victims: as stubs, unless a decorator needs them whole. */
     private val versionReads = VersionReads(index)
@@ -112,10 +114,10 @@ internal class Deletions(
         }
     }
 
-    /** NIP-62: a stored vanish request by this event's OWNER covering [relay] blocks their events up to its time. */
+    /** NIP-62: a stored vanish request by this event's OWNER covering [relay] or an alias blocks their events up to its time. */
     suspend fun isVanished(event: Event): Boolean {
         val vanishes = index.search(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = listOf(event.owner()), since = event.createdAt))
-        return vanishes.any { doc -> (doc.toEvent() as? RequestToVanishEvent)?.shouldVanishFrom(relay) == true }
+        return vanishes.any { doc -> (doc.toEvent() as? RequestToVanishEvent)?.vanishesFrom(relay, aliases) == true }
     }
 
     /**
@@ -189,7 +191,7 @@ internal class Deletions(
     }
 
     /**
-     * NIP-62 enforcement: when the request covers [relay], erase the owner's
+     * NIP-62 enforcement: when the request covers [relay] or an alias, erase the owner's
      * history STRICTLY BEFORE its created_at, as Quartz's STORE-D07 (and its
      * SQLite trigger, `created_at < NEW.created_at`) draws the horizon: an
      * event already stored at the request's own second survives it. Blocking
@@ -200,7 +202,7 @@ internal class Deletions(
      * request itself is only stored after this runs.
      */
     suspend fun applyVanish(ev: RequestToVanishEvent) {
-        if (!ev.shouldVanishFrom(relay)) return
+        if (!ev.vanishesFrom(relay, aliases)) return
         sweep(EventQuery(owners = listOf(ev.pubKey), until = ev.createdAt - 1))
     }
 
@@ -384,3 +386,13 @@ internal class Deletions(
         const val TARGET_GET_FANOUT = 16
     }
 }
+
+/**
+ * NIP-62's scope for a relay known by more than one url: the request names [relay], one of
+ * [aliases] (another domain pointed at the same server), or every relay. A relay that answers at
+ * a name honours a vanish sent to that name.
+ */
+internal fun RequestToVanishEvent.vanishesFrom(
+    relay: NormalizedRelayUrl?,
+    aliases: Set<NormalizedRelayUrl>,
+): Boolean = shouldVanishFrom(relay) || aliases.any { shouldVanishFrom(it) }
