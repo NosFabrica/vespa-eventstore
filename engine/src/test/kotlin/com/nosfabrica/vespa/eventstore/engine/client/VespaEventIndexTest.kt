@@ -2956,6 +2956,49 @@ class VespaEventIndexTest {
         }
 
     /**
+     * A LIMIT-LESS READ NEVER ASKS FOR EVERYTHING. Its `hits` was Int.MAX_VALUE, which Vespa's
+     * multi-node dispatch allocates arrays for up front: "Requested array size exceeds VM limit",
+     * and the container exited (two content nodes, 2026-12-09). The mock refuses past 40 to stand
+     * in for that. Up to 20 hits goes as asked; past it, the read is asked at 5 first and then at
+     * the count the engine reported, so it is whole in two queries and small in one.
+     */
+    @Test
+    fun `a limit-less read is asked at the size the engine counted, never at Int MAX_VALUE`() =
+        runBlocking {
+            val ivy = "da".repeat(32)
+            seedBulk((0 until 30).map { doc(kind = 1, pubkey = ivy, at = 1_700_000_000L + it) })
+            seed(doc(kind = 7, pubkey = ivy, at = 1_700_000_100L))
+            val all = EventQuery(kinds = listOf(1), authors = listOf(ivy))
+            val few = EventQuery(kinds = listOf(7), authors = listOf(ivy))
+
+            // The default ceiling: the first ask is FIRST_ASK_HITS, whatever "everything" says.
+            var before = mock.searchRequests.size
+            assertEquals(reference.search(all).map { it.id }, index.search(all).map { it.id })
+            val asked = mock.searchRequests.drop(before).map { it.getValue("hits").toInt() }
+            assertTrue(asked.all { it <= VespaEventIndex.FIRST_ASK_HITS }, "no request asks for everything: $asked")
+
+            mock.refuseHitsAbove = 40
+            try {
+                VespaEventIndex(mock.url, dataBounds = false, directHitsMax = 20, firstAskHits = 5).use { sized ->
+                    before = mock.searchRequests.size
+                    assertEquals(reference.search(all).map { it.id }, sized.search(all).map { it.id }, "every match, in order")
+                    val sent = mock.searchRequests.drop(before).map { it.getValue("hits") }
+                    assertEquals(listOf("5", (30 + 30 / 8 + 1).toString()), sent, "the first ask, then the count with headroom")
+
+                    // A write decision's read is held to the whole match set on what it SERVES:
+                    // the first ask is short by design and must not be refused as a cut.
+                    assertEquals(30, sized.search(all.copy(complete = true)).size)
+
+                    before = mock.searchRequests.size
+                    assertEquals(1, sized.search(few).size)
+                    assertEquals(listOf("5"), mock.searchRequests.drop(before).map { it.getValue("hits") }, "a small answer is one query")
+                }
+            } finally {
+                mock.refuseHitsAbove = null
+            }
+        }
+
+    /**
      * THE REQ PATH UNDER THE SAME CAP. A recency read asked for `limit +
      * TIE_SLACK` hits however close the limit sat to a deployed `maxHits`, so a
      * REQ the cap admits (limit 48 under a cap of 48) was refused 400 for this

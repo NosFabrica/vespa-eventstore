@@ -36,7 +36,11 @@ deployment, that invariant must survive:
     supersession). A guard read that errors out fails the write it was
     guarding. If you need to bound query cost, bound it where the filters are
     built, not here. For dumping the whole corpus, use a visit rather than a
-    large search either way.
+    large search either way. The ceiling is not what the store ASKS for: Vespa's
+    multi-node dispatch allocates by the hits requested, and `hits=2147483647`
+    crashes its container ("Requested array size exceeds VM limit"). So a
+    limit-less read is asked at 10,000 first, and then again at the size the
+    engine counted (`VespaEventIndex.searchSized`).
 
     `grouping.globalMaxGroups`: `count`, distinct-count, the kind histogram
     and the distinct-author sweep are all deliberately `max()`-less so they

@@ -295,6 +295,14 @@ class VespaEventIndex(
      * The `recency.fetch.direct` / `.idfirst` counters show the split.
      */
     private val idFirstMaxDirectHits: Int = tuning.idFirstMaxDirectHitsOrEnv(),
+    /**
+     * The most `hits` one `/search/` request is sent as asked ([searchSized]); above it the
+     * request is first sent at [firstAskHits] and asked again at the size the engine counted.
+     * Exposed, like [tiePrefixQueries], so a test can cross it with a few dozen documents. Last.
+     */
+    private val directHitsMax: Int = DIRECT_HITS_MAX,
+    /** The first ask of a request past [directHitsMax] ([searchSized]). Last, beside it. */
+    private val firstAskHits: Int = FIRST_ASK_HITS,
 ) : EventIndex {
     private val documentApi = EndpointRotation(feedEndpoints, baseUrl)
 
@@ -2343,21 +2351,19 @@ class VespaEventIndex(
      *
      * "Everything" is Int.MAX_VALUE by default — Vespa's `hits` defaults to
      * TEN when omitted, and the bundled query profile raises `maxHits` to let
-     * the big value through. That is safe on ONE content node because the hit
-     * collector sizes from what MATCHES, not from what was asked (measured —
-     * see the bundled query profile's comment). Multi-node dispatch does NOT
-     * have that property: its merge path allocates by the REQUESTED hits, so
-     * Int.MAX_VALUE kills the jdisc container outright with "Requested array
-     * size exceeds VM limit" (observed 2026-08-17, 2-node content cluster —
-     * a crash loop re-triggered on every recovery by whichever fetch-all
-     * caller retried first).
+     * the big value through. It is a CEILING, never what a request asks for:
+     * multi-node dispatch allocates by the REQUESTED hits, and Int.MAX_VALUE
+     * killed the jdisc container outright with "Requested array size exceeds
+     * VM limit" (2026-08-17 and 2026-12-09, two content nodes). [searchSized]
+     * asks a read past [DIRECT_HITS_MAX] at [FIRST_ASK_HITS] first, then at
+     * the size the engine counted.
      *
-     * Operators who cap `maxHits` in their deployed query profile (the
-     * multi-node survival move) must set VESPA_UNBOUNDED_HITS to the same
-     * value: no-limit queries then stay inside the engine's ceiling, and a
-     * caller's explicit limit above it still fails loudly at the engine —
-     * that rejection is the operator's cap working, not a bug here. The
-     * ceiling itself is the [unboundedHits] constructor parameter.
+     * Operators who cap `maxHits` in their deployed query profile must set
+     * VESPA_UNBOUNDED_HITS to the same value: no-limit queries then stay
+     * inside the engine's ceiling, and a caller's explicit limit above it
+     * still fails loudly at the engine — that rejection is the operator's cap
+     * working, not a bug here. The ceiling itself is the [unboundedHits]
+     * constructor parameter.
      */
     private fun hitsFor(query: EventQuery): Int = query.limit ?: unboundedHits
 
@@ -3774,7 +3780,7 @@ class VespaEventIndex(
         vq: VespaQuery,
         hits: Int,
     ): SearchRoot {
-        val first = searchRootOnce(vq, hits)
+        val first = searchSized(vq, hits)
         if (!authorClusters.sharded) return first
         // Never past what the engine serves one request: an operator capping maxHits caps
         // [unboundedHits] with it, and a refetch over it would turn a short page into a 400.
@@ -3788,10 +3794,65 @@ class VespaEventIndex(
             // The page size is the yql's own `limit` where it has one, which wins over `hits`:
             // raising `hits` alone answers the same page again (the first cut did).
             // A `select` read's page size is its form's limit, sent as `hits`: raised with it.
-            val raised = withYqlLimit(vq.yql, asked)?.let { vq.copy(yql = it) } ?: vq
-            root = searchRootOnce(raised.select?.let { raised.copy(select = it.withLimit(asked)) } ?: raised, asked)
+            root = searchSized(pagedAt(vq, asked), asked)
         }
         return distinctHits(root).trimmedTo(hits)
+    }
+
+    /**
+     * [vq] with its page size set to [n] wherever it carries one: the yql's own `limit`, which
+     * wins over `hits` (raising `hits` alone answers the same page again), and a `select` read's
+     * form limit, which is sent AS `hits`. A query with neither is [vq] itself: `hits` is its page.
+     */
+    private fun pagedAt(
+        vq: VespaQuery,
+        n: Int,
+    ): VespaQuery {
+        val limited = withYqlLimit(vq.yql, n)?.let { vq.copy(yql = it) } ?: vq
+        return limited.select?.let { limited.copy(select = it.withLimit(n)) } ?: limited
+    }
+
+    /**
+     * [searchRootOnce], never ASKING for more hits than the engine has counted. A query with no
+     * limit asks for "everything" ([unboundedHits], Int.MAX_VALUE by default), which one content
+     * node takes for free: its hit collector sizes from what matches. Dispatch over MORE than one
+     * content node does not. Vespa's `InterleavedSearchInvoker` (8.763) allocates by what was
+     * REQUESTED: `new ArrayList<>(query.getHits())` for every node's answer and
+     * `new ArrayList<>(offset + hits)` for the merge, so `hits=2147483647` throws "Requested
+     * array size exceeds VM limit", and the container exits under `-XX:+ExitOnOutOfMemoryError`.
+     * Reproduced on a two-node cluster 2026-12-09 (8.763.13 and 8.797.12) by any limit-less
+     * read; first seen 2026-08-17, a crash loop re-triggered by whichever fetch-all caller
+     * retried first.
+     *
+     * So a request for at most [directHitsMax] hits (a caller's own limit, a walk's page, an
+     * operator's capped [unboundedHits]) is sent as asked: its cost is the caller's, and bounded.
+     * One past it is first sent at [firstAskHits]. An answer that came back short of that, or
+     * whose `totalCount` it already holds, IS the whole answer: one query, as before, for the
+     * guard reads of the write path that match a handful. Otherwise it is asked again at the
+     * count, with headroom for writes landing in between, never past [hits]; each re-ask is
+     * sized from the newest count, at most [MAX_SIZED_REASKS] times. What the engine allocates
+     * is then the size of the answer, which a read of everything pays to hold anyway.
+     *
+     * A `complete` read (a write decision's guard) is held to [SearchRoot.requireEverything] on
+     * the answer it is SERVED, never on the first ask, which may be short by design.
+     */
+    private suspend fun searchSized(
+        vq: VespaQuery,
+        hits: Int,
+    ): SearchRoot {
+        if (hits <= directHitsMax) return searchRootOnce(vq, hits)
+        var asked = minOf(firstAskHits, hits)
+        var root = searchRootOnce(pagedAt(vq, asked), asked, servedWhole = false)
+        var reasks = 0
+        while (root.children.size >= asked && root.fields.totalCount > asked && asked < hits && reasks < MAX_SIZED_REASKS) {
+            val counted = root.fields.totalCount.toLong()
+            asked = minOf(hits.toLong(), counted + counted / SIZED_HEADROOM_DIVISOR + 1).toInt()
+            root = searchRootOnce(pagedAt(vq, asked), asked, servedWhole = false)
+            reasks++
+        }
+        if (reasks > 0) IngestStats.timed(SIZED_REASK_STAGE) { }
+        if (vq.complete) root.requireEverything()
+        return root
     }
 
     private fun SearchRoot.trimmedTo(hits: Int): SearchRoot = if (children.size <= hits) this else SearchRoot(children.take(hits), coverage, fields, errors)
@@ -3805,6 +3866,11 @@ class VespaEventIndex(
     private suspend fun searchRootOnce(
         vq: VespaQuery,
         hits: Int,
+        /**
+         * False on [searchSized]'s asks: a `complete` read is then checked for coverage here and
+         * for its whole match set by [searchSized], on the answer it serves.
+         */
+        servedWhole: Boolean = true,
     ): SearchRoot {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
         val sent = if (EventYql.P_MATCH_PHASE_MAX_HITS in vq.params && servingNodes.get() != 1) vq.copy(params = vq.params - EventYql.P_MATCH_PHASE_MAX_HITS) else vq
@@ -3862,9 +3928,9 @@ class VespaEventIndex(
         }
         refusal?.let { throw it }
         if (root.coverage.missingDocuments) ServedDegraded.markCurrent()
-        if (vq.complete) {
+        if (vq.complete && servedWhole) {
             root.requireEverything()
-        } else if (vq.completeCoverage) {
+        } else if (vq.complete || vq.completeCoverage) {
             root.requireFull()
         }
         return root
@@ -4138,6 +4204,29 @@ class VespaEventIndex(
 
         /** How many times a sharded page that lost repeats is asked again, each for twice the hits ([searchRoot]). */
         private const val MAX_REPEAT_REFETCHES = 4
+
+        /**
+         * The most `hits` one request is sent as asked ([searchSized]). A million is 4 MB per
+         * array Vespa's multi-node dispatch allocates for it, one per node and one for the merge:
+         * an explicit limit's size, never "everything".
+         */
+        internal const val DIRECT_HITS_MAX = 1_000_000
+
+        /**
+         * The first ask of a request past [DIRECT_HITS_MAX] ([searchSized]): a limit-less read's.
+         * Big enough that the guard reads of the write path, which match a handful, are one
+         * query; small enough (40 KB an array) to send on every one of them.
+         */
+        internal const val FIRST_ASK_HITS = 10_000
+
+        /** How many times [searchSized] asks again when writes outgrew its last count. */
+        private const val MAX_SIZED_REASKS = 4
+
+        /** The headroom [searchSized] adds to a count: an eighth of it (past [FIRST_ASK_HITS], over a thousand). */
+        private const val SIZED_HEADROOM_DIVISOR = 8
+
+        /** Ticked once per read [searchSized] asked again: a limit-less read that matched more than its first ask. */
+        internal const val SIZED_REASK_STAGE = "search.sized.reask"
 
         /**
          * The FED column generations a schema can predate — the near tier, the

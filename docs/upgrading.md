@@ -4,6 +4,18 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A limit-less read no longer crashes a multi-node Vespa (2026-12)
+
+A query with no `limit` asked Vespa for `hits=2147483647`. One content node takes that for free,
+but dispatch over two or more allocates arrays by the hits REQUESTED (`InterleavedSearchInvoker`:
+one per node's answer and one for the merge), so the query container died with "Requested array
+size exceeds VM limit" and restarted into the next such read. Reproduced on a two-content-node
+Vespa 8.763.13 (and 8.797.12) with one curl. Requests for at most 1,000,000 hits are sent as asked.
+A limit-less read is sent at 10,000 first. If the engine counted more than that, it is asked again
+at the count plus an eighth, and `search.sized.reask` ticks once for that read. A small answer
+is still one query; a big one is two. `VESPA_UNBOUNDED_HITS` and the query profile's
+`maxHits` are unchanged, and the same cap still applies to the size of the second ask.
+
 ## A ranked REQ no longer fails while a node is down and the provider map is cold (2026-12)
 
 `liveGate(filters)` resolved every observer's lens strictly before building its rules, though a
