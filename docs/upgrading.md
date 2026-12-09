@@ -4,7 +4,7 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
-## A read that must see everything pages past the hits cap instead of failing forever (2026-12)
+## A limit-less read is paged past the hits cap, or booked as cut (2026-12)
 
 A `complete` read (the trust drain's derive fetch, the service walk's card read, the 10040
 provider read) that matched more than `VESPA_UNBOUNDED_HITS` (the query profile's `maxHits`) was
@@ -15,11 +15,23 @@ walks its ids in pages inside the cap (the same walk NIP-77 snapshots use, which
 second too dense for one page by id prefix), reads the documents by id in chunks inside the cap,
 and is served only if the ids walked equal the count the engine reported and every document was
 found; otherwise it is refused as before and the caller retries. `search.complete.paged` ticks
-once per such read. A `complete` read asking past 10,000 hits is now asked at 10,000 first under
-any cap, and refused on that answer's count when the count is over the cap, so a capped
-deployment no longer reads the cap's worth of documents (100,000) only to throw them away. A read
-that fits the cap is the one or two queries it was. The cap itself, and raising it, are unchanged
-advice: keep it.
+once per such read.
+
+A limit-less read that is NOT `complete` was served the cap's worth and nothing said so. Where
+the walk can serve it (no search terms, an unranked or recency profile; the provider pass read
+while a node is down is one) it is now paged the same way, without the strict count check, and
+`search.paged` ticks. Where it cannot (a ranked or searching read with no limit: a NIP-77
+snapshot of a NIP-50 filter, a COUNT union's ranked branch) it is still served cut, and is now
+booked: `search.cut` ticks, and the `degraded-reads` line gains a `hits-cap` row for its profile
+and shape, "served", whose percentage is the share of the match set served and whose document
+count is the matches counted. A `sized-short` row is the same cut on an uncapped deployment, where
+writes outgrew four re-asks of the count.
+
+Cost: a limit-less read that can be paged, under a cap above 10,000, is asked at 10,000 first and
+then at its count, so one matching between 10,000 and the cap takes two queries where it took
+one, and one past the cap is refused on that first answer rather than after reading the cap's
+worth of documents. A read that fits the cap serves the same answer. The cap itself, and raising
+it, are unchanged advice: keep it.
 
 ## A limit-less read no longer crashes a multi-node Vespa (2026-12)
 

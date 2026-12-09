@@ -27,6 +27,7 @@ import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.CostLedger
+import com.nosfabrica.vespa.eventstore.engine.metrics.DegradedReads
 import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import com.nosfabrica.vespa.eventstore.engine.metrics.withActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -45,6 +46,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 /**
  * [VespaEventIndex] against [MockVespaEngine]: every operation goes over real
@@ -3066,6 +3068,53 @@ class VespaEventIndexTest {
                 mock.refuseHitsAbove = null
                 mock.hitsCap = null
                 mock.scrambleTieOrder = false
+            }
+        }
+
+    /**
+     * A LIMIT-LESS READ IS NOT CUT AT THE CAP WITHOUT SAYING SO. A read the id walk serves in its
+     * own order (no terms, unranked) is paged like a `complete` one, on both front doors and when
+     * it accepts a partial answer (the provider pass read while a node is down), so it is served
+     * whole under a cap of 48. A ranked, searching read cannot be walked in its order: it is still
+     * served the cap, and now booked as cut, so an operator sees it on the degraded-reads line.
+     *
+     * Verified to fail without the change: the plain read served 48 of 130, and the searching
+     * read's cut booked no `hits-cap` row.
+     */
+    @Test
+    fun `a limit-less read cut by the hits cap is paged, or booked where it cannot be`() =
+        runBlocking {
+            val yan = "e3".repeat(32)
+            val docs =
+                (0 until 130).map {
+                    doc(kind = 1, pubkey = yan, at = 1_700_000_000L + it % 40, search = SearchFields(text = "pizza night"))
+                }
+            seedBulk(docs)
+            val plain = EventQuery(kinds = listOf(1), authors = listOf(yan))
+            val expected = reference.search(plain).map { it.id }
+            mock.refuseHitsAbove = 48
+            mock.hitsCap = 48
+            mock.scrambleTieOrder = true
+            DegradedReads.reset()
+            try {
+                VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false).use { capped ->
+                    assertEquals(expected, capped.search(plain).map { it.id }, "search: every match, in NIP-01 order")
+                    assertEquals(expected, capped.rawSearch(plain).map { it.id }, "rawSearch: the same")
+                    assertEquals(expected, capped.search(plain.copy(acceptsPartial = true)).map { it.id }, "a read taking a partial answer is paged too")
+                    assertTrue(DegradedReads.snapshot().none { PartialAnswer.HITS_CAP in it.flags }, "a paged read is not a cut: ${DegradedReads.line()}")
+
+                    val searching = plain.copy(search = "pizza")
+                    assertEquals(48, capped.search(searching).size, "a searching read is still served the cap")
+                    val row = DegradedReads.snapshot().singleOrNull { PartialAnswer.HITS_CAP in it.flags } ?: fail("the cut is booked: ${DegradedReads.line()}")
+                    assertEquals(130L, row.lastDocuments, "with the matches counted")
+                    assertEquals(48 * 100 / 130, row.lastCoverage, "and the share served")
+                    assertFalse(row.refused)
+                }
+            } finally {
+                mock.refuseHitsAbove = null
+                mock.hitsCap = null
+                mock.scrambleTieOrder = false
+                DegradedReads.reset()
             }
         }
 
