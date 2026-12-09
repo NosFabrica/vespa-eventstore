@@ -23,6 +23,13 @@
      including none, is the store contract: IEventStore.query() returns a List,
      so materializing the match set is inherent, not a choice this layer makes.
 
+     ONE CONTENT NODE ONLY. Dispatch over two or more (InterleavedSearchInvoker)
+     allocates arrays by the hits REQUESTED, and hits=2147483647 kills the
+     container: "Requested array size exceeds VM limit" (8.763.13, two nodes,
+     2026-12-09). So the ceiling stays here, and the store never ASKS for it:
+     a limit-less read is sent at 10,000 hits, then again at the size the
+     engine counted (VespaEventIndex.searchSized).
+
      grouping.globalMaxGroups: while this ceiling is on, Vespa fails any
      grouping pipeline that has no max() outright ("Cannot return unbounded
      number of groups"). Every aggregation this store issues — count, distinct

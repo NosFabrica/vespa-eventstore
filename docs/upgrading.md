@@ -4,6 +4,43 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A limit-less read no longer crashes a multi-node Vespa (2026-12)
+
+A query with no `limit` asked Vespa for `hits=2147483647`. One content node takes that for free,
+but dispatch over two or more allocates arrays by the hits REQUESTED (`InterleavedSearchInvoker`:
+one per node's answer and one for the merge), so the query container died with "Requested array
+size exceeds VM limit" and restarted into the next such read. Reproduced on a two-content-node
+Vespa 8.763.13 (and 8.797.12) with one curl. Requests for at most 1,000,000 hits are sent as asked.
+A limit-less read is sent at 10,000 first. If the engine counted more than that, it is asked again
+at the count plus an eighth, and `search.sized.reask` ticks once for that read. A small answer
+is still one query; a big one is two. `VESPA_UNBOUNDED_HITS` and the query profile's
+`maxHits` are unchanged, and the same cap still applies to the size of the second ask.
+
+## A ranked REQ no longer fails while a node is down and the provider map is cold (2026-12)
+
+`liveGate(filters)` resolved every observer's lens strictly before building its rules, though a
+rule needs only the observer, the floor and the words, and each live event resolves its own lens
+(deferring while the map is unknown). A relay builds the gate before the replay, outside
+`AcceptPartial`, so on a relay restarted during an outage (or after any 10040 write emptied the
+cache) every ranked REQ, signed-in or `observer:`, was CLOSED with "PARTIAL answer" before it read
+a stored row, while `include:spam` reads answered. Reproduced on a two-content-node Vespa 8.763.13
+with one node stopped and the relay restarted; with the fix the same REQs get their partial page,
+the relay's `partial:` notice, and EOSE. Building the gate now reads nothing. What a gate admits
+is unchanged.
+
+## The trust explanation answers while a content node is down (2026-12)
+
+`VespaEventStore.explainTrust` refused for as long as any content node was missing, because
+its reads were strict: during an outage, the one call that says why ranked pages are empty
+answered `PartialAnswer`. Under the caller's `withContext(AcceptPartial)` it now reads what the
+cluster can still search, resolves the lens from the pass a served read uses (the cached one,
+else the 30 s pass read from the lists that answered), and ends its line with
+`[partial: read while part of the corpus was unreachable]`. A `PartialServed` beside it reports
+the same. The parent's cells are a document get and stay exact; a zero list or card count on a
+partial line may be the missing node, and the summary says so for a missing 10040. Without
+`AcceptPartial` nothing changes: it still refuses. For up to 30 s after the node returns the
+line can still say partial, because the lens comes from that held pass, as served reads' do.
+
 ## A deep ranked page is reranked to its own depth; a caller can bound the engine's work (2026-12)
 
 **Deep ranked pages.** A ranked read (`search` or `text2`) with `limit` above the profile's

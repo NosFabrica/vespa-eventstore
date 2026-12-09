@@ -228,6 +228,10 @@ class VespaEventStore internal constructor(
      * these facts, and assembling them by hand against the document API is how
      * an afternoon goes — one query silently returning nothing, another
      * truncated at ten groups by a ceiling this path sets and a curl does not.
+     *
+     * Under the caller's [AcceptPartial] it answers while a content node is
+     * down, from what the cluster can still search, and the line ends
+     * `[partial: …]` when it did; strict, it refuses for the outage.
      */
     suspend fun explainTrust(pubkey: String): String = withActivity(Activity.Query) { TrustExplain(eventIndex, trust.reputations, trust.recompute).explain(pubkey).line() }
 

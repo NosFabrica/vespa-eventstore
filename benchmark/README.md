@@ -1094,7 +1094,8 @@ own comment records what that does on multi-node dispatch: "Requested array size
 exceeds VM limit", crash-looping the jdisc container (observed 2026-08-17). The
 count path no longer requests hits, so it is out of that line of fire; every
 other unbounded `rawSearch` caller is still in it, and the operator's guard
-remains `VESPA_UNBOUNDED_HITS`.
+remains `VESPA_UNBOUNDED_HITS`. *Fixed 2026-12-09:* no request asks for more than
+the engine counted (`VespaEventIndex.searchSized`, docs/upgrading.md).
 
 **Corrected 2026-09-26: `hits=0` does not run the gate on every Vespa.** On
 Vespa 8.731 against a 44M-doc relay corpus, a hit-less gated query answers

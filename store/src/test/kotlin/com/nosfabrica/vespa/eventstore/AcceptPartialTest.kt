@@ -30,10 +30,13 @@ import com.nosfabrica.vespa.eventstore.engine.ServedDegraded
 import com.nosfabrica.vespa.eventstore.engine.client.PartialAnswer
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
+import com.nosfabrica.vespa.eventstore.engine.doc.serviceCells
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
+import com.nosfabrica.vespa.eventstore.trust.TrustExplain
 import com.nosfabrica.vespa.eventstore.trust.TrustProjection
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.metadata.MetadataEvent
@@ -46,6 +49,7 @@ import kotlinx.coroutines.withContext
 import java.util.Collections
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -287,5 +291,101 @@ class AcceptPartialTest {
             val scored = PartialServed()
             withContext(AcceptPartial + scored) { store.scoredProfileSearch("alice", observer, limit = 10) }
             assertTrue(scored.served, "the scored profile search")
+        }
+
+    /**
+     * `/trust/explain` is the instrument an operator reaches for when ranked pages come back empty,
+     * and during an outage it refused like every strict read. Under [AcceptPartial] it answers from
+     * what the cluster can still search, resolves the lens as a served read would, reads the
+     * parent's cells exactly (a document get), and says the answer is partial.
+     */
+    @Test
+    fun `the trust explanation answers while a node is missing, and says it is partial`() =
+        runBlocking {
+            val outage = Outage(InMemoryEventIndex())
+            val reputations = InMemoryReputationIndex()
+            val projection = TrustProjection(outage, reputations)
+            val store = NostrSemanticsStore(projection)
+            store.insert(list10040(observer))
+            reputations.put(ReputationDoc(observer, serviceCells(service to 87)))
+            val explain = TrustExplain(outage, reputations, projection.recompute)
+            outage.down = true
+
+            val refused = runCatching { explain.explain(observer) }.exceptionOrNull()
+            assertTrue(refused is PartialAnswer, "strict, it still refuses: $refused")
+
+            outage.asked.clear()
+            val report = PartialServed()
+            val e = withContext(AcceptPartial + report) { explain.explain(observer) }
+            assertTrue(e.partial, "the answer says it was read from part of the corpus")
+            assertTrue(report.served, "and so does the caller's PartialServed")
+            assertEquals(1, e.providerLists)
+            assertEquals(service, e.rankService, "the lens off the pass a served read uses")
+            assertEquals(87, e.rankCellFromLens, "the parent's cell, read exactly")
+            assertContains(e.line(), "[partial:")
+            // The provider map tries its strict build first and falls back when that is refused
+            // (`complete`, the cold-cache pass); every other read the explanation made took the allowance.
+            assertTrue(outage.asked.filterNot { it.second.complete }.all { it.second.acceptsPartial }, "every engine read it made took the allowance: ${outage.asked}")
+
+            // Back up, the lens still comes from the pass read while partial (held PARTIAL_PASS_SECS,
+            // as every served read's is), so the explanation keeps saying so until that pass expires.
+            outage.down = false
+            assertTrue(withContext(AcceptPartial) { explain.explain(observer) }.partial, "the held partial pass is still partial")
+        }
+
+    /** On a cluster that answers whole, the allowance changes nothing: not partial, and no marker on the line. */
+    @Test
+    fun `a trust explanation on a healthy cluster is not marked partial`() =
+        runBlocking {
+            val outage = Outage(InMemoryEventIndex())
+            val reputations = InMemoryReputationIndex()
+            val projection = TrustProjection(outage, reputations)
+            NostrSemanticsStore(projection).insert(list10040(observer))
+            reputations.put(ReputationDoc(observer, serviceCells(service to 87)))
+
+            val report = PartialServed()
+            val e = withContext(AcceptPartial + report) { TrustExplain(outage, reputations, projection.recompute).explain(observer) }
+            assertFalse(e.partial, e.line())
+            assertFalse(report.served)
+            assertFalse(e.line().contains("[partial:"))
+            assertEquals(87, e.rankCellFromLens)
+        }
+
+    /** A list on the node that is down reads as no list, so the summary must not blame the observer for having none. */
+    @Test
+    fun `a partial explanation does not call a list on the missing node absent`() =
+        runBlocking {
+            val outage = Outage(InMemoryEventIndex())
+            val projection = TrustProjection(outage, InMemoryReputationIndex())
+            val store = NostrSemanticsStore(projection)
+            val lost = list10040(observer).also { store.insert(it) }
+            outage.hidden += lost.id
+            outage.down = true
+
+            val e = withContext(AcceptPartial) { TrustExplain(outage, projection.reputations, projection.recompute).explain(observer) }
+            assertEquals(0, e.providerLists)
+            assertTrue(e.partial)
+            assertContains(e.summary, "may be on the node that is down")
+        }
+
+    /**
+     * A ranked REQ builds its live gate before it replays, outside [AcceptPartial] (no admission is
+     * decided off a partial corpus). The gate needs the observer and the floor, not the lens — each
+     * live event resolves its own — yet building it resolved the lens strictly, so with the provider
+     * map cold (a restart, a 10040 write) every ranked REQ failed for the whole outage before it read
+     * a single stored row. Found on a two-node Vespa with one node stopped and the relay restarted.
+     */
+    @Test
+    fun `a live gate is built while a node is missing and the provider map is cold`() =
+        runBlocking {
+            val outage = Outage(InMemoryEventIndex())
+            val store = trusted(outage)
+            store.insert(list10040(observer))
+            outage.down = true
+            outage.asked.clear()
+
+            val gate = store.liveGate(listOf(Filter(kinds = listOf(1), search = "observer:$observer")))
+            assertTrue(gate != null, "an observer's read still gates its live events")
+            assertTrue(outage.asked.isEmpty(), "and building it read nothing: ${outage.asked}")
         }
 }

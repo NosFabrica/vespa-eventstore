@@ -396,6 +396,14 @@ Only kinds Quartz parses as `SearchableEvent` are searchable. The per-kind decom
   the first batch" is satisfied by the bug too. This is also how dead code gets
   shipped: `EngineResources` merged parsed, tested, and constructed nowhere,
   because the tests drove the parser seam rather than the wiring.
+- **One content node is not every Vespa.** The ITs run one, and dispatch over two
+  or more takes a different code path: it allocates by the `hits` REQUESTED, so
+  `hits=2147483647` (a limit-less read, "free" on one node) killed the container
+  on two (2026-12-09). No request asks past what the engine counted
+  (`VespaEventIndex.searchSized`). Anything sized by a request, not by its
+  matches, needs a two-node check. One Docker container serves two: the bundled
+  `engine/build/vespa-app/vespa-app.zip` with a second
+  `<node distribution-key="1" hostalias="node1" />` in its content cluster.
 - **Say only what was measured, and say the sample.** A width theory was written
   into `VespaEventIndex` as fact ("Width does"), shipped, and contradicted by its
   own counters within twenty minutes: 90% of production cuts were on windows of a
