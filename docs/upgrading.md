@@ -4,6 +4,23 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A read that must see everything pages past the hits cap instead of failing forever (2026-12)
+
+A `complete` read (the trust drain's derive fetch, the service walk's card read, the 10040
+provider read) that matched more than `VESPA_UNBOUNDED_HITS` (the query profile's `maxHits`) was
+refused, correctly, since a partial card set derives a wrong parent. It was also refused on every
+retry: on staging a dense chunk of 50 subjects held 145,562 cards under a cap of 100,000, and
+`trust.drain` failed every round for over a day with ~37k subjects queued (#245). Such a read now
+walks its ids in pages inside the cap (the same walk NIP-77 snapshots use, which also splits a
+second too dense for one page by id prefix), reads the documents by id in chunks inside the cap,
+and is served only if the ids walked equal the count the engine reported and every document was
+found; otherwise it is refused as before and the caller retries. `search.complete.paged` ticks
+once per such read. A `complete` read asking past 10,000 hits is now asked at 10,000 first under
+any cap, and refused on that answer's count when the count is over the cap, so a capped
+deployment no longer reads the cap's worth of documents (100,000) only to throw them away. A read
+that fits the cap is the one or two queries it was. The cap itself, and raising it, are unchanged
+advice: keep it.
+
 ## A limit-less read no longer crashes a multi-node Vespa (2026-12)
 
 A query with no `limit` asked Vespa for `hits=2147483647`. One content node takes that for free,

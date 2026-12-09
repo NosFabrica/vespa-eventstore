@@ -971,14 +971,75 @@ class VespaEventIndex(
         // key lookup (~35% faster than a search over the id attribute), which
         // is what a REQ-by-id and the bulk dedup preload both do.
         if (query.isPureIdLookup()) return getByIds(query)
-        // demoteGated BEFORE plan: once the gated-profile flag has flipped
-        // (legacy schema), the demoted ranking-free query must regain the
-        // recency profile / count-probe planner it would have had pre-gate.
-        return fallbacks.withNearFallback(query) { qn ->
-            fallbacks.withProfileFallback(planner.plan(fallbacks.demoteGated(qn))) { q ->
-                recallSummaries(q).mapNotNull { it.toDoc() }
+        return try {
+            // demoteGated BEFORE plan: once the gated-profile flag has flipped
+            // (legacy schema), the demoted ranking-free query must regain the
+            // recency profile / count-probe planner it would have had pre-gate.
+            fallbacks.withNearFallback(query) { qn ->
+                fallbacks.withProfileFallback(planner.plan(fallbacks.demoteGated(qn))) { q ->
+                    recallSummaries(q).mapNotNull { it.toDoc() }
+                }
+            }
+        } catch (capped: HitsCapExceeded) {
+            // A limited read is short by design, and a limit-less one that is not
+            // `complete` never asks for this refusal: only the whole match set pages.
+            if (!query.complete || query.limit != null) throw capped
+            completeInPages(query, capped.counted)
+        }
+    }
+
+    /**
+     * A `complete` read whose match set is larger than one request may return ([unboundedHits],
+     * a deployed `maxHits`), read in pages under it: every id by the exhaustive walk
+     * ([visitIds], which pages inside the cap and splits a second too dense for it by id
+     * prefix), then every document by id, [hydrateChunk]s no larger than the cap either. Served
+     * in NIP-01 order, as the single read would have been.
+     *
+     * The refusal it replaces was right, and stays right for every other read: a partial card set
+     * derives a wrong parent. It was also permanent. The trust drain's derive fetch asked for a
+     * chunk's cards whole, a dense chunk held more than the cap (145,562 cards against 100,000 on
+     * staging, 2026-12-09), and its ~37k queued subjects failed every round for over a day (#245).
+     *
+     * THE PAGES ARE NOT ONE SNAPSHOT. The proof of "everything" is two counts: the walk must meet
+     * exactly as many distinct ids as the refused answer counted (skipped under author sharding,
+     * where a bucket move can count one document in two clusters), and the id read must find
+     * every one of them. A write landing between the pages can still keep both counts while
+     * changing the set, a replaced version whose new id the walk passed above and whose old one
+     * it reached after the removal, so a caller that writes from what it reads holds the writes
+     * of what it reads out for the read: the trust derive runs under the trust gate, which every
+     * 30382 write takes. A count that does not add up is refused, and the caller's retry reads
+     * again; so is a walk under a cap the client was not told of ([UNBOUNDED_HITS_HINT]), whose
+     * every page is trimmed and read as the last.
+     */
+    private suspend fun completeInPages(
+        query: EventQuery,
+        counted: Long,
+    ): List<EventDoc> {
+        IngestStats.tick(COMPLETE_PAGED_STAGE)
+        val ids = LinkedHashSet<String>()
+        visitIds(query) { page ->
+            page.forEach { ids += it.id }
+            true
+        }
+        if (!authorClusters.sharded) {
+            require(ids.size.toLong() == counted) {
+                "a read that must see everything walked ${ids.size} ids in pages where the engine counted $counted: the match set moved " +
+                    "between the count and the walk, or $UNBOUNDED_HITS_HINT; refused rather than derived from"
             }
         }
+        val chunk = minOf(HYDRATE_CHUNK, unboundedHits)
+        val docs =
+            ids
+                .toList()
+                .chunked(chunk)
+                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false) }
+                .flatten()
+                .mapNotNull { it.toDoc() }
+        require(docs.size == ids.size) {
+            "a read that must see everything walked ${ids.size} ids in pages and found ${docs.size} of their documents: " +
+                "some were removed between the walk and the read; refused rather than derived from"
+        }
+        return docs.sortedWith(EventDoc.NEWEST_FIRST)
     }
 
     /**
@@ -3834,15 +3895,21 @@ class VespaEventIndex(
      * is then the size of the answer, which a read of everything pays to hold anyway.
      *
      * A `complete` read (a write decision's guard) is held to [SearchRoot.requireEverything] on
-     * the answer it is SERVED, never on the first ask, which may be short by design.
+     * the answer it is SERVED, never on the first ask, which may be short by design. It is sized
+     * whenever it asks past [firstAskHits], under [directHitsMax] too, and refused
+     * ([HitsCapExceeded]) as soon as the first ask counts more than [hits] (a deployed cap): asked
+     * as sent, a capped deployment served it the cap's worth of documents (100,000 on staging,
+     * 2026-12-09) only to have every one thrown away, on every retry. [search] then pages it.
      */
     private suspend fun searchSized(
         vq: VespaQuery,
         hits: Int,
     ): SearchRoot {
-        if (hits <= directHitsMax) return searchRootOnce(vq, hits)
+        if (hits <= directHitsMax && !(vq.complete && hits > firstAskHits)) return searchRootOnce(vq, hits)
         var asked = minOf(firstAskHits, hits)
         var root = searchRootOnce(pagedAt(vq, asked), asked, servedWhole = false)
+        // No re-ask can serve what the cap will not: refuse on the first ask's count.
+        if (vq.complete && root.fields.totalCount > hits) throw HitsCapExceeded(root.children.size, root.fields.totalCount.toLong())
         var reasks = 0
         while (root.children.size >= asked && root.fields.totalCount > asked && asked < hits && reasks < MAX_SIZED_REASKS) {
             val counted = root.fields.totalCount.toLong()
@@ -4227,6 +4294,15 @@ class VespaEventIndex(
 
         /** Ticked once per read [searchSized] asked again: a limit-less read that matched more than its first ask. */
         internal const val SIZED_REASK_STAGE = "search.sized.reask"
+
+        /**
+         * The other cause of a short paged walk ([completeInPages]): a cap this client was not told
+         * of trims every page, and a trimmed page reads as the walk's last.
+         */
+        internal const val UNBOUNDED_HITS_HINT = "the query profile caps maxHits below VESPA_UNBOUNDED_HITS (set it to the cap)"
+
+        /** Ticked once per `complete` read too large for one request, read in pages under the cap instead ([completeInPages]). */
+        internal const val COMPLETE_PAGED_STAGE = "search.complete.paged"
 
         /**
          * The FED column generations a schema can predate — the near tier, the

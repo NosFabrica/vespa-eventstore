@@ -125,10 +125,7 @@ internal class SearchRoot(
      */
     fun requireEverything() {
         requireFull()
-        require(fields.totalCount <= children.size) {
-            "vespa served ${children.size} of ${fields.totalCount} matches to a read that must see everything — the deployed hits cap " +
-                "(the query profile's maxHits / VESPA_UNBOUNDED_HITS) is below this match set; refused rather than derived from"
-        }
+        if (fields.totalCount > children.size) throw HitsCapExceeded(children.size, fields.totalCount.toLong())
     }
 
     /**
@@ -145,6 +142,23 @@ internal class SearchRoot(
         }
     }
 }
+
+/**
+ * [SearchRoot.requireEverything]'s served-every-match half, refused: the engine counted
+ * [counted] matches and served [served]. An [IllegalArgumentException], as the `require` it
+ * replaced threw, so every caller that caught that still catches this; typed, so the one
+ * reader that can do better than refuse can tell it from the coverage half. A limit-less
+ * `complete` read ([com.nosfabrica.vespa.eventstore.engine.query.EventQuery.complete]) whose
+ * match set is larger than one request may return is read again in pages under the cap
+ * ([VespaEventIndex.search]); everything else that meets it fails as before.
+ */
+internal class HitsCapExceeded(
+    val served: Int,
+    val counted: Long,
+) : IllegalArgumentException(
+        "vespa served $served of $counted matches to a read that must see everything — the deployed hits cap " +
+            "(the query profile's maxHits / VESPA_UNBOUNDED_HITS) is below this match set; refused rather than derived from",
+    )
 
 /**
  * The response's own summary line. [totalCount] is HOW MANY DOCUMENTS THE QUERY
