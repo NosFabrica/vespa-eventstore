@@ -27,6 +27,7 @@ import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.CostLedger
+import com.nosfabrica.vespa.eventstore.engine.metrics.DegradedReads
 import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import com.nosfabrica.vespa.eventstore.engine.metrics.withActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -45,6 +46,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 /**
  * [VespaEventIndex] against [MockVespaEngine]: every operation goes over real
@@ -2995,6 +2997,124 @@ class VespaEventIndexTest {
                 }
             } finally {
                 mock.refuseHitsAbove = null
+            }
+        }
+
+    /**
+     * A WHOLE MATCH SET LARGER THAN THE DEPLOYED CAP IS READ IN PAGES, NOT REFUSED FOREVER (#245).
+     * The trust drain's derive fetch is a `complete` read with no limit; on staging a chunk of
+     * 50 subjects held 145,562 cards under a `maxHits` of 100,000, and every round refused it.
+     * Here the cap is 48, one subject's cards outnumber it, and 120 of them share ONE second
+     * (a service batch publishes on one timestamp), so the walk must split that second by id
+     * prefix as well as page it, under a scrambled tie order. The answer must be the reference's,
+     * whole and in order, and no request may ask past the cap.
+     *
+     * Two builds: the cap read as sent (refused on the 48 it served), and a first ask under the
+     * cap (refused on the 5 it served, before anything asks for the cap's worth of documents).
+     * Verified to fail without the paging: "vespa served 48 of 190 matches to a read that must
+     * see everything".
+     */
+    @Test
+    fun `a complete read larger than the hits cap is read in pages and served whole`() =
+        runBlocking {
+            val subject = "e1".repeat(32)
+            val other = "e2".repeat(32)
+
+            fun card(
+                i: Int,
+                about: String,
+                at: Long,
+            ): EventDoc {
+                val d = doc(kind = 30382, pubkey = "%064x".format(i), at = at, tags = listOf(listOf("d", about)))
+                return d.copy(id = MessageDigest.getInstance("SHA-256").digest(d.id.toByteArray()).joinToString("") { "%02x".format(it) })
+            }
+            val cards = (0 until 120).map { card(it, subject, 1_700_000_500L) } + (120 until 170).map { card(it, subject, 1_700_000_000L + it) } + (170 until 190).map { card(it, other, 1_700_000_000L + it % 7) }
+            seedBulk(cards)
+            val derive = EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(subject, other)), notExpiredAt = 1_800_000_000L, complete = true)
+            val expected = reference.search(derive.copy(complete = false)).map { it.id }
+            assertEquals(190, expected.size)
+            mock.refuseHitsAbove = 48
+            mock.hitsCap = 48
+            mock.scrambleTieOrder = true
+            try {
+                val builds =
+                    mapOf(
+                        "asked at the cap" to VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false),
+                        "sized under it" to VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false, directHitsMax = 20, firstAskHits = 5),
+                    )
+                try {
+                    for ((name, build) in builds) {
+                        val before = mock.searchRequests.size
+                        assertEquals(expected, build.search(derive).map { it.id }, "$name: every card, in NIP-01 order")
+                        val sent = mock.searchRequests.drop(before)
+                        val asked = sent.map { it["hits"]?.toInt() ?: 0 }
+                        assertTrue(asked.all { it <= 48 }, "$name: no request may ask past the deployed cap: $asked")
+                        if (name == "sized under it") {
+                            // Refused on the first ask's count: the next request is already the walk's,
+                            // not a cap's worth of documents read only to be thrown away.
+                            assertEquals("5", sent[0]["hits"])
+                            assertEquals(EventYql.SUMMARY_IDTIME, sent[1]["presentation.summary"], "the walk follows the first ask: $sent")
+                        }
+                    }
+                    // A match set inside the cap is still the one read it was, not a walk.
+                    val small = derive.copy(tags = mapOf("d" to listOf(other)))
+                    val before = mock.searchRequests.size
+                    assertEquals(reference.search(small.copy(complete = false)).map { it.id }, builds.getValue("asked at the cap").search(small).map { it.id })
+                    assertEquals(1, mock.searchRequests.size - before, "a complete read that fits is one query")
+                } finally {
+                    builds.values.forEach { it.close() }
+                }
+            } finally {
+                mock.refuseHitsAbove = null
+                mock.hitsCap = null
+                mock.scrambleTieOrder = false
+            }
+        }
+
+    /**
+     * A LIMIT-LESS READ IS NOT CUT AT THE CAP WITHOUT SAYING SO. A read the id walk serves in its
+     * own order (no terms, unranked) is paged like a `complete` one, on both front doors and when
+     * it accepts a partial answer (the provider pass read while a node is down), so it is served
+     * whole under a cap of 48. A ranked, searching read cannot be walked in its order: it is still
+     * served the cap, and now booked as cut, so an operator sees it on the degraded-reads line.
+     *
+     * Verified to fail without the change: the plain read served 48 of 130, and the searching
+     * read's cut booked no `hits-cap` row.
+     */
+    @Test
+    fun `a limit-less read cut by the hits cap is paged, or booked where it cannot be`() =
+        runBlocking {
+            val yan = "e3".repeat(32)
+            val docs =
+                (0 until 130).map {
+                    doc(kind = 1, pubkey = yan, at = 1_700_000_000L + it % 40, search = SearchFields(text = "pizza night"))
+                }
+            seedBulk(docs)
+            val plain = EventQuery(kinds = listOf(1), authors = listOf(yan))
+            val expected = reference.search(plain).map { it.id }
+            mock.refuseHitsAbove = 48
+            mock.hitsCap = 48
+            mock.scrambleTieOrder = true
+            DegradedReads.reset()
+            try {
+                VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false).use { capped ->
+                    assertEquals(expected, capped.search(plain).map { it.id }, "search: every match, in NIP-01 order")
+                    assertEquals(expected, capped.rawSearch(plain).map { it.id }, "rawSearch: the same")
+                    assertEquals(expected, capped.search(plain.copy(acceptsPartial = true)).map { it.id }, "a read taking a partial answer is paged too")
+                    assertTrue(DegradedReads.snapshot().none { PartialAnswer.HITS_CAP in it.flags }, "a paged read is not a cut: ${DegradedReads.line()}")
+
+                    val searching = plain.copy(search = "pizza")
+                    assertEquals(48, capped.search(searching).size, "a searching read is still served the cap")
+                    val row = DegradedReads.snapshot().singleOrNull { PartialAnswer.HITS_CAP in it.flags } ?: fail("the cut is booked: ${DegradedReads.line()}")
+                    assertEquals(130L, row.lastDocuments, "with the matches counted")
+                    assertEquals(48 * 100 / 130, row.lastCoverage, "and the share served")
+                    assertFalse(row.refused)
+                }
+            } finally {
+                mock.refuseHitsAbove = null
+                mock.hitsCap = null
+                mock.scrambleTieOrder = false
+                DegradedReads.reset()
             }
         }
 

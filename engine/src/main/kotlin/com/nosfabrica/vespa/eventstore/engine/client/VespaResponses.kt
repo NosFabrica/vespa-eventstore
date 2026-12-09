@@ -125,10 +125,7 @@ internal class SearchRoot(
      */
     fun requireEverything() {
         requireFull()
-        require(fields.totalCount <= children.size) {
-            "vespa served ${children.size} of ${fields.totalCount} matches to a read that must see everything — the deployed hits cap " +
-                "(the query profile's maxHits / VESPA_UNBOUNDED_HITS) is below this match set; refused rather than derived from"
-        }
+        if (fields.totalCount > children.size) throw HitsCapExceeded(children.size, fields.totalCount.toLong())
     }
 
     /**
@@ -145,6 +142,24 @@ internal class SearchRoot(
         }
     }
 }
+
+/**
+ * [SearchRoot.requireEverything]'s served-every-match half, refused: the engine counted
+ * [counted] matches and served [served]. An [IllegalArgumentException], as the `require` it
+ * replaced threw, so every caller that caught that still catches this; typed, so the one
+ * reader that can do better than refuse can tell it from the coverage half. A limit-less read
+ * whose match set is larger than one request may return is read again in pages under the cap
+ * when it is `complete` ([com.nosfabrica.vespa.eventstore.engine.query.EventQuery.complete]) or
+ * the id walk serves its order ([VespaEventIndex.search], [VespaEventIndex.rawSearch]); a limited
+ * read that meets it fails as before.
+ */
+internal class HitsCapExceeded(
+    val served: Int,
+    val counted: Long,
+) : IllegalArgumentException(
+        "vespa served $served of $counted matches to a read that must see everything — the deployed hits cap " +
+            "(the query profile's maxHits / VESPA_UNBOUNDED_HITS) is below this match set; refused rather than derived from",
+    )
 
 /**
  * The response's own summary line. [totalCount] is HOW MANY DOCUMENTS THE QUERY
@@ -203,6 +218,22 @@ class PartialAnswer(
 
         /** The label of a read refused because its observer's lens could not be resolved from a degraded cluster. */
         const val LENS = "lens"
+
+        /**
+         * The label of a limit-less answer served SHORT of what the engine counted because the
+         * deployment caps hits (`maxHits` / `VESPA_UNBOUNDED_HITS`): every document searched, the
+         * cap's worth served. Booked by this client, not named by Vespa, like [ERRORS]; on its
+         * [com.nosfabrica.vespa.eventstore.engine.metrics.DegradedReads] row the coverage is the
+         * share of the match set served and the documents are the matches counted. A read the id
+         * walk can serve is paged instead and never booked ([VespaEventIndex.search]).
+         */
+        const val HITS_CAP = "hits-cap"
+
+        /**
+         * [HITS_CAP]'s sibling under no cap: a limit-less answer served short because writes kept
+         * outgrowing the count [VespaEventIndex]'s sizing re-asked at, until it stopped asking.
+         */
+        const val SIZED_SHORT = "sized-short"
     }
 }
 

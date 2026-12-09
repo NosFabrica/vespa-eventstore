@@ -196,16 +196,27 @@ class VespaCoverageTest {
             assertEquals(1, index.search(EventQuery(complete = true)).size, "…and serves once the engine calls itself full")
         }
 
-    /** The other short answer that passes every coverage flag: a deployment whose query profile caps hits. */
+    /**
+     * The other short answer that passes every coverage flag: a deployment whose query profile caps
+     * hits. Told the cap (`VESPA_UNBOUNDED_HITS`), the client reads the match set in pages under it
+     * and serves it whole (#245). NOT told, it cannot page either: every page comes back trimmed to
+     * the cap and reads as the walk's last, so the ids walked fall short of the count, and the read
+     * is still refused rather than served short.
+     */
     @Test
-    fun `a complete read refuses a hits-capped answer`() =
+    fun `a complete read refuses a hits-capped answer it cannot page`() =
         runBlocking {
             index.put(doc("1".repeat(64)))
             index.put(doc("2".repeat(64)))
             mock.hitsCap = 1
 
             val refused = runCatching { index.search(EventQuery(complete = true)) }.exceptionOrNull() ?: fail("one of two served must refuse")
-            assertTrue("served 1 of 2" in refused.message.orEmpty(), "names the cap: ${refused.message}")
+            assertTrue("walked 1 ids in pages where the engine counted 2" in refused.message.orEmpty(), "names the shortfall: ${refused.message}")
+            assertTrue(VespaEventIndex.UNBOUNDED_HITS_HINT in refused.message.orEmpty(), "and the setting that explains it: ${refused.message}")
+
+            VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 1)).use { told ->
+                assertEquals(setOf("1".repeat(64), "2".repeat(64)), told.search(EventQuery(complete = true)).map { it.id }.toSet(), "a client told the cap pages under it")
+            }
 
             mock.hitsCap = null
             assertEquals(2, index.search(EventQuery(complete = true)).size)

@@ -387,8 +387,10 @@ Only kinds Quartz parses as `SearchableEvent` are searchable. The per-kind decom
   ```bash
   grep -ho 'tests="[0-9]*" skipped="[0-9]*"' benchmark/build/test-results/test/*.xml
   ```
-  A real run is ~10 minutes with 20 of 21 executing (`StagingCorpusIT` needs a
-  `STAGING_CORPUS` export). Don't run it concurrently with a unit suite — they
+  A real run took 36 minutes on a 4-core cloud container (2026-12-09), every IT
+  executing but two: `StagingCorpusIT` needs a `STAGING_CORPUS` export and
+  `FuzzParityIT` a `FUZZ_VESPA_URL`. A cloud session has Docker installed but not
+  running: start `dockerd` first. Don't run it concurrently with a unit suite — they
   contend for the daemon and report compile failures that aren't real.
 - **A new test must be verified to fail without its fix.** Revert the change,
   watch the test go red, restore. Tests written here have passed identically with
