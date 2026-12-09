@@ -4,6 +4,18 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A ranked REQ no longer fails while a node is down and the provider map is cold (2026-12)
+
+`liveGate(filters)` resolved every observer's lens strictly before building its rules, though a
+rule needs only the observer, the floor and the words, and each live event resolves its own lens
+(deferring while the map is unknown). A relay builds the gate before the replay, outside
+`AcceptPartial`, so on a relay restarted during an outage (or after any 10040 write emptied the
+cache) every ranked REQ, signed-in or `observer:`, was CLOSED with "PARTIAL answer" before it read
+a stored row, while `include:spam` reads answered. Reproduced on a two-content-node Vespa 8.763.13
+with one node stopped and the relay restarted; with the fix the same REQs get their partial page,
+the relay's `partial:` notice, and EOSE. Building the gate now reads nothing. What a gate admits
+is unchanged.
+
 ## The trust explanation answers while a content node is down (2026-12)
 
 `VespaEventStore.explainTrust` refused for as long as any content node was missing, because

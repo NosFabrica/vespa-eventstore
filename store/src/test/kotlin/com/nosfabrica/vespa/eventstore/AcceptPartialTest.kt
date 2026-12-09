@@ -367,4 +367,25 @@ class AcceptPartialTest {
             assertTrue(e.partial)
             assertContains(e.summary, "may be on the node that is down")
         }
+
+    /**
+     * A ranked REQ builds its live gate before it replays, outside [AcceptPartial] (no admission is
+     * decided off a partial corpus). The gate needs the observer and the floor, not the lens — each
+     * live event resolves its own — yet building it resolved the lens strictly, so with the provider
+     * map cold (a restart, a 10040 write) every ranked REQ failed for the whole outage before it read
+     * a single stored row. Found on a two-node Vespa with one node stopped and the relay restarted.
+     */
+    @Test
+    fun `a live gate is built while a node is missing and the provider map is cold`() =
+        runBlocking {
+            val outage = Outage(InMemoryEventIndex())
+            val store = trusted(outage)
+            store.insert(list10040(observer))
+            outage.down = true
+            outage.asked.clear()
+
+            val gate = store.liveGate(listOf(Filter(kinds = listOf(1), search = "observer:$observer")))
+            assertTrue(gate != null, "an observer's read still gates its live events")
+            assertTrue(outage.asked.isEmpty(), "and building it read nothing: ${outage.asked}")
+        }
 }

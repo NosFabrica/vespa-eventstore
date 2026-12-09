@@ -1059,9 +1059,12 @@ class NostrSemanticsStore(
         val observer = connectionObserver()
         val cutoff = nowSecs()
         val compiled = filters.mapNotNull { f -> f.toExpiryQuery(cutoff, observer)?.let { f to it } }
-        val lensedQueries = lensed(compiled.map { it.second })
+        // NO LENS RESOLVED HERE. A rule needs the observer, the floor and the words; each live event
+        // resolves its own lens through [liveLenses], which defers while the map is unknown. Resolving
+        // it here was strict (the gate is built outside AcceptPartial), so with the provider map cold
+        // and a content node down it failed every ranked REQ before the REQ read a stored row.
         val rules =
-            compiled.zip(lensedQueries) { (f, _), q ->
+            compiled.map { (f, q) ->
                 val floor = EventYql.gateFloor(q)
                 val text =
                     LiveGate.Text(
