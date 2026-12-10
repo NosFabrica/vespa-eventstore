@@ -86,9 +86,9 @@ class ClientTuning(
     /** `VESPA_AUTHOR_BUCKETS`: PROTOTYPE, an explicit bucket map ([AuthorShards.BucketMap.spec]); wins over an even [authorShards]. */
     val authorBuckets: String? = null,
     /**
-     * `VESPA_RECOVERY_SETTLE_SECS`: how long after the engine last answered with documents
-     * missing (a node down, or dying) a fully covered answer is still treated as settling.
-     * 0 turns it off. See [RecoverySettle].
+     * `VESPA_RECOVERY_SETTLE_SECS`: how long after a content node rejoins (a whole answer over
+     * more nodes than the outage's answers had) one with no node missing is still treated as
+     * settling. 0 turns it off. See [RecoverySettle].
      */
     val recoverySettleSecs: Int? = null,
 ) {
@@ -195,9 +195,9 @@ class ClientTuning(
 
         /**
          * `VESPA_RECOVERY_SETTLE_SECS`'s default. The longest window measured, on a two-node
-         * Vespa 8.763.13 holding ~19k documents a node, was 20.5 s from the last degraded answer
-         * to the rejoined node's buckets turning active ([RecoverySettle]); a node holding
-         * hundreds of millions has not been measured, so the margin is wide.
+         * Vespa 8.763.13 holding ~44k documents a node, was 27.5 s from the node answering again
+         * to its buckets turning active ([RecoverySettle]); a node holding hundreds of millions
+         * has not been measured, so the margin is wide.
          */
         const val DEFAULT_RECOVERY_SETTLE_SECS = 120
 

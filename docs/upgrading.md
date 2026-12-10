@@ -14,23 +14,33 @@ Vespa answers HTTP 200 with the live node's hits, a `non-ideal-state` coverage h
 node. Every read refused that on the error, so a relay REQ in that moment was CLOSED where one a
 second later was served partial. A read that accepts a partial answer (`AcceptPartial`: relay REQs
 and profile search) is now served it, marked partial, booked `errors` "served" in the
-`degraded-reads` line. Only code 10 is tolerated, only beside a named hole with documents searched;
-strict reads and an answer from no node at all still refuse.
+`degraded-reads` line (by both the page and the grouping funnel). Only code 10 is tolerated, only
+beside a hole with documents searched that the read would itself be served; strict reads, an answer
+from no node at all, and one beside a flag the read does not take (a timeout) still refuse.
 
 **When a node rejoins** after writes landed while it was out, every search called itself complete
 (coverage 100, `full: true`, no degraded block) while the rejoined node's documents were `ready`
-but not `active`: 31,432 of 50,220 counted for 19.5 s, and short windows of 0.25 to 0.5 s after a
-SIGKILL. Nothing in the response says so, and a strict read in that window decides from a short
-answer (a dedup probe, a NIP-09 guard, a projection read). Now, for `VESPA_RECOVERY_SETTLE_SECS`
-(default 120, 0 turns it off) after the last answer with documents missing or a code-10 error, a
-complete-looking answer is refused to strict reads and served marked partial to client reads. It
-is booked `settling` in the `degraded-reads` line (REFUSED for strict reads, served for client
-ones).
+but not `active`: 31,432 of 50,220 counted for 19.5 s, 50,164 of ~87,700 for 27.5 s, and short
+windows of 0.25 to 0.5 s after a SIGKILL the sentinel restarted at once. Nothing in the response
+says so, and a strict read in that window decides from a short answer (a dedup probe, a NIP-09
+guard, a projection read). Now a NODE COMING BACK opens a window of `VESPA_RECOVERY_SETTLE_SECS`
+(default 120, 0 turns it off): after an answer with a node gone (a code-10 error, or documents
+missing for any reason but a timeout), the first whole answer over more nodes (`coverage.nodes`)
+than that outage's answers had. Inside it an answer with no node missing (undegraded, or cut by
+match-phase alone) is refused to strict reads and served marked partial to client reads, booked
+`settling` in the `degraded-reads` line (REFUSED for strict reads, served for client ones).
 
-Cost: strict reads, writes included, refuse for up to the window after the cluster last showed a
-hole, so a node outage keeps writes refused about two minutes past the node's return; client reads
-carry a `partial:` notice through it. A cluster that never shows a hole never pays. The window is a
-time bound, not a proof: on a corpus slower to activate than it, raise it. `redundancy` 2 with
+A degraded answer that lost no node opens nothing: a `non-ideal-state` blip while buckets move, a
+coverage shortfall with no reason named, or a timeout costs only the answer it came on, as before.
+
+Cost: strict reads, writes included, refuse for the window after a node returns, so a node outage
+keeps writes refused about two minutes past the node's return; client reads carry a `partial:`
+notice through it. A cluster that never loses a node never pays. Limits: the window is a time
+bound, not a proof (on a corpus slower to activate than it, raise it); it needs this process to
+have seen the outage, so a process started after the node was already back, inside the window
+itself, is not guarded (one started during the outage is); and under grouped distribution a hole
+in a small group followed by a whole answer from a larger one opens a window it did not need,
+which only refuses strict reads for a while. `redundancy` 2 with
 `searchable-copies` 2 keeps a searchable replica of every bucket on the other node, which should
 avoid the short counts (not measured here).
 

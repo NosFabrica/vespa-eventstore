@@ -267,8 +267,9 @@ class MockVespaEngine(
     /**
      * Answer every search as real Vespa does in the instant one of several content nodes dies: the
      * answer the others gave, plus one `Backend communication error` naming the dead node. Set
-     * [nonIdealStateCoverage] beside it for the coverage block that came with it (measured on a
-     * two-node Vespa 8.763.13: coverage 50 with `non-ideal-state`, the live node's hits, HTTP 200).
+     * [nonIdealStateCoverage] and [answeringNodes] beside it for the coverage block that came with
+     * it (measured on a two-node Vespa 8.763.13: coverage 50 with `non-ideal-state` over `nodes: 1`,
+     * the live node's hits, HTTP 200).
      */
     @Volatile var nodeDying: Boolean = false
 
@@ -472,6 +473,13 @@ class MockVespaEngine(
      * client learns the cluster's width from the answers it already gets.
      */
     @Volatile var contentNodes: Int = 1
+
+    /**
+     * Content nodes that ANSWER, when fewer than [contentNodes]: a node gone, as `coverage.nodes`
+     * reports it on every answer (degraded or not) until this is null again. The one thing a
+     * client sees of a node leaving and coming back ([nonIdealStateCoverage] is the hole it leaves).
+     */
+    @Volatile var answeringNodes: Int? = null
 
     /** Whether the last [matchPhaseCutAboveUntil] match dropped a candidate; read and cleared by the same search. */
     private var cutAboveUntilFired = false
@@ -1111,7 +1119,7 @@ class MockVespaEngine(
             )
             put("documents", JsonPrimitive(documents))
             put("full", JsonPrimitive(full))
-            put("nodes", JsonPrimitive(contentNodes))
+            put("nodes", JsonPrimitive(answeringNodes ?: contentNodes))
             put("results", JsonPrimitive(1))
             put("resultsFull", JsonPrimitive(if (full) 1 else 0))
             reason?.let { put("degraded", buildJsonObject { put(it, JsonPrimitive(true)) }) }

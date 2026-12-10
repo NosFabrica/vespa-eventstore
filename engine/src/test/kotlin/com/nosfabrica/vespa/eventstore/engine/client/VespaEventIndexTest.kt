@@ -1218,8 +1218,7 @@ class VespaEventIndexTest {
         runBlocking {
             val now = System.currentTimeMillis() / 1000
             seedStrategyCorpus(now)
-            // Settle window off: this follows what the memory learns once the outage is over, not the window after it.
-            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, dataBounds = false, recoverySettleMillis = 0).use { speculative ->
+            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, dataBounds = false).use { speculative ->
                 suspend fun sent(q: EventQuery): Int {
                     val before = mock.searchRequests.size
                     speculative.search(q)
@@ -2348,8 +2347,7 @@ class VespaEventIndexTest {
             // One refusal, then the cluster is itself again.
             mock.degradeNextSearches = 1
 
-            // Settle window off ([RecoverySettle]): this is the retry across one blip, not the window after it.
-            val idx = VespaEventIndex(mock.url, idPageSize = 10, recoverySettleMillis = 0)
+            val idx = VespaEventIndex(mock.url, idPageSize = 10)
             try {
                 val got = ArrayList<DocRef>()
                 idx.visitIds(EventQuery(kinds = listOf(30382), authors = listOf(ann))) {
@@ -3766,8 +3764,7 @@ class VespaEventIndexTest {
             val q = EventQuery(kinds = listOf(30382), authors = listOf(di))
             IngestStats.reset()
             try {
-                // Settle window off ([RecoverySettle]): this is the retry across one blip, not the window after it.
-                VespaEventIndex(mock.url, idPageSize = 20, recoverySettleMillis = 0).use { idx ->
+                VespaEventIndex(mock.url, idPageSize = 20).use { idx ->
                     val got = ArrayList<DocRef>()
                     var pages = 0
                     val before = mock.searchRequests.size
@@ -5129,16 +5126,13 @@ class VespaEventIndexTest {
             }
         }
 
-    /**
-     * The builds a mode-parity check compares: the default rule, always id-first, always direct, id-first off.
-     * Settle window off ([RecoverySettle]): these compare modes across a one-answer blip, which `RecoveryCoverageTest` follows past.
-     */
+    /** The builds a mode-parity check compares: the default rule, always id-first, always direct, id-first off. */
     private fun modeBuilds(strategy: RecencyStrategy = RecencyStrategy.SPECULATIVE): Map<String, VespaEventIndex> =
         mapOf(
-            "default" to VespaEventIndex(mock.url, recencyStrategy = strategy, recoverySettleMillis = 0),
-            "id-first" to VespaEventIndex(mock.url, recencyStrategy = strategy, idFirstMaxDirectHits = 0, recoverySettleMillis = 0),
-            "direct" to VespaEventIndex(mock.url, recencyStrategy = strategy, idFirstMaxDirectHits = Int.MAX_VALUE, recoverySettleMillis = 0),
-            "documents" to VespaEventIndex(mock.url, recencyStrategy = strategy, idFirst = false, recoverySettleMillis = 0),
+            "default" to VespaEventIndex(mock.url, recencyStrategy = strategy),
+            "id-first" to VespaEventIndex(mock.url, recencyStrategy = strategy, idFirstMaxDirectHits = 0),
+            "direct" to VespaEventIndex(mock.url, recencyStrategy = strategy, idFirstMaxDirectHits = Int.MAX_VALUE),
+            "documents" to VespaEventIndex(mock.url, recencyStrategy = strategy, idFirst = false),
         )
 
     /**

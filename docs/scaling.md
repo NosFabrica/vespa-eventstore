@@ -75,16 +75,20 @@ deployment, that invariant must survive:
     strict read still refuses. And when the node REJOINS after writes landed
     while it was out, every search calls itself complete (coverage 100, no
     degraded block) while its documents are `ready` but not yet `active`
-    (31,432 of 50,220 counted for 19.5 s). Nothing in the response says so,
-    so for `VESPA_RECOVERY_SETTLE_SECS` (default 120; 0 turns it off) after
-    the last answer with documents missing, a complete-looking answer is
-    refused to strict reads (`settling` in `DegradedReads`, retried like
-    any refusal) and served marked partial to client reads. The window is a
-    time bound, not a proof: a rejoin slower than it can still count short.
+    (50,164 of ~87,700 counted for 27.5 s). Nothing in the response says so,
+    so the node's RETURN opens a window of `VESPA_RECOVERY_SETTLE_SECS`
+    (default 120; 0 turns it off): the first whole answer over more
+    `coverage.nodes` than the outage's answers had. Inside it an answer with
+    no node missing is refused to strict reads (`settling` in
+    `DegradedReads`, retried like any refusal) and served marked partial to
+    client reads. A degraded answer that lost no node (a `non-ideal-state`
+    blip while buckets move, a timeout) opens nothing. The window is a time
+    bound, not a proof: a rejoin slower than it can still count short, and a
+    process started after the node was back has nothing to time it from.
     If you would rather search keep 100% through a node loss, run
     `redundancy` 2 or more with `searchable-copies` equal to it, so a ready
     replica takes over at once; the window still holds strict reads off
-    after any hole, and costs nothing while the cluster never shows one.
+    after a node returns, and costs nothing while no node leaves.
   - In `services.xml`: the **GC selection** on the event document
     (`selection="event.expires_at > now()"` + `garbage-collection="true"`) —
     NIP-40 expiry is enforced by the engine; dropping it silently disables

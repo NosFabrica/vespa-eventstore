@@ -161,8 +161,8 @@ class EngineTuning(
     val authorBuckets: String? = null,
     // ---- per store, added after them: LAST for the same reason ---------------
     /**
-     * `VESPA_RECOVERY_SETTLE_SECS` — seconds after the engine last answered with documents missing
-     * (a node down or dying) that a complete-looking answer is still treated as settling, at least 0:
+     * `VESPA_RECOVERY_SETTLE_SECS` — seconds after a content node rejoins (a whole answer over more
+     * nodes than the outage's answers had) that one with no node missing is still treated as settling, at least 0:
      * refused to the write path and every read that refuses a missing node, served partial to a
      * read that accepts one. 0 turns it off. Default [DEFAULT_RECOVERY_SETTLE_SECS]
      * (`RecoverySettle`, which holds what was measured).

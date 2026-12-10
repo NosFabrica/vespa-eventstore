@@ -236,8 +236,8 @@ class PartialAnswer(
         const val SIZED_SHORT = "sized-short"
 
         /**
-         * The label of a complete-looking answer refused because the cluster answered with documents
-         * missing moments before ([RecoverySettle]): a rejoining node's buckets may not be active yet.
+         * The label of an answer with no node missing refused because a content node rejoined
+         * moments before ([RecoverySettle]): its buckets may not be active yet.
          */
         const val SETTLING = "settling"
     }
@@ -269,7 +269,10 @@ internal class SearchError(
  * served as the partial answer it is to a read that [acceptsPartial]: every error is a backend
  * communication error, the coverage block itself says documents are missing, and the rest of the
  * corpus WAS searched. An answer over zero documents keeps being refused, since there the errors
- * are the only thing saying the empty result is not an empty corpus ([refuseErrors]).
+ * are the only thing saying the empty result is not an empty corpus ([refuseErrors]). The callers
+ * also require that the coverage check would serve the answer, so a dying node beside a flag the
+ * read does not take (a timeout, or a match-phase cut on a profile that never asked for one) is
+ * refused on its errors.
  *
  * Measured on a two-content-node Vespa 8.763.13 (2026-12-10): SIGKILL of one node's proton, and
  * for 70 ms to about a second every search came back HTTP 200 with the live node's hits, coverage
@@ -282,7 +285,9 @@ internal fun nodeDyingOnly(
 ): Boolean = acceptsPartial && errors.isNotEmpty() && errors.all { it.backendCommunication } && coverage.missingDocuments && coverage.documents > 0
 
 /**
- * Refuses a response that reports [errors], whatever its coverage says.
+ * Refuses a response that reports [errors], whatever its coverage says. Its callers skip it
+ * for one shape only, a node dying under a read that accepts partial ([nodeDyingOnly]), whose
+ * coverage they then judge as they would any hole.
  *
  * A container whose content node is down still answers HTTP 200 to a grouping:
  * no groups, `totalCount` 0, a coverage block calling itself `full` at 100%
