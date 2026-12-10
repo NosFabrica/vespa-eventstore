@@ -1,0 +1,57 @@
+/*
+ * Copyright (c) 2026 NosFabrica
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+ * Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+package com.nosfabrica.vespa.eventstore.engine.client
+
+/**
+ * HOW LONG A RECOVERED CLUSTER IS STILL SUSPECT. Vespa can answer a search with coverage 100,
+ * `full: true`, every node counted and nothing degraded, while documents are missing from it.
+ *
+ * Measured on a two-content-node Vespa 8.763.13 (2026-12-10), redundancy 1: a node stopped,
+ * writes fed while it was out, the node started again. It came back with its documents `ready`
+ * but `active: 0` (its own state API), and until the distributors activated its buckets every
+ * search called itself complete over the other node alone: 31,432 of 50,220 documents for 19.5 s
+ * in one trial, 57,058 of 62,720 for 0.5 s in another, 70,834 of 75,220 for 0.25 s in a third;
+ * a restart with no writes during the outage showed no window. Nothing in the response marks
+ * it: the coverage block is byte for byte a healthy one's, and `/metrics/v2/values` reports the
+ * per-node counts a minute late. A read that writes from what it finds (dedup, NIP-09/62,
+ * supersession) would take that "not found" as the truth.
+ *
+ * So the one thing a client can see is used: such a window follows an answer with documents
+ * missing. [sawMissing] is called on every one (a `non-ideal-state` answer, or a node dying
+ * under the query); for [settleNanos] after the last, [settling] says a complete-looking answer
+ * may not be. It is a time bound, not a proof: a window longer than it (a node with far more
+ * buckets to activate) is not caught, and neither is one this process never saw the start of.
+ */
+internal class RecoverySettle(
+    private val settleNanos: Long,
+    private val nanoTime: () -> Long = System::nanoTime,
+) {
+    @Volatile private var lastMissingNanos: Long? = null
+
+    fun sawMissing() {
+        if (settleNanos > 0) lastMissingNanos = nanoTime()
+    }
+
+    fun settling(): Boolean {
+        val last = lastMissingNanos ?: return false
+        return nanoTime() - last < settleNanos
+    }
+}

@@ -4,6 +4,36 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A dying node no longer closes client reads; a rejoining one no longer counts short (2026-12)
+
+Measured on a two-node Vespa 8.763.13 by stopping and killing one content node.
+
+**The instant a node dies** (70 ms to about 1 s, before the cluster controller marks it down),
+Vespa answers HTTP 200 with the live node's hits, a `non-ideal-state` coverage hole, and a
+`Backend communication error` (code 10, "Connection error" / "Server not online") naming the dead
+node. Every read refused that on the error, so a relay REQ in that moment was CLOSED where one a
+second later was served partial. A read that accepts a partial answer (`AcceptPartial`: relay REQs
+and profile search) is now served it, marked partial, booked `errors` "served" in the
+`degraded-reads` line. Only code 10 is tolerated, only beside a named hole with documents searched;
+strict reads and an answer from no node at all still refuse.
+
+**When a node rejoins** after writes landed while it was out, every search called itself complete
+(coverage 100, `full: true`, no degraded block) while the rejoined node's documents were `ready`
+but not `active`: 31,432 of 50,220 counted for 19.5 s, and short windows of 0.25 to 0.5 s after a
+SIGKILL. Nothing in the response says so, and a strict read in that window decides from a short
+answer (a dedup probe, a NIP-09 guard, a projection read). Now, for `VESPA_RECOVERY_SETTLE_SECS`
+(default 120, 0 turns it off) after the last answer with documents missing or a code-10 error, a
+complete-looking answer is refused to strict reads and served marked partial to client reads. It
+is booked `settling` in the `degraded-reads` line (REFUSED for strict reads, served for client
+ones).
+
+Cost: strict reads, writes included, refuse for up to the window after the cluster last showed a
+hole, so a node outage keeps writes refused about two minutes past the node's return; client reads
+carry a `partial:` notice through it. A cluster that never shows a hole never pays. The window is a
+time bound, not a proof: on a corpus slower to activate than it, raise it. `redundancy` 2 with
+`searchable-copies` 2 keeps a searchable replica of every bucket on the other node, which should
+avoid the short counts (not measured here).
+
 ## A limit-less read is paged past the hits cap, or booked as cut (2026-12)
 
 A `complete` read (the trust drain's derive fetch, the service walk's card read, the 10040
