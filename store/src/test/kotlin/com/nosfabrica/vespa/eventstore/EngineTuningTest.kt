@@ -157,8 +157,21 @@ class EngineTuningTest {
         assertEquals(4_096, EngineTuning.MAX_FEED_BATCH)
         assertEquals(500, EngineTuning.DEFAULT_DEDUP_CHUNK)
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
+        assertEquals(120, EngineTuning.DEFAULT_RECOVERY_SETTLE_SECS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(31, EngineTuning.VARIABLES.size)
+        assertEquals(32, EngineTuning.VARIABLES.size)
+    }
+
+    /** 0 turns the window off, so it is in range; a negative or unparseable one is a bad setting, named at boot. */
+    @Test
+    fun `VESPA_RECOVERY_SETTLE_SECS parses strictly, 0 and up`() {
+        assertEquals(null, EngineTuning.fromEnv(emptyMap()).recoverySettleSecs)
+        assertEquals(0, EngineTuning.fromEnv(mapOf("VESPA_RECOVERY_SETTLE_SECS" to "0")).recoverySettleSecs)
+        assertEquals(30, EngineTuning.fromEnv(mapOf("VESPA_RECOVERY_SETTLE_SECS" to "30")).client().recoverySettleSecs)
+        for (bad in listOf("-1", "soon")) {
+            assertFailsWith<IllegalArgumentException>(bad) { EngineTuning.fromEnv(mapOf("VESPA_RECOVERY_SETTLE_SECS" to bad)) }
+        }
+        assertFailsWith<IllegalArgumentException> { EngineTuning(recoverySettleSecs = -1) }
     }
 
     @Test
