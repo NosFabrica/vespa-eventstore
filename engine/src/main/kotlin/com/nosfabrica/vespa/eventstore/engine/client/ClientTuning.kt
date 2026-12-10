@@ -85,6 +85,12 @@ class ClientTuning(
     val authorShards: Int? = null,
     /** `VESPA_AUTHOR_BUCKETS`: PROTOTYPE, an explicit bucket map ([AuthorShards.BucketMap.spec]); wins over an even [authorShards]. */
     val authorBuckets: String? = null,
+    /**
+     * `VESPA_RECOVERY_SETTLE_SECS`: how long after a content node rejoins (a whole answer over
+     * more nodes than the outage's answers had) one with no node missing is still treated as
+     * settling. 0 turns it off. See [RecoverySettle].
+     */
+    val recoverySettleSecs: Int? = null,
 ) {
     // ---- resolution: the field, else the historical lenient read ------------
     //
@@ -141,6 +147,9 @@ class ClientTuning(
 
     internal fun unboundedHitsOrEnv(): Int = unboundedHits ?: env(UNBOUNDED_HITS)?.toIntOrNull() ?: Int.MAX_VALUE
 
+    /** A negative or unparseable value is the default, as the other lenient integer reads treat garbage. */
+    internal fun recoverySettleSecsOrEnv(): Int = recoverySettleSecs ?: env(RECOVERY_SETTLE_SECS)?.trim()?.toIntOrNull()?.takeIf { it >= 0 } ?: DEFAULT_RECOVERY_SETTLE_SECS
+
     /** The author bucket map: [authorBuckets] read, else an even split of [authorShards], else one cluster. Refused when the two disagree. */
     internal fun bucketMap(): AuthorShards.BucketMap {
         val explicit = authorBuckets?.let(AuthorShards.BucketMap::parse)
@@ -182,6 +191,15 @@ class ClientTuning(
         const val BODY_EDGE = "VESPA_BODY_EDGE"
         const val ADDRESS_KEYED = "VESPA_ADDRESS_KEYED"
         const val UNBOUNDED_HITS = "VESPA_UNBOUNDED_HITS"
+        const val RECOVERY_SETTLE_SECS = "VESPA_RECOVERY_SETTLE_SECS"
+
+        /**
+         * `VESPA_RECOVERY_SETTLE_SECS`'s default. The longest window measured, on a two-node
+         * Vespa 8.763.13 holding ~44k documents a node, was 27.5 s from the node answering again
+         * to its buckets turning active ([RecoverySettle]); a node holding hundreds of millions
+         * has not been measured, so the margin is wide.
+         */
+        const val DEFAULT_RECOVERY_SETTLE_SECS = 120
 
         /**
          * `VESPA_FEED_BATCH`'s default (the client's `DEFAULT_FEED_BATCH`): past

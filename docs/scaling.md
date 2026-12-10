@@ -66,9 +66,29 @@ deployment, that invariant must survive:
     `non-ideal-state` below 100%) is served from what it could still
     search, and booked `served` in `DegradedReads`; a `PartialServed` beside
     it tells the caller whether that read was partial. Counts, negentropy and
-    every write path's own reads still refuse. If you would rather search
-    keep 100% through a node loss, run `redundancy` 2 or more with
-    `searchable-copies` equal to it, so a ready replica takes over at once.
+    every write path's own reads still refuse. Two answers around a node's
+    outage need more than the coverage block (measured on a two-node Vespa
+    8.763.13, `RecoveryCoverageTest`). The instant a node dies (70 ms to
+    about 1 s) the answer carries the live node's hits, a `non-ideal-state`
+    hole AND a `Backend communication error` (code 10) naming the dead node:
+    a client read is served that as partial, not refused on the error; a
+    strict read still refuses. And when the node REJOINS after writes landed
+    while it was out, every search calls itself complete (coverage 100, no
+    degraded block) while its documents are `ready` but not yet `active`
+    (50,164 of ~87,700 counted for 27.5 s). Nothing in the response says so,
+    so the node's RETURN opens a window of `VESPA_RECOVERY_SETTLE_SECS`
+    (default 120; 0 turns it off): the first whole answer over more
+    `coverage.nodes` than the outage's answers had. Inside it an answer with
+    no node missing is refused to strict reads (`settling` in
+    `DegradedReads`, retried like any refusal) and served marked partial to
+    client reads. A degraded answer that lost no node (a `non-ideal-state`
+    blip while buckets move, a timeout) opens nothing. The window is a time
+    bound, not a proof: a rejoin slower than it can still count short, and a
+    process started after the node was back has nothing to time it from.
+    If you would rather search keep 100% through a node loss, run
+    `redundancy` 2 or more with `searchable-copies` equal to it, so a ready
+    replica takes over at once; the window still holds strict reads off
+    after a node returns, and costs nothing while no node leaves.
   - In `services.xml`: the **GC selection** on the event document
     (`selection="event.expires_at > now()"` + `garbage-collection="true"`) —
     NIP-40 expiry is enforced by the engine; dropping it silently disables

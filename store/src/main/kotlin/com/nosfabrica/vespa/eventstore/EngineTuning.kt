@@ -159,6 +159,15 @@ class EngineTuning(
      * an even [authorShards]; refused when the two disagree on the cluster count.
      */
     val authorBuckets: String? = null,
+    // ---- per store, added after them: LAST for the same reason ---------------
+    /**
+     * `VESPA_RECOVERY_SETTLE_SECS` — seconds after a content node rejoins (a whole answer over more
+     * nodes than the outage's answers had) that one with no node missing is still treated as settling, at least 0:
+     * refused to the write path and every read that refuses a missing node, served partial to a
+     * read that accepts one. 0 turns it off. Default [DEFAULT_RECOVERY_SETTLE_SECS]
+     * (`RecoverySettle`, which holds what was measured).
+     */
+    val recoverySettleSecs: Int? = null,
 ) {
     init {
         feedBatch?.let { require(it in 0..MAX_FEED_BATCH) { "feedBatch $it is outside 0..$MAX_FEED_BATCH" } }
@@ -166,6 +175,7 @@ class EngineTuning(
         for ((name, v) in positives()) v?.let { require(it >= 1) { "$name $it is below 1" } }
         visitConcurrency?.let { require(it in 1..100) { "visitConcurrency $it is outside 1..100" } }
         idFirstMaxDirectHits?.let { require(it >= 0) { "idFirstMaxDirectHits $it is below 0" } }
+        recoverySettleSecs?.let { require(it >= 0) { "recoverySettleSecs $it is below 0" } }
         authorShards?.let { require(it in 1..AuthorShards.MAX) { "authorShards $it is outside 1..${AuthorShards.MAX}" } }
         bucketMap()
     }
@@ -210,6 +220,7 @@ class EngineTuning(
             idFirstMaxDirectHits = idFirstMaxDirectHits,
             authorShards = authorShards,
             authorBuckets = authorBuckets,
+            recoverySettleSecs = recoverySettleSecs,
         )
 
     /**
@@ -288,6 +299,7 @@ class EngineTuning(
             "accessLog" to accessLog,
             "authorShards" to authorShards,
             "authorBuckets" to authorBuckets,
+            "recoverySettleSecs" to recoverySettleSecs,
         ).filter { it.second != null }
             .joinToString(", ", prefix = "EngineTuning(", postfix = ")") { (k, v) -> "$k=$v" }
 
@@ -306,6 +318,9 @@ class EngineTuning(
          * goes direct (up to 200 planned hits); larger ones stay id-first.
          */
         const val DEFAULT_ID_FIRST_MAX_DIRECT_HITS = ClientTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS
+
+        /** `VESPA_RECOVERY_SETTLE_SECS`'s default (`RecoverySettle`). */
+        const val DEFAULT_RECOVERY_SETTLE_SECS = ClientTuning.DEFAULT_RECOVERY_SETTLE_SECS
 
         /** `VESPA_QUERY_FANOUT`'s default: past it proton's summary stage times out on bulk-stage queries. */
         const val DEFAULT_QUERY_FANOUT = 4
@@ -355,6 +370,7 @@ class EngineTuning(
                 VespaApp.ACCESS_LOG_ENV,
                 AuthorShards.ENV,
                 AuthorShards.BUCKETS_ENV,
+                ClientTuning.RECOVERY_SETTLE_SECS,
             )
 
         private val PIN_LOCK = Any()
@@ -452,6 +468,7 @@ class EngineTuning(
                     idFirstMaxDirectHits = int(ClientTuning.ID_FIRST_MAX_DIRECT_HITS, 0..Int.MAX_VALUE),
                     authorShards = shards,
                     authorBuckets = bucketsRaw.takeIf { buckets != null && agreeing },
+                    recoverySettleSecs = int(ClientTuning.RECOVERY_SETTLE_SECS, 0..Int.MAX_VALUE),
                 )
             require(problems.isEmpty()) { "the store's environment has ${problems.size} bad setting(s): ${problems.joinToString("; ")}" }
             return tuning

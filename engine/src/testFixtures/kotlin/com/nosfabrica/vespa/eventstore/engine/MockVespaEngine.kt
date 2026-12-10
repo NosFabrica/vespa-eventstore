@@ -265,6 +265,15 @@ class MockVespaEngine(
     @Volatile var contentUnreachable: Boolean = false
 
     /**
+     * Answer every search as real Vespa does in the instant one of several content nodes dies: the
+     * answer the others gave, plus one `Backend communication error` naming the dead node. Set
+     * [nonIdealStateCoverage] and [answeringNodes] beside it for the coverage block that came with
+     * it (measured on a two-node Vespa 8.763.13: coverage 50 with `non-ideal-state` over `nodes: 1`,
+     * the live node's hits, HTTP 200).
+     */
+    @Volatile var nodeDying: Boolean = false
+
+    /**
      * An operator-capped query profile (`maxHits` below the match set, the
      * multi-node survival move): serve at most this many hits with the
      * coverage complete and `totalCount` still the whole match set — real
@@ -464,6 +473,13 @@ class MockVespaEngine(
      * client learns the cluster's width from the answers it already gets.
      */
     @Volatile var contentNodes: Int = 1
+
+    /**
+     * Content nodes that ANSWER, when fewer than [contentNodes]: a node gone, as `coverage.nodes`
+     * reports it on every answer (degraded or not) until this is null again. The one thing a
+     * client sees of a node leaving and coming back ([nonIdealStateCoverage] is the hole it leaves).
+     */
+    @Volatile var answeringNodes: Int? = null
 
     /** Whether the last [matchPhaseCutAboveUntil] match dropped a candidate; read and cleared by the same search. */
     private var cutAboveUntilFired = false
@@ -851,6 +867,15 @@ class MockVespaEngine(
 
     private fun search(params: Map<String, String>): Reply {
         if (contentUnreachable) return Reply(200, CONTENT_UNREACHABLE)
+        val reply = searchAnswer(params)
+        if (!nodeDying || reply.status != 200) return reply
+        // The answer as it was, plus the dying node's error beside it.
+        val root = Json.parseToJsonElement(reply.body).jsonObject
+        val inner = root.getValue("root").jsonObject
+        return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(NODE_DYING_ERRORS))))).toString())
+    }
+
+    private fun searchAnswer(params: Map<String, String>): Reply {
         PROFILE_ONLY_PARAMS.firstOrNull { it in params }?.let {
             return Reply(400, """{"message":"$it must be specified in a query profile."}""")
         }
@@ -1094,7 +1119,7 @@ class MockVespaEngine(
             )
             put("documents", JsonPrimitive(documents))
             put("full", JsonPrimitive(full))
-            put("nodes", JsonPrimitive(contentNodes))
+            put("nodes", JsonPrimitive(answeringNodes ?: contentNodes))
             put("results", JsonPrimitive(1))
             put("resultsFull", JsonPrimitive(if (full) 1 else 0))
             reason?.let { put("degraded", buildJsonObject { put(it, JsonPrimitive(true)) }) }
@@ -1435,6 +1460,11 @@ class MockVespaEngine(
                 """"errors":[{"code":10,"summary":"Backend communication error","source":"content",""" +
                 """"message":"Connection failure on nodes with distribution-keys: 0"}],""" +
                 """"children":[{"id":"group:root:0","relevance":1.0,"continuation":{"this":""}}]}}"""
+
+        /** [nodeDying]'s error, as Vespa 8.763.13 sent it with one of two content nodes killed. */
+        const val NODE_DYING_ERRORS =
+            """[{"code":10,"summary":"Backend communication error","source":"content",""" +
+                """"message":"Error response from rpc node connection to vespa-container:19121: Connection error"}]"""
 
         /** Max docs per visit response — small enough that tests always cross a page boundary. */
         const val VISIT_PAGE_CAP = 7

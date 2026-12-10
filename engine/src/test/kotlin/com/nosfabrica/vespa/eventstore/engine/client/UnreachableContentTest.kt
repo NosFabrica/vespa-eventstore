@@ -39,7 +39,10 @@ import kotlin.test.assertTrue
  */
 class UnreachableContentTest {
     private val mock = MockVespaEngine()
-    private val index = VespaEventIndex(mock.url)
+
+    /** The settle window's clock ([RecoverySettle]), moved by hand so a test crosses the window without sleeping. */
+    @Volatile private var nanos = 0L
+    private val index = VespaEventIndex(mock.url, recoverySettleMillis = SETTLE_MILLIS, recoveryClock = { nanos })
 
     @AfterTest
     fun tearDown() {
@@ -106,7 +109,18 @@ class UnreachableContentTest {
             assertRefused("count") { index.count(EventQuery(kinds = listOf(30166))) }
             mock.contentUnreachable = false
 
+            // Back, but a rejoining node's documents can stay unsearchable behind a complete-looking
+            // answer: strict reads wait out the settle window, a client read is served marked partial.
+            val settling = runCatching { index.count(EventQuery(kinds = listOf(30166))) }.exceptionOrNull()
+            assertEquals(PartialAnswer.SETTLING, (settling as? PartialAnswer)?.degradation, "a strict count inside the window: $settling")
+            assertEquals(1, index.search(EventQuery(kinds = listOf(30166), acceptsPartial = true)).size)
+
+            nanos += (SETTLE_MILLIS + 1) * 1_000_000L
             assertEquals(1, index.count(EventQuery(kinds = listOf(30166))))
             assertEquals(1, index.search(EventQuery(kinds = listOf(30166))).size)
         }
+
+    private companion object {
+        const val SETTLE_MILLIS = 120_000L
+    }
 }

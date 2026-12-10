@@ -234,6 +234,12 @@ class PartialAnswer(
          * outgrowing the count [VespaEventIndex]'s sizing re-asked at, until it stopped asking.
          */
         const val SIZED_SHORT = "sized-short"
+
+        /**
+         * The label of an answer with no node missing refused because a content node rejoined
+         * moments before ([RecoverySettle]): its buckets may not be active yet.
+         */
+        const val SETTLING = "settling"
     }
 }
 
@@ -244,10 +250,44 @@ internal class SearchError(
     val summary: String = "",
     val source: String? = null,
     val message: String? = null,
-)
+) {
+    /**
+     * Vespa's `BACKEND_COMMUNICATION_ERROR` (10): the container could not reach a content node.
+     * Answered beside the other nodes' results in the instant a node dies, before the cluster
+     * controller marks it down ("Connection error", "Server not online"), and beside nothing at
+     * all when no node answered ([MockVespaEngine]'s `CONTENT_UNREACHABLE`).
+     */
+    val backendCommunication: Boolean get() = code == BACKEND_COMMUNICATION_ERROR
+
+    companion object {
+        const val BACKEND_COMMUNICATION_ERROR = 10
+    }
+}
 
 /**
- * Refuses a response that reports [errors], whatever its coverage says.
+ * Whether [errors] beside [coverage] are a content node dying under the query and nothing else,
+ * served as the partial answer it is to a read that [acceptsPartial]: every error is a backend
+ * communication error, the coverage block itself says documents are missing, and the rest of the
+ * corpus WAS searched. An answer over zero documents keeps being refused, since there the errors
+ * are the only thing saying the empty result is not an empty corpus ([refuseErrors]). The callers
+ * also require that the coverage check would serve the answer, so a dying node beside a flag the
+ * read does not take (a timeout, or a match-phase cut on a profile that never asked for one) is
+ * refused on its errors.
+ *
+ * Measured on a two-content-node Vespa 8.763.13 (2026-12-10): SIGKILL of one node's proton, and
+ * for 70 ms to about a second every search came back HTTP 200 with the live node's hits, coverage
+ * 50 with `non-ideal-state`, and one code-10 error; then the same answer without the error.
+ */
+internal fun nodeDyingOnly(
+    errors: List<SearchError>,
+    coverage: SearchCoverage,
+    acceptsPartial: Boolean,
+): Boolean = acceptsPartial && errors.isNotEmpty() && errors.all { it.backendCommunication } && coverage.missingDocuments && coverage.documents > 0
+
+/**
+ * Refuses a response that reports [errors], whatever its coverage says. Its callers skip it
+ * for one shape only, a node dying under a read that accepts partial ([nodeDyingOnly]), whose
+ * coverage they then judge as they would any hole.
  *
  * A container whose content node is down still answers HTTP 200 to a grouping:
  * no groups, `totalCount` 0, a coverage block calling itself `full` at 100%

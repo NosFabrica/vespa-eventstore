@@ -1,0 +1,338 @@
+/*
+ * Copyright (c) 2026 NosFabrica
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+ * Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+package com.nosfabrica.vespa.eventstore.engine.client
+
+import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
+import com.nosfabrica.vespa.eventstore.engine.ServedDegraded
+import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.metrics.DegradedReads
+import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+/**
+ * The two answers a multi-node cluster gives around a node's outage that the coverage check alone
+ * reads wrong, both measured on a two-node Vespa 8.763.13 (`docs/scaling.md`):
+ *
+ * - **The instant a node dies**, for 70 ms to about 1 s, the container answers HTTP 200 with the
+ *   live node's hits, coverage 50 with `non-ideal-state` over `nodes: 1`, AND a `Backend
+ *   communication error` (code 10) naming the dead node. Refused on the error alone, a client read
+ *   that would have been served partial a moment later was closed instead.
+ * - **The moments after it rejoins**, when writes landed while it was out, every search calls
+ *   itself complete (coverage 100 over `nodes: 2`, no degraded block) while the rejoined node's
+ *   documents are `ready` but not yet `active`: 50,164 of ~87,700 counted for 27.5 s, with nothing
+ *   in the response to say so. [RecoverySettle] opens a window when a node comes back (a whole
+ *   answer over more nodes than the outage's) and holds strict reads off through it, serving
+ *   client reads marked partial.
+ *
+ * The mock reports two content nodes here, so an outage is one node fewer answering.
+ */
+class RecoveryCoverageTest {
+    private val mock = MockVespaEngine().also { it.contentNodes = 2 }
+
+    /** The settle window's clock, moved by hand so a test crosses the window without sleeping through it. */
+    @Volatile private var nanos = 0L
+
+    private val index = VespaEventIndex(mock.url, recoverySettleMillis = SETTLE_MILLIS, recoveryClock = { nanos })
+
+    @AfterTest
+    fun tearDown() {
+        index.close()
+        mock.stop()
+    }
+
+    private fun doc(id: String) =
+        EventDoc(
+            id = id,
+            pubkey = "a1".repeat(32),
+            createdAt = 1_700_000_000L,
+            kind = 1,
+            tags = emptyList(),
+            content = "hello",
+            sig = "b2".repeat(32),
+        )
+
+    private fun seed() = runBlocking { repeat(3) { i -> index.put(doc(i.toString().repeat(64))) } }
+
+    private fun refusal(read: suspend () -> Any?): PartialAnswer? = runCatching { runBlocking { read() } }.exceptionOrNull() as? PartialAnswer
+
+    private fun marked(read: suspend () -> Unit): Boolean = runBlocking { ServedDegraded().also { t -> withContext(t) { read() } }.seen }
+
+    private fun strictCount() = refusal { index.count(EventQuery(kinds = listOf(1))) }
+
+    private fun clientCount() = runBlocking { index.count(EventQuery(kinds = listOf(1), acceptsPartial = true)) }
+
+    /** One node gone: the hole it leaves, answered by the node that is left. */
+    private fun outage() {
+        mock.nonIdealStateCoverage = true
+        mock.answeringNodes = 1
+    }
+
+    /** [outage], in the instant it starts: the dead node's error beside the hole. */
+    private fun dying() {
+        outage()
+        mock.nodeDying = true
+    }
+
+    private fun back() {
+        mock.nodeDying = false
+        mock.nonIdealStateCoverage = false
+        mock.answeringNodes = null
+        mock.contentUnreachable = false
+    }
+
+    /** An outage this index saw, then the node back and its first answer seen: the window is open from that answer. */
+    private fun rejoined() {
+        outage()
+        clientCount()
+        back()
+        clientCount()
+    }
+
+    private fun pastTheWindow() {
+        nanos += (SETTLE_MILLIS + 1) * 1_000_000L
+    }
+
+    /** The `errors` rows [DegradedReads] booked as served, summed: a dying node's answer served past its error. */
+    private fun errorsServed(): Long = DegradedReads.snapshot().filter { it.flags == PartialAnswer.ERRORS && !it.refused }.sumOf { it.count }
+
+    // ---- a node dying under the query ----
+
+    /** Verified to fail with the tolerance reverted: the page is refused on its error. */
+    @Test
+    fun `a client page from a dying node is served partial, not refused on the error`() {
+        seed()
+        dying()
+        var page = 0
+        assertTrue(marked { page = index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)).size }, "served marked partial")
+        assertEquals(3, page, "the live node's hits")
+        assertTrue(marked { index.search(EventQuery(kinds = listOf(1), acceptsPartial = true)) }, "an unlimited page")
+        assertTrue(marked { index.count(EventQuery(kinds = listOf(1), acceptsPartial = true)) }, "a grouping")
+    }
+
+    @Test
+    fun `a strict read from a dying node is still refused on the error`() {
+        seed()
+        dying()
+        val refused = refusal { index.search(EventQuery(kinds = listOf(1), limit = 10)) }
+        assertEquals(PartialAnswer.ERRORS, refused?.degradation, "a strict page: $refused")
+        assertTrue("Backend communication error" in refused?.message.orEmpty(), "names Vespa's error: ${refused?.message}")
+        assertEquals(PartialAnswer.ERRORS, strictCount()?.degradation, "a strict count")
+    }
+
+    /** No node answered at all: there is nothing partial to serve, whatever the read accepts. */
+    @Test
+    fun `no node answering is refused even to a client read`() {
+        seed()
+        mock.contentUnreachable = true
+        assertEquals(PartialAnswer.ERRORS, refusal { index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)) }?.degradation)
+        assertEquals(PartialAnswer.ERRORS, refusal { clientCount() }?.degradation)
+    }
+
+    /**
+     * A dying node beside a flag the read does not take (a timeout here) is refused on its ERRORS,
+     * as before the tolerance, and booked refused: not "served" on the errors row while the
+     * coverage check then throws it. Verified to fail with the coverage verdict left out of the
+     * tolerance: the read is then refused as `timeout`, with `errors` booked served.
+     */
+    @Test
+    fun `a dying node beside a flag the read does not take is refused on its errors`() {
+        seed()
+        dying()
+        mock.degradeCoverage = "timeout"
+        val served = errorsServed()
+        assertEquals(PartialAnswer.ERRORS, refusal { index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)) }?.degradation, "a page")
+        assertEquals(PartialAnswer.ERRORS, refusal { clientCount() }?.degradation, "a grouping")
+        assertEquals(served, errorsServed(), "nothing booked served")
+    }
+
+    /** Both funnels book a dying node's answer they serve. Verified to fail with the grouping funnel not booking it. */
+    @Test
+    fun `a grouping served past a dying node's error is booked`() {
+        seed()
+        dying()
+        val served = errorsServed()
+        clientCount()
+        assertEquals(served + 1, errorsServed(), "the grouping")
+        runBlocking { index.search(EventQuery(kinds = listOf(1), acceptsPartial = true)) }
+        assertTrue(errorsServed() >= served + 2, "and the page")
+    }
+
+    @Test
+    fun `only a backend communication error beside a named hole is tolerated`() {
+        val hole =
+            SearchCoverage(
+                full = true,
+                coverage = 50,
+                nodes = 1,
+                degraded = buildJsonObject { put("non-ideal-state", JsonPrimitive(true)) },
+                documents = 40,
+            )
+        val dead = SearchError(code = 10, summary = "Backend communication error", source = "content")
+        assertTrue(nodeDyingOnly(listOf(dead), hole, acceptsPartial = true))
+        assertFalse(nodeDyingOnly(listOf(dead), hole, acceptsPartial = false), "a strict read")
+        assertFalse(nodeDyingOnly(listOf(dead, SearchError(code = 12, summary = "Timed out")), hole, acceptsPartial = true), "another error beside it")
+        assertFalse(nodeDyingOnly(listOf(dead), SearchCoverage(), acceptsPartial = true), "no hole named: the error is all that says a node is missing")
+        assertFalse(nodeDyingOnly(listOf(dead), SearchCoverage(coverage = 50, degraded = hole.degraded, documents = 0), acceptsPartial = true), "nothing searched")
+        assertFalse(nodeDyingOnly(emptyList(), hole, acceptsPartial = true), "no error at all is the coverage check's to judge")
+    }
+
+    // ---- the window after a node rejoins ----
+
+    /** Verified to fail with the window reverted: the strict reads are served complete. */
+    @Test
+    fun `an answer just after a node rejoined is refused to strict reads`() {
+        seed()
+        rejoined()
+
+        val page = refusal { index.search(EventQuery(kinds = listOf(1), limit = 10)) }
+        assertEquals(PartialAnswer.SETTLING, page?.degradation, "a strict page inside the window: $page")
+        assertTrue("VESPA_RECOVERY_SETTLE_SECS" in page?.message.orEmpty(), "names its setting: ${page?.message}")
+        assertEquals(PartialAnswer.SETTLING, refusal { index.search(EventQuery(kinds = listOf(1))) }?.degradation, "a strict unlimited page")
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "a strict count (a grouping)")
+
+        pastTheWindow()
+        assertEquals(3, runBlocking { index.search(EventQuery(kinds = listOf(1), limit = 10)).size }, "past the window")
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+    }
+
+    @Test
+    fun `a client read inside the window is served, marked partial`() {
+        seed()
+        rejoined()
+
+        var page = 0
+        assertTrue(marked { page = index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)).size }, "inside the window")
+        assertEquals(3, page)
+        assertTrue(marked { index.count(EventQuery(kinds = listOf(1), acceptsPartial = true)) }, "a grouping inside the window")
+
+        pastTheWindow()
+        assertFalse(marked { index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)) }, "past the window it is whole")
+    }
+
+    /**
+     * A match-phase cut names no node missing, so it is as suspect inside the window as an
+     * undegraded answer: here a full cut page off one node, which the recall would serve as proven.
+     * Verified to fail with the settle check on undegraded answers only: the client page goes
+     * unmarked and the strict one is served.
+     */
+    @Test
+    fun `a match-phase cut inside the window is settling too`() {
+        repeat(100) { i -> runBlocking { index.put(doc(i.toString(16).padStart(64, '0')).copy(createdAt = 1_700_000_000L + i)) } }
+        rejoined()
+        // Every hit asked for, cut by match-phase off one node: a full page the recall takes as proven, with no exact rerun.
+        mock.matchPhaseUnderdeliver = 1_000
+        mock.matchPhaseNodes = 1
+        assertTrue(marked { index.search(EventQuery(kinds = listOf(1), limit = 6, acceptsPartial = true)) }, "a client page")
+        assertEquals(PartialAnswer.SETTLING, refusal { index.search(EventQuery(kinds = listOf(1), limit = 6)) }?.degradation, "a strict page")
+        pastTheWindow()
+        assertEquals(6, runBlocking { index.search(EventQuery(kinds = listOf(1), limit = 6)).size }, "past the window, the cut page is served")
+    }
+
+    /**
+     * A NODE NOT GONE OPENS NO WINDOW. A `non-ideal-state` answer over every node (a bucket moving),
+     * a bare shortfall, a timeout that lost a node: each costs the answer it came on, never the next
+     * two minutes of every strict read. Verified to fail with the window opened by any degraded
+     * answer: the strict count after each is refused `settling`.
+     */
+    @Test
+    fun `a degraded answer that lost no node opens no window`() {
+        seed()
+        mock.degradeNextSearches = 1
+        clientCount()
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) }, "after a non-ideal-state blip over both nodes")
+
+        mock.degradeCoverage = "timeout"
+        mock.answeringNodes = 1
+        refusal { clientCount() }
+        back()
+        mock.degradeCoverage = null
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) }, "after a timeout that lost a node")
+    }
+
+    /**
+     * The window is timed from the node's return, not from the outage: an outage longer than the
+     * window still guards the moments after it.
+     */
+    @Test
+    fun `the window runs from the rejoin, however long the outage`() {
+        seed()
+        outage()
+        clientCount()
+        nanos += 10 * SETTLE_MILLIS * 1_000_000L
+        clientCount()
+        back()
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "the first answer back")
+        nanos += SETTLE_MILLIS * 1_000_000L - 1
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "a nanosecond short of the window")
+        nanos += 2
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+    }
+
+    /**
+     * A node's error alone opens the window, on either funnel: here no node answers at all (coverage
+     * 100 over `nodes: 0`, no flag, one code-10 error), which only the error says is a hole.
+     * Verified to fail with the error left out of what makes a hole.
+     */
+    @Test
+    fun `a backend communication error alone opens the window, on either funnel`() {
+        seed()
+        mock.contentUnreachable = true
+        refusal { index.search(EventQuery(kinds = listOf(1), limit = 10)) }
+        back()
+        assertEquals(PartialAnswer.SETTLING, refusal { index.search(EventQuery(kinds = listOf(1), limit = 10)) }?.degradation, "after a page saw it")
+
+        pastTheWindow()
+        mock.contentUnreachable = true
+        strictCount()
+        back()
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "after a count saw it")
+    }
+
+    @Test
+    fun `a settle of zero turns the window off`() {
+        VespaEventIndex(mock.url, recoverySettleMillis = 0, recoveryClock = { nanos }).use { off ->
+            runBlocking { repeat(3) { i -> off.put(doc(i.toString().repeat(64))) } }
+            outage()
+            runBlocking { off.count(EventQuery(kinds = listOf(1), acceptsPartial = true)) }
+            back()
+            assertEquals(3, runBlocking { off.count(EventQuery(kinds = listOf(1))) })
+        }
+    }
+
+    @Test
+    fun `a cluster that never lost a node never settles`() {
+        seed()
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+        assertFalse(marked { index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)) })
+    }
+
+    private companion object {
+        const val SETTLE_MILLIS = 120_000L
+    }
+}
