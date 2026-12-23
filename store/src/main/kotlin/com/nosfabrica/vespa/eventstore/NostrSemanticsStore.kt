@@ -1601,6 +1601,46 @@ class NostrSemanticsStore(
     }
 
     /**
+     * Everything [pubkey] signed, removed in one walk per lock class with the locks released
+     * between batches: [deleteExpiredEvents]'s two passes over an author. A [delete] by author
+     * holds both locks to its end and re-matches what is left on every page, which for an author
+     * with millions of events stops every writer for as long as it takes.
+     *
+     * [onErasing] hears each batch, read back from the store, BEFORE it is removed and outside
+     * the locks, so a caller that records the ids can never lose one to a crash between the two;
+     * a throw from it leaves that batch stored and ends the erase. A crash or a removal that
+     * raced this one can have it hear an id twice.
+     *
+     * The caller refuses the author's writes FIRST. One admitted meanwhile can land behind the
+     * walk and stay stored: call again until it returns 0.
+     */
+    override suspend fun eraseAuthor(
+        pubkey: String,
+        onErasing: suspend (List<ErasedEvent>) -> Unit,
+    ): Long {
+        checkWritable("eraseAuthor")
+        require(Hex.isHexKey(pubkey)) { "eraseAuthor takes a hex pubkey, not '$pubkey'" }
+        return withActivity(Activity.Delete) {
+            var erased = 0L
+            val theirs = EventQuery(authors = listOf(pubkey.lowercase()))
+            val page = expirySweepPage ?: StoreKnobs.expirySweepPage.value
+            // Only what the store read back is removed: an id it could not name is left for the next call.
+            val announce: suspend (List<String>) -> List<String> = { ids ->
+                val stored = index.stubs(ids)
+                if (stored.isNotEmpty()) onErasing(stored.map { ErasedEvent(it.id, it.createdAt, it.kind) })
+                stored.map { it.id }
+            }
+            val removeCards: suspend (List<String>) -> List<String> = { ids -> ids.also { index.removeAll(it) }.also { erased += it.size } }
+            val removePlain: suspend (List<String>) -> List<String> = { ids -> removeAllButTrust(ids).also { erased += it.size } }
+            deletions.sweepWalk(theirs.copy(kinds = TrustProjection.TRUST_KINDS), page, remove = removeCards, before = announce) { batch ->
+                locks.underGate(WriteLocks.SWEEP_TRUST) { batch() }
+            }
+            deletions.sweepWalk(theirs, page, remove = removePlain, before = announce) { batch -> locks.underWrites(WriteLocks.SWEEP) { batch() } }
+            erased
+        }
+    }
+
+    /**
      * The expiry sweep's plain-pass remover, called holding `writes` and NOT
      * the trust gate: remove [ids] except the trust kinds, and return what was
      * removed. The projection answers it with one lookup

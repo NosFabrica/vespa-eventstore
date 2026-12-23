@@ -288,6 +288,16 @@ inline (`deferTrustProjection = false`), a plain write therefore no longer
 settles trust work a failed commit left queued; the next trust write, the
 reconciler or a drain does.
 
+**An author's erase walks as the expiry sweep does.** A relay that bans a key has to remove what
+it signed, and the way in was `delete(Filter(authors))`: both locks held to the end, every
+10,000-event round re-matching and re-sorting what was left as full documents. An author with 11.7M
+events, a real one, would have stopped every writer for all of it. `eraseAuthor` is
+`deleteExpiredEvents`' two passes over `authors = [key]`, and it names each batch (id, stamp, kind,
+off `EventIndex.stubs`) to its caller before removing it, outside the locks, so a consumer can
+remember the ids and stop its peers offering them again. An author's match set is not fixed as an
+expiry cutoff is, so the caller refuses the key's writes first and calls again until it returns 0.
+`delete` keeps its one hold, for the reasons above it.
+
 **Ids that do not fix their kind.** This store never checks that an id is the
 hash of its event, and a caller may feed one that is not. Two DIFFERENT events
 under one id, one plain and one a card, used to meet under `writes`, where the

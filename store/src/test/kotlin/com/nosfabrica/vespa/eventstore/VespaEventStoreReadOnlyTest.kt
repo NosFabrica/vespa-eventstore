@@ -91,6 +91,7 @@ class VespaEventStoreReadOnlyTest {
                         "transaction" to { store.transaction { insert(note) } },
                         "delete" to { store.delete(Filter(ids = listOf(stored.id))) },
                         "deleteExpiredEvents" to { store.deleteExpiredEvents() },
+                        "eraseAuthor" to { store.eraseAuthor(note.pubKey) },
                         "reindexFullTextSearch" to { store.reindexFullTextSearch() },
                         "reindexFullTextSearch(kinds)" to { store.store.reindexFullTextSearch(listOf(1)) },
                         "backfillBodyEdge" to { store.store.backfillBodyEdge() },
