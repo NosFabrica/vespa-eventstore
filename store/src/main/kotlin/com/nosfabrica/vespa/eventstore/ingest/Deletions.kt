@@ -341,6 +341,9 @@ internal class Deletions(
      * a remover that leaves the trust kinds stored, which it may not remove
      * without the trust gate (`NostrSemanticsStore.removeAllButTrust`).
      *
+     * [before] sees each batch ahead of its hold and returns the ids to remove: where
+     * `NostrSemanticsStore.eraseAuthor` hands the caller what is about to go.
+     *
      * Cancellation is checked before every batch. The first batch's removes
      * are checked to have landed (an acked remove is visible, the EventIndex
      * contract): a broken engine then fails the sweep loudly instead of
@@ -352,6 +355,7 @@ internal class Deletions(
         q: EventQuery,
         page: Int,
         remove: suspend (List<String>) -> List<String>,
+        before: suspend (List<String>) -> List<String> = { it },
         hold: suspend (suspend () -> Unit) -> Unit,
     ) {
         require(page >= 1) { "sweep page $page is below 1" }
@@ -359,7 +363,8 @@ internal class Deletions(
         index.visitIds(q) { refs ->
             for (batch in refs.chunked(page)) {
                 currentCoroutineContext().ensureActive()
-                val ids = batch.map { it.id }
+                val ids = before(batch.map { it.id })
+                if (ids.isEmpty()) continue
                 hold {
                     val doomed = remove(ids)
                     if (doomed.isNotEmpty()) {

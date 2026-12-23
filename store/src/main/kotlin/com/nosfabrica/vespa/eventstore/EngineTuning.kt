@@ -133,7 +133,7 @@ class EngineTuning(
     /** `VESPA_ACCESS_LOG` — `default` (Vespa's own log) or `disabled`: the container's HTTP access log in the package `open()` deploys (`VespaApp`). Default `disabled`. */
     val accessLog: String? = null,
     // ---- per process, added later: LAST so no positional argument shifts ----
-    /** `VESPA_EXPIRY_SWEEP_PAGE` — ids the NIP-40 expiry sweep removes per writer-lock hold, at least 1. Default 1000 (`NostrSemanticsStore.deleteExpiredEvents`). */
+    /** `VESPA_EXPIRY_SWEEP_PAGE` — ids the NIP-40 expiry sweep and an author erase remove per writer-lock hold, at least 1. Default 1000 (`NostrSemanticsStore.deleteExpiredEvents`, `eraseAuthor`). */
     val expirySweepPage: Int? = null,
     // ---- per store, added later: LAST so no positional argument shifts ------
     /**

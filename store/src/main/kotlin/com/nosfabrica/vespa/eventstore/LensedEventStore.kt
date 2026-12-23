@@ -98,4 +98,13 @@ interface LensedEventStore : IEventStore {
      * [NostrSemanticsStore.lensOf]. Light enough for a per-sign-in check.
      */
     suspend fun lensOf(pubkey: String): TrustChain
+
+    /**
+     * Removes every event [pubkey] signed, a batch at a time, and returns how many. Each batch is
+     * handed to [onErasing] before it is removed — see [NostrSemanticsStore.eraseAuthor].
+     */
+    suspend fun eraseAuthor(
+        pubkey: String,
+        onErasing: suspend (List<ErasedEvent>) -> Unit = {},
+    ): Long
 }
