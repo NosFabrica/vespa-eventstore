@@ -159,7 +159,7 @@ class EngineTuningTest {
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
         assertEquals(120, EngineTuning.DEFAULT_RECOVERY_SETTLE_SECS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(32, EngineTuning.VARIABLES.size)
+        assertEquals(33, EngineTuning.VARIABLES.size)
     }
 
     /** 0 turns the window off, so it is in range; a negative or unparseable one is a bad setting, named at boot. */
@@ -189,6 +189,14 @@ class EngineTuningTest {
         assertEquals(true, EngineTuning.intentProbeFromEnv(mapOf(EngineTuning.INTENT_PROBE to "on")))
         for (off in listOf("false", "0", "NO", " off ")) assertEquals(false, EngineTuning.intentProbeFromEnv(mapOf(EngineTuning.INTENT_PROBE to off)), off)
         assertEquals(false, EngineTuning.fromEnv(mapOf(EngineTuning.INTENT_PROBE to "false")).intentProbe)
+    }
+
+    @Test
+    fun `sentence search is off unless the environment explicitly turns it on`() {
+        for (off in listOf(emptyMap(), mapOf(EngineTuning.SENTENCE_SEARCH to "maybe"), mapOf(EngineTuning.SENTENCE_SEARCH to "0"))) assertEquals(false, EngineTuning.switchedOn(off, EngineTuning.SENTENCE_SEARCH), "$off")
+        assertEquals(true, EngineTuning.switchedOn(mapOf(EngineTuning.SENTENCE_SEARCH to " ON "), EngineTuning.SENTENCE_SEARCH))
+        assertEquals(true, EngineTuning.fromEnv(mapOf(EngineTuning.SENTENCE_SEARCH to "1")).sentenceSearch)
+        assertEquals(null, EngineTuning.fromEnv(emptyMap()).sentenceSearch)
     }
 
     /** The shard count decides where documents live, so it parses strictly and reaches the client. */

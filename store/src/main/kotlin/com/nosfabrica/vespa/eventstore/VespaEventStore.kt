@@ -517,6 +517,7 @@ class VespaEventStore internal constructor(
                     readOnly = readOnly,
                     guardOwnersDisabled = tuning.guardOwnersDisabled,
                     intentProbe = tuning.intentProbe ?: EngineTuning.intentProbeFromEnv(System.getenv()),
+                    sentenceSearch = tuning.sentenceSearch ?: EngineTuning.switchedOn(System.getenv(), EngineTuning.SENTENCE_SEARCH),
                 )
             // GAUGES: instantaneous, pulled at snapshot time, and read from
             // their owners rather than mirrored — a queue depth has no

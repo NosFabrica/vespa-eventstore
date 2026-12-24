@@ -55,6 +55,7 @@ import com.nosfabrica.vespa.eventstore.search.QueryIntent
 import com.nosfabrica.vespa.eventstore.search.SearchExpansionLimits
 import com.nosfabrica.vespa.eventstore.search.SearchReferenceExpansion
 import com.nosfabrica.vespa.eventstore.search.SearchReferences
+import com.nosfabrica.vespa.eventstore.search.SentenceQuery
 import com.nosfabrica.vespa.eventstore.search.SubjectKeys
 import com.nosfabrica.vespa.eventstore.search.countUnion
 import com.nosfabrica.vespa.eventstore.search.isRanked
@@ -238,6 +239,13 @@ class NostrSemanticsStore(
      * request reached the server it names. LAST, so no positional argument shifts.
      */
     val relayAliases: Set<NormalizedRelayUrl> = emptySet(),
+    /**
+     * SENTENCE MODE ([EngineTuning.sentenceSearch]): a search that reads as a
+     * sentence matches on any of its words ([SentenceQuery]). Off by default:
+     * docs/semantic-search-plan.md §6.2 has the grading it still owes. LAST, so
+     * no positional argument shifts.
+     */
+    private val sentenceSearch: Boolean = false,
 ) : LensedEventStore {
     init {
         require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
@@ -290,11 +298,15 @@ class NostrSemanticsStore(
     private val intent: QueryIntent? = if (intentProbe) QueryIntent(index) else null
 
     /**
-     * [lensed], then the topical intent of every searching query ([QueryIntent]):
-     * for the two paths that SERVE a ranked page. Counts and gates never read
-     * the rung the intent moves, so they skip the probe.
+     * [lensed], then sentence mode ([sentenceSearch]) and the topical intent of every searching
+     * query ([QueryIntent]), for the two paths that SERVE a ranked page. Counts and gates read
+     * neither, so they skip the probe.
      */
-    private suspend fun lensedRanked(queries: List<EventQuery>): List<EventQuery> = lensed(queries).let { lensedQueries -> intent?.apply(lensedQueries) ?: lensedQueries }
+    private suspend fun lensedRanked(queries: List<EventQuery>): List<EventQuery> {
+        val resolved = lensed(queries)
+        val read = if (sentenceSearch) SentenceQuery.apply(resolved) else resolved
+        return intent?.apply(read) ?: read
+    }
 
     private val deletions = Deletions(index, relay, sweepPage, relayAliases)
 

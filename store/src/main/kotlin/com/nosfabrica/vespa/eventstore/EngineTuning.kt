@@ -168,6 +168,9 @@ class EngineTuning(
      * (`RecoverySettle`, which holds what was measured).
      */
     val recoverySettleSecs: Int? = null,
+    // ---- per store, search: LAST for the same reason --------------------------
+    /** `VESPA_SENTENCE_SEARCH` — true matches a search that reads as a sentence on any of its words (`search/SentenceQuery`, docs/semantic-search-plan.md). Default off. */
+    val sentenceSearch: Boolean? = null,
 ) {
     init {
         feedBatch?.let { require(it in 0..MAX_FEED_BATCH) { "feedBatch $it is outside 0..$MAX_FEED_BATCH" } }
@@ -300,6 +303,7 @@ class EngineTuning(
             "authorShards" to authorShards,
             "authorBuckets" to authorBuckets,
             "recoverySettleSecs" to recoverySettleSecs,
+            "sentenceSearch" to sentenceSearch,
         ).filter { it.second != null }
             .joinToString(", ", prefix = "EngineTuning(", postfix = ")") { (k, v) -> "$k=$v" }
 
@@ -336,6 +340,15 @@ class EngineTuning(
          */
         fun intentProbeFromEnv(env: Map<String, String>): Boolean = env[INTENT_PROBE]?.trim()?.lowercase() !in setOf("false", "0", "no", "off")
 
+        /** Sentence mode's switch ([sentenceSearch]). */
+        const val SENTENCE_SEARCH = "VESPA_SENTENCE_SEARCH"
+
+        /** An off-by-default switch read leniently, as [intentProbeFromEnv] reads an on-by-default one: only an explicit on value turns it on. */
+        fun switchedOn(
+            env: Map<String, String>,
+            key: String,
+        ): Boolean = env[key]?.trim()?.lowercase() in setOf("true", "1", "yes", "on")
+
         /** Every variable [fromEnv] reads, so a deployment's docs can list exactly these. */
         val VARIABLES: List<String> =
             listOf(
@@ -371,6 +384,7 @@ class EngineTuning(
                 AuthorShards.ENV,
                 AuthorShards.BUCKETS_ENV,
                 ClientTuning.RECOVERY_SETTLE_SECS,
+                SENTENCE_SEARCH,
             )
 
         private val PIN_LOCK = Any()
@@ -469,6 +483,7 @@ class EngineTuning(
                     authorShards = shards,
                     authorBuckets = bucketsRaw.takeIf { buckets != null && agreeing },
                     recoverySettleSecs = int(ClientTuning.RECOVERY_SETTLE_SECS, 0..Int.MAX_VALUE),
+                    sentenceSearch = flag(SENTENCE_SEARCH),
                 )
             require(problems.isEmpty()) { "the store's environment has ${problems.size} bad setting(s): ${problems.joinToString("; ")}" }
             return tuning

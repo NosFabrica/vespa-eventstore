@@ -304,7 +304,10 @@ internal class SearchReferenceExpansion(
      */
     suspend fun companions(): List<EventQuery> {
         val out = LinkedHashSet<EventQuery>()
-        for (q in searching) {
+        for (sent in searching) {
+            // A pointer earns its subjects a place by holding EVERY word of the search. Sentence
+            // mode's any-word match would unpack each list that shares one word with it.
+            val q = if (sent.question) sent.copy(question = false, semanticIds = emptyMap()) else sent
             if (q.ids.isNotEmpty()) continue
             val missing = SearchReferences.convertibleInto(q.kinds)
             val labels = if (q.kinds.isEmpty()) emptyList() else missing.filterNot(SearchReferences::isDeclaration)

@@ -26,6 +26,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
 import com.nosfabrica.vespa.eventstore.engine.query.PhraseRuns
+import com.nosfabrica.vespa.eventstore.engine.query.QuestionClause
 import com.vitorpamplona.quartz.nip01Core.store.RawEvent
 import com.vitorpamplona.quartz.utils.Hex
 import java.util.concurrent.ConcurrentHashMap
@@ -323,14 +324,15 @@ class InMemoryEventIndex(
         // Sentinel as in EventYql.grouping: limit <= 0 matches nothing; a
         // positive limit is about hits, not the count, and is ignored.
         if ((query.limit ?: 1) <= 0) return 0
-        val c = Compiled(query)
+        // Sentence mode is a ranked page's; a count keeps the every-word rule (EventYql.asksQuestion).
+        val c = Compiled(query.copy(question = false))
         return candidates(c).count { c.matches(it) }
     }
 
     /** Same sentinel rule as [count]: a positive limit bounds HITS, never a grouping. */
     override suspend fun countByAuthor(query: EventQuery): Map<String, Int> {
         if ((query.limit ?: 1) <= 0) return emptyMap()
-        val c = Compiled(query)
+        val c = Compiled(query.copy(question = false))
         return candidates(c)
             .filter { c.matches(it) }
             .groupingBy { it.pubkey }
@@ -400,6 +402,9 @@ class InMemoryEventIndex(
         // where a body can exist.
         val bodyStem = q.stemLanguage?.takeIf { FuzzyWordGroup.bodyReachable(q.kinds) }
 
+        /** Sentence mode, where [search] and only it reads [EventQuery.question] ([EventYql.asksQuestion]). */
+        private val question = EventYql.asksQuestion(q)
+
         fun matches(d: EventDoc): Boolean {
             if (unsatisfiable) return false
             // The scalar fields first: the tag pairs are built per doc, and most docs fail before them.
@@ -415,7 +420,7 @@ class InMemoryEventIndex(
                 matchesTags(d) &&
                 (q.expiresBefore == null || (d.expiresAt()?.let { it < q.expiresBefore } == true)) &&
                 (q.notExpiredAt == null || (d.expiresAt() ?: EventDoc.NO_EXPIRATION) > q.notExpiredAt) &&
-                (q.search.isNullOrBlank() || d.search.matches(q.search.trim(), stemLanguage = bodyStem)) &&
+                (q.search.isNullOrBlank() || d.search.matches(q.search.trim(), stemLanguage = bodyStem) || (question && (d.id in q.semanticIds || QuestionClause.matches(q.search, d.search)))) &&
                 // Phrases and exclusions share the exact-adjacency check, never
                 // the loose substring positive words get — mirroring the engine,
                 // where both are the same phrase-grammar term — in the same

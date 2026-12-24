@@ -230,7 +230,20 @@ object EventYql {
     fun rerankCountOf(
         q: EventQuery,
         ranking: String,
-    ): Int? = q.rerankCount ?: q.limit?.takeIf { it > PROFILE_RERANK_COUNT && ranking in TWO_PHASE_PROFILES }
+    ): Int? =
+        q.rerankCount
+            ?: if (asksQuestion(q)) {
+                maxOf(QUESTION_RERANK_COUNT, q.limit ?: PROFILE_RERANK_COUNT)
+            } else {
+                q.limit?.takeIf { it > PROFILE_RERANK_COUNT && ranking in TWO_PHASE_PROFILES }
+            }
+
+    /**
+     * A SENTENCE's rerank window. Its second phase only adds the phrase band, and a page holding the
+     * whole sentence is already near the top on its words, so the profile's 1,000 bought nothing and
+     * read `fieldMatch` over 1,000 long articles (docs/semantic-search-plan.md §8.1).
+     */
+    const val QUESTION_RERANK_COUNT = 100
 
     /** The query parameter that overrides the rank profile's match-phase `max-hits` for one request. */
     const val P_MATCH_PHASE_MAX_HITS = "ranking.matchPhase.maxHits"
@@ -653,6 +666,14 @@ object EventYql {
     }
 
     /**
+     * Whether [build] runs [q] in SENTENCE MODE ([EventQuery.question]): on the
+     * `search` profile only, the one whose second phase and trust gate the mode
+     * was measured under. Every other builder ignores the flag, so a COUNT, a
+     * gated walk and a live match keep the every-word rule.
+     */
+    fun asksQuestion(q: EventQuery): Boolean = q.question && !q.search.isNullOrBlank() && profileOf(q) == RANK_SEARCH
+
+    /**
      * Whether [buildIdTime] walks [q] through the observer gate: a query that
      * gates ([gateFloor]) with no search text — the walk's where clause has no
      * text ranking to offer, and a searching read is a relevance question the
@@ -738,7 +759,7 @@ object EventYql {
     fun build(q: EventQuery): VespaQuery? {
         val params = LinkedHashMap<String, String>()
         val ranking = profileOf(q)
-        val clauses = filterClauses(q, params, bodyPhrase = ranking == RANK_SEARCH) ?: return null
+        val clauses = filterClauses(q, params, bodyPhrase = ranking == RANK_SEARCH, question = asksQuestion(q)) ?: return null
 
         val observer = q.observer?.lowercase()?.takeIf(Hex::isHexKey)
         if (ranking != RANK_UNRANKED && ranking != RANK_RECENCY && observer != null) lensParams(q, params)
@@ -780,6 +801,8 @@ object EventYql {
         // one profile whose recency_mult() reads it, so no other profile is sent
         // an input it does not declare.
         if (ranking == RANK_SEARCH) q.recencyWeight?.let { params[F_W_RECENCY] = it.toString() }
+        // Sentence mode ([asksQuestion]): the flag question_text() reads.
+        if (asksQuestion(q)) params[F_QUESTION] = "1.0"
         // The store's topical intent (EventQuery.topical), on the one profile
         // that reads it, and only when it moves anything: 0 is the default.
         if (ranking == RANK_SEARCH) q.topical?.takeIf { it > 0.0 }?.let { params[F_TOPICAL] = it.toString() }
@@ -1217,6 +1240,9 @@ object EventYql {
     /** event.sd `search`: the topical intent ([EventQuery.topical]). */
     private const val F_TOPICAL = "ranking.features.query(topical)"
 
+    /** event.sd `search`: sentence mode ([EventQuery.question]). */
+    private const val F_QUESTION = "ranking.features.query(question)"
+
     /** The text-weighting features a search term brings — meaningless on the recency profiles, which read no text signal. */
     private val TEXT_RANK_FEATURES = setOf(F_W_GRAM, F_N_WORDS, F_NOW_SECS)
 
@@ -1471,6 +1497,7 @@ object EventYql {
         q: EventQuery,
         params: MutableMap<String, String>,
         bodyPhrase: Boolean = false,
+        question: Boolean = false,
     ): List<String>? {
         val clauses = ArrayList<String>()
         if (isTextFree(q)) params[LANGUAGE] = TEXT_FREE_LANGUAGE
@@ -1532,7 +1559,12 @@ object EventYql {
             val bodyReachable = FuzzyWordGroup.bodyReachable(q.kinds)
             val bodyGram = q.bodyGramMatching && bodyReachable
             val stem = q.stemLanguage?.takeIf { bodyReachable }
-            val words = FuzzyWordGroup.clause(matchable, params, nearFields = q.nearMatching, bodyGram = bodyGram, bodyEdge = q.bodyEdgeMatching, stemLanguage = stem)
+            val words =
+                if (question) {
+                    QuestionClause.clause(matchable, params, q.semanticIds, nearFields = q.nearMatching)
+                } else {
+                    FuzzyWordGroup.clause(matchable, params, nearFields = q.nearMatching, bodyGram = bodyGram, bodyEdge = q.bodyEdgeMatching, stemLanguage = stem)
+                }
             // The body PHRASE, as a RANK-ONLY item: `rank(match, extra)` matches
             // exactly what `match` matches and only adds `extra`'s match data.
             // event.sd's body_phrase() reads fieldMatch(search_text).longestSequence,
@@ -1808,7 +1840,7 @@ object EventYql {
      * that could match, null. A weight of zero is kept — it recalls its document
      * and scores it zero, which is what a publisher who wrote 0 said.
      */
-    private fun hexDotProduct(
+    internal fun hexDotProduct(
         field: String,
         weights: Map<String, Int>,
     ): String? {

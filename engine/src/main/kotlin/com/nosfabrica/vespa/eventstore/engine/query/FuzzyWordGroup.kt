@@ -183,11 +183,18 @@ internal object FuzzyWordGroup {
         bodyGram: Boolean = true,
         bodyEdge: Boolean = false,
         stemLanguage: String? = null,
+        profileOnly: Boolean = false,
     ): String {
+        fun wordGroup(
+            name: String,
+            word: String,
+            synthetic: Boolean,
+        ) = wordGroup(name, word, params, synthetic, nearFields, bodyGram, bodyEdge, stemLanguage.takeIf { !synthetic }, profileOnly)
+
         val own =
             words.mapIndexed { i, word ->
                 params["w$i"] = word
-                wordGroup("w$i", word, params, synthetic = false, nearFields = nearFields, bodyGram = bodyGram, bodyEdge = bodyEdge, stemLanguage = stemLanguage)
+                wordGroup("w$i", word, synthetic = false)
             }
         if (words.size == 1) return "(${own[0]})"
         val coverers = List(words.size) { ArrayList<String>() }
@@ -195,7 +202,7 @@ internal object FuzzyWordGroup {
             for (i in 0 until words.size - 1) {
                 val pair = words[i] + words[i + 1]
                 params["wp$i"] = pair
-                val group = wordGroup("wp$i", pair, params, synthetic = true, nearFields = nearFields, bodyGram = bodyGram, bodyEdge = bodyEdge)
+                val group = wordGroup("wp$i", pair, synthetic = true)
                 coverers[i] += group
                 coverers[i + 1] += group
             }
@@ -206,7 +213,7 @@ internal object FuzzyWordGroup {
             }
         val joined = words.joinToString("")
         params["wj"] = joined
-        val joinedGroup = wordGroup("wj", joined, params, synthetic = true, nearFields = nearFields, bodyGram = bodyGram, bodyEdge = bodyEdge)
+        val joinedGroup = wordGroup("wj", joined, synthetic = true)
         return "(($required) or $joinedGroup)"
     }
 
@@ -229,6 +236,9 @@ internal object FuzzyWordGroup {
      * [bodyGram] off is the same demotion for [PHRASE_GRAM_FIELDS], which
      * shipped later still. The AND gram nets are NOT gated: those *_gram fields
      * exist on every deployed schema.
+     *
+     * [profileOnly] keeps the clauses a profile can answer and drops the generic
+     * tier's: what [QuestionClause] leaves of the every-word rule.
      */
     private fun wordGroup(
         name: String,
@@ -238,10 +248,11 @@ internal object FuzzyWordGroup {
         nearFields: Boolean,
         bodyGram: Boolean,
         bodyEdge: Boolean,
-        stemLanguage: String? = null,
+        stemLanguage: String?,
+        profileOnly: Boolean,
     ): String {
         val clauses = ArrayList<String>()
-        for (field in SEARCH_FIELDS) clauses += exactClause(field, "@$name", roleOf(field))
+        for (field in if (profileOnly) PROFILE_FIELDS else SEARCH_FIELDS) clauses += exactClause(field, "@$name", roleOf(field))
         // A word with no letter or digit ("⚡", "🔥🔥") is exact-only: the near
         // attributes and the gram fields hold letters and digits alone, so a
         // prefix, typo or n-gram clause for it could match nothing and would
@@ -251,7 +262,7 @@ internal object FuzzyWordGroup {
             // The folded twin rides out-of-band too. Floors and budgets use
             // the FOLDED form — the string the attribute dictionaries hold.
             val folded = NearText.fold(literal)
-            val near = nearClauses("@f$name", folded, allowFuzzy = !synthetic)
+            val near = nearClauses("@f$name", folded, allowFuzzy = !synthetic, profileOnly = profileOnly)
             if (near.isNotEmpty()) {
                 params["f$name"] = folded
                 clauses += near
@@ -259,11 +270,8 @@ internal object FuzzyWordGroup {
         }
         if (!synthetic) {
             val gramWord = gramHead(literal)
-            for (gramField in INFIX_GRAM_FIELDS) {
-                andGramClause(gramWord, gramField, MIN_AND_GRAMS_NAME)?.let { clauses += it }
-            }
-            for (gramField in TEXT_GRAM_FIELDS) {
-                andGramClause(gramWord, gramField, MIN_AND_GRAMS_TEXT)?.let { clauses += it }
+            for (gramField in if (profileOnly) PROFILE_GRAM_FIELDS else INFIX_GRAM_FIELDS + TEXT_GRAM_FIELDS) {
+                andGramClause(gramWord, gramField, if (gramField in TEXT_GRAM_FIELDS) MIN_AND_GRAMS_TEXT else MIN_AND_GRAMS_NAME)?.let { clauses += it }
             }
             // PROTOTYPE (#161): with [bodyEdge], a word the edge column can serve
             // is ONE term against it; only the words it cannot (unspaced scripts,
@@ -348,16 +356,17 @@ internal object FuzzyWordGroup {
         param: String,
         folded: String,
         allowFuzzy: Boolean,
+        profileOnly: Boolean,
     ): List<String> {
         val clauses = ArrayList<String>()
         // Prefix goes to every near/weak attribute alike; only fuzzy is
         // restricted to [NEAR_FIELDS] (hence [PREFIX_ONLY_FIELDS]' name).
         if (folded.length >= minPrefixLen(folded) && folded.length <= NearText.MAX_ELEMENT_LEN) {
-            for (field in ALL_NEAR_FIELDS) clauses += "($field contains ({prefix:true}$param))"
+            for (field in if (profileOnly) PROFILE_NEAR_FIELDS else ALL_NEAR_FIELDS) clauses += "($field contains ({prefix:true}$param))"
         }
         val edits = if (allowFuzzy) wordMaxEdits(folded) else 0
         if (edits > 0 && folded.codePointCount(0, folded.length) <= NearText.MAX_ELEMENT_LEN + edits) {
-            for (field in NEAR_FIELDS) clauses += "($field contains ({maxEditDistance:$edits,prefixLength:2}fuzzy($param)))"
+            for (field in if (profileOnly) PROFILE_NEAR_FIELDS.filter(NEAR_FIELDS::contains) else NEAR_FIELDS) clauses += "($field contains ({maxEditDistance:$edits,prefixLength:2}fuzzy($param)))"
         }
         return clauses
     }
@@ -533,6 +542,15 @@ internal object FuzzyWordGroup {
      */
     val SEARCH_FIELDS =
         listOf("name", "display_name", "about", "nip05", "lud16", "website", "search_primary", "search_secondary", "search_text", "search_location")
+
+    /** The columns of [SEARCH_FIELDS] that describe a profile: the every-word half of [QuestionClause]. */
+    private val PROFILE_FIELDS = listOf("name", "display_name", "about", "nip05", "lud16", "website")
+
+    /** [ALL_NEAR_FIELDS]' profile half. */
+    private val PROFILE_NEAR_FIELDS = listOf("name_near", "affil_tokens")
+
+    /** The profile half of [INFIX_GRAM_FIELDS] and [TEXT_GRAM_FIELDS]. */
+    private val PROFILE_GRAM_FIELDS = listOf("name_gram", "display_name_gram", "about_gram")
 
     /**
      * Name-side gram fields, matched ONLY by the tight AND net (the unbounded OR

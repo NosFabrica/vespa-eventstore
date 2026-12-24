@@ -1153,6 +1153,33 @@ schema event {
             query(w_secondary) double: 0.4
             query(w_content) double: 0.15
             query(w_location) double: 0.3
+            # ---- SENTENCE MODE (docs/semantic-search-plan.md §6.2) ----
+            # 1 when the store read the search as a SENTENCE (store
+            # search/SentenceQuery) and EventYql matched ANY of its words
+            # instead of every one; 0, the default and every other query, is
+            # the ranking as it was. See question_text().
+            query(question) double: 0.0
+            query(w_question) double: 10.0
+            query(question_pow) double: 3.0
+            # What a word is worth outside the body. A title is short, so one
+            # word in it earns bm25's full length bonus: at weight 1, any title
+            # sharing "best" and "2024" with the sentence passed the article
+            # that holds all of it. MEASURED (plan §8.1): found in the first ten
+            # with trust off, 0.68 / 0.53 (title / summary queries) at 1,
+            # 0.81 / 0.71 at 0.3.
+            query(w_question_primary) double: 0.5
+            query(w_question_secondary) double: 0.3
+            # The share of the trust curve a sentence hit takes, as an exponent
+            # on wot_mult(). The curve spans 1 to 250,000 so that trust can cross
+            # the RUNGS; against a graded score it buries the article that holds
+            # the whole sentence under any trusted note sharing two words with
+            # it. At 1/3, ten times the trust is worth about twice the evidence.
+            # The gate is untouched: 0 to any power is 0.
+            query(question_trust) double: 0.33
+            # What a found-by-meaning hit's similarity (rawScore(id), 0..100)
+            # is worth in per-word bm25 points at 100. 0 unless the store sends
+            # ids found by embedding (EventQuery.semanticIds).
+            query(w_question_dense) double: 8.0
             # ---- RECENCY (docs/recency-ranking.md) ----
             # The query instant, epoch SECONDS, stamped by EventYql on every
             # ranked text query. Vespa's own `now` is evaluated per content
@@ -2111,14 +2138,50 @@ schema event {
         # recall outage. Give every column a real rung anyway — the floor is
         # the net under the ladder, not a rung.
         function floored_text_score() {
-            expression: if(real_match() > 0, max(text_score(), query(text_score_cutoff)), if(text_score() < query(text_score_cutoff), 0.0, text_score()))
+            expression: if(question_hit() > 0, max(1.0, question_text()), if(real_match() > 0, max(text_score(), query(text_score_cutoff)), if(text_score() < query(text_score_cutoff), 0.0, text_score())))
         }
 
         # IDF-diluted TEXT score for the default profile — the thing that gets
         # MULTIPLIED by trust. All terms are text; common tokens and gram-only
         # noise stay low so trust can't float them. (Brainstorm text_score()
         # + the tier group.)
+        #
+        # A sentence query's hit is scored by question_text() instead: the
+        # rungs below are WHOLE-QUERY evidence, and a page holding one of its
+        # words in a title would take the 130,000 rung for it.
         function text_score() {
+            expression: if (question_hit() > 0, question_text(), rung_text_score())
+        }
+
+        # ---- SENTENCE MODE ---------------------------------------------
+        # How well a document holds the words of a sentence: bm25 over the
+        # columns EventYql's weakAnd items search, plus what the embedding
+        # says of an id it found. bm25 already weighs a word by its rarity, so
+        # "how", "the" and "with" need no stopword list in any language.
+        function question_evidence() {
+            expression {
+                (bm25(search_text) + query(w_question_primary) * bm25(search_primary) + query(w_question_secondary) * (bm25(search_secondary) + bm25(search_location))) / max(1.0, query(n_words))
+                + query(w_question_dense) * rawScore(id) / 100.0
+            }
+        }
+
+        # Whether question_text() scores this document. Not a profile whose
+        # NAME matched ("Jose Maria de la Cruz" is four words too): that hit
+        # holds every word, EventYql's rule for it, and keeps its rung.
+        function question_hit() {
+            expression: if (query(question) > 0, if (matchCount(name) + matchCount(display_name) > 0, 0, if (question_evidence() > 0, 1, 0)), 0)
+        }
+
+        # A POWER of the evidence, capped at the name rung. The power only sets
+        # the balance against trust, through its ratio to
+        # query(question_trust). NOT floored at text_score_cutoff: a floor
+        # flattens every weak hit to one number and lets trust alone order
+        # them (measured: 0.52 of summaries in the first ten with it).
+        function question_text() {
+            expression: min(query(w_name_tier), query(w_question) * pow(question_evidence(), query(question_pow)))
+        }
+
+        function rung_text_score() {
             expression {
                 name_match() * token_tier()
                 + perfect_tier() * query(w_perfect_tier)
@@ -2481,6 +2544,11 @@ schema event {
             expression: query(topical) * (1.0 - reference_kind()) * query(w_perfect_pop) * perfect_share() * pow(perfect_match(), query(w_perfect_pow))
         }
 
+        # wot_mult(), softened for a sentence hit: see query(question_trust).
+        function hit_trust() {
+            expression: if (question_hit() > 0, pow(wot_mult(), query(question_trust)), wot_mult())
+        }
+
         first-phase {
             # x recency_mult(): FIRST phase, not second, and the reason is the
             # rerank window. A common term matches ~50 000 docs and the second
@@ -2494,7 +2562,7 @@ schema event {
             #
             # The factor is >= 1, so the drop-limit below still deletes
             # EXACTLY what it deleted before — see recency_mult().
-            expression: floored_text_score() * wot_mult() * recency_mult()
+            expression: floored_text_score() * hit_trust() * recency_mult()
             rank-score-drop-limit: 0.5
         }
 
@@ -2521,9 +2589,12 @@ schema event {
             # fresh document than for an old one. Scaling by the same factor
             # the bands carry is what keeps "reorders within a band" true.
             # x phrase_mult(): the phrase band, see query(w_phrase_mult).
+            # A sentence hit takes no precision boost: those count words in one
+            # naming field, which question_text() already weighs. It keeps
+            # phrase_mult(), so a page holding the sentence itself leads.
             # - topical_perfect_drop(): the topical intent, above. 0 unless the store
             # read the query as topical.
-            expression: (firstPhase + (precision_boost_pop() - topical_perfect_drop() + body_phrase_pop() * query(w_phrase_pop)) * wot_mult() * recency_mult()) * phrase_mult()
+            expression: (firstPhase + if (question_hit() > 0, 0, precision_boost_pop() - topical_perfect_drop() + body_phrase_pop() * query(w_phrase_pop)) * wot_mult() * recency_mult()) * phrase_mult()
             rerank-count: 1000
         }
 
@@ -2536,6 +2607,8 @@ schema event {
         match-features {
             # The topical intent's take-back, so "why did this entity drop" is answerable.
             topical_perfect_drop
+            # Sentence mode's evidence, 0 on every other query.
+            question_hit
             user_score
             verified_followers
             # Surfaced for the same reason every other decisive signal is: a

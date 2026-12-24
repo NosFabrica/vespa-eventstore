@@ -1000,6 +1000,28 @@ class EventYqlTest {
     }
 
     @Test
+    fun `a sentence matches any of its words, and only on the default search profile`() {
+        val q = EventQuery(search = "how do lightning nodes work", observer = hexA, minRank = 2.0, question = true, semanticIds = mapOf(hexB to 80, "junk" to 9))
+        val sent = EventYql.build(q)!!
+        assertEquals(EventYql.RANK_SEARCH, sent.ranking)
+        assertEquals("1.0", sent.params["ranking.features.query(question)"])
+        assertEquals("how do lightning nodes work", sent.params["ws"])
+        for (field in listOf("search_primary", "search_secondary", "search_text", "search_location")) {
+            assertTrue("""{defaultIndex:"$field",grammar:"weakAnd",targetHits:1000}userInput(@ws)""" in sent.yql, field)
+        }
+        assertTrue("""or dotProduct(id, {"$hexB": 80})""" in sent.yql, "an id found by meaning matches too, and a malformed one is dropped")
+        // The every-word half reads profile columns only: no trigram, typo or prefix work on titles and bodies.
+        for (gone in listOf("search_text_gram", "search_primary_near", "search_primary_gram", "search_secondary_tokens")) assertFalse(gone in sent.yql, gone)
+        assertTrue("name_near contains" in sent.yql)
+
+        // Everywhere else the flag changes nothing: not one byte of the request.
+        for (other in listOf(q.copy(observer = null), q.copy(ranking = EventYql.RANK_DESC), q.copy(ranking = EventYql.RANK_RECENCY_GATED))) {
+            assertEquals(EventYql.build(other.copy(question = false, semanticIds = emptyMap())), EventYql.build(other), "${other.ranking}")
+        }
+        assertEquals(EventYql.buildCount(q.copy(question = false)), EventYql.buildCount(q), "a count keeps the every-word rule")
+    }
+
+    @Test
     fun `the topical intent rides the default search profile only, and only when it moves anything`() {
         val coffee = EventQuery(search = "coffee", observer = hexA, minRank = 2.0, topical = 1.0)
         val sent = EventYql.build(coffee)!!

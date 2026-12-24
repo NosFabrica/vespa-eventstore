@@ -109,6 +109,16 @@ data class SearchFields(
         }
     }
 
+    /** Whether any whole word of [term] is a word of one of [columns], folded as the index folds: a sentence query's match ([matches] wants every word). */
+    fun holdsAnyWord(
+        term: String,
+        columns: List<String>,
+    ): Boolean {
+        val wanted = IndexableChars.searchWords(term).flatMapTo(HashSet()) { IndexableChars.tokens(NearText.fold(it)) }
+        val held = fields()
+        return columns.any { column -> held[column]?.let { value -> IndexableChars.tokens(NearText.fold(value)).any { it in wanted } } == true }
+    }
+
     /**
      * Exact-adjacency check for the in-memory reference — the engine's
      * phrase-grammar term, both polarities: a REQUIRED quoted phrase

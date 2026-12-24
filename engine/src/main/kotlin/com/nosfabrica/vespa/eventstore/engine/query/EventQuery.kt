@@ -235,6 +235,26 @@ data class EventQuery(
      */
     val topical: Double? = null,
     /**
+     * SENTENCE MODE: the search is a sentence or a question, so a document
+     * matches on ANY of its words ([QuestionClause]) and is ranked by how much
+     * of it it holds (event.sd `question_text()`), instead of having to hold
+     * every word. Read only where the query ranks on [EventYql.RANK_SEARCH];
+     * everywhere else (counts, `sort:`, no lens) it changes nothing.
+     *
+     * POLICY, like [topical]: the store decides it from the words (store
+     * `search/SentenceQuery`). A document that matches this way has not
+     * matched [search] as a COUNT or a live subscription reads it.
+     */
+    val question: Boolean = false,
+    /**
+     * Ids found by MEANING rather than by words, each with its similarity
+     * 1..100: they match a [question] query too, and the similarity reaches
+     * the score as `rawScore(id)`. Every other constraint of the query (kinds,
+     * authors, times, the trust gate) still applies to them. Ignored unless
+     * [question] applies.
+     */
+    val semanticIds: Map<String, Int> = emptyMap(),
+    /**
      * Extra rank features layered onto the request
      * (`ranking.features.query(<name>)`), overriding the profile's own
      * defaults. HARNESS KNOB, like [rerankCount]: RankAb sweeps w_recency /

@@ -332,6 +332,16 @@ tasks.register<JavaExec>("linkRerankProbe") {
     workingDir = rootDir
 }
 
+// Sentence mode against the every-word rule on a captured corpus: see SentenceProbe.kt.
+tasks.register<JavaExec>("sentenceProbe") {
+    group = "verification"
+    description = "Known-item retrieval for sentence queries: today's rule, sentence mode and its weights"
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("com.nosfabrica.vespa.eventstore.benchmark.probe.SentenceProbe")
+    maxHeapSize = System.getenv("BENCH_HEAP") ?: "2g"
+    workingDir = rootDir
+}
+
 tasks.register<JavaExec>("cardRunProbe") {
     group = "verification"
     description = "Time one assistant run of N same-service 30382s through batchInsert, then the run that supersedes it (N, BATCH, WORKERS, RUNS)"

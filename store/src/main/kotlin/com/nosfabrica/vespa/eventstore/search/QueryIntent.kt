@@ -76,6 +76,8 @@ internal class QueryIntent(
     /** 1.0 topical, 0.0 navigational, null when the probe does not apply or failed. */
     internal suspend fun topicalOf(q: EventQuery): Double? {
         val lens = q.rankKey ?: return null
+        // A sentence names no entity, and question_text() never pays the rung the intent takes back.
+        if (q.question) return null
         if (q.observer == null || EventYql.profileOf(q) != EventYql.RANK_SEARCH) return null
         if (q.kinds.isNotEmpty() && q.kinds.all { it in QUIET_KINDS }) return null
         val text = textOf(q) ?: return null

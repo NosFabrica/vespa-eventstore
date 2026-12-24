@@ -3446,7 +3446,8 @@ class VespaEventIndex(
             // The profile net too: a count is now a ranked query on the paths
             // where the gate applies, so a serving schema that predates the
             // gated profiles must demote it the same way a recall does.
-            fallbacks.withProfileFallback(qn.copy(limit = null)) { q ->
+            // Sentence mode is a ranked page's: a count keeps the every-word rule.
+            fallbacks.withProfileFallback(qn.copy(limit = null, question = false)) { q ->
                 val ranked = EventYql.countProfileOf(q)
                 if (ranked == null) {
                     val root = EventYql.buildCount(q)?.let { queryRoot(it, hits = 0) }
