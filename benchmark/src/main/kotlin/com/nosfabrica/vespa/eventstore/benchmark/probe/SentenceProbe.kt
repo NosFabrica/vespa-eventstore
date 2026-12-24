@@ -22,7 +22,9 @@ package com.nosfabrica.vespa.eventstore.benchmark.probe
 
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
+import com.nosfabrica.vespa.eventstore.engine.client.VespaPassageIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
+import com.nosfabrica.vespa.eventstore.semantic.SemanticSearch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -63,6 +65,9 @@ object SentenceProbe {
             "trust 0.5" to mapOf("question_trust" to 0.5),
             "trust 0.2" to mapOf("question_trust" to 0.2),
             "gate only" to mapOf("question_trust" to 0.0),
+            // Need the `passage` type and its vectors (VESPA_SEMANTIC_MODEL).
+            "semantic" to mapOf("_semantic" to 0.0),
+            "semantic:recall" to mapOf("_semantic" to 1.0),
         )
 
     private fun casesOf(file: Path): List<Case> =
@@ -80,6 +85,7 @@ object SentenceProbe {
             val split = args.getOrNull(1) ?: "dev"
             val only = args.getOrNull(2)?.split(';')?.toSet()
             val cases = casesOf(Path.of(args[0])).filter { it.split == split }
+            val semantic = SemanticSearch(VespaPassageIndex())
             VespaEventIndex(System.getenv("VESPA_URL") ?: "http://localhost:8080").use { index ->
                 val base = HashMap<Int, Boolean>()
                 for ((name, features) in CONFIGS) {
@@ -87,9 +93,14 @@ object SentenceProbe {
                     val runs =
                         cases.mapBounded(2) { c ->
                             val q =
-                                EventQuery(search = c.query, observer = OBSERVER, rankKey = PROVIDER, minRank = 2.0, limit = DEPTH, question = features != null, rerankCount = features?.get("_rerank")?.toInt(), rankFeatures = features.orEmpty() - "_rerank")
+                                EventQuery(search = c.query, observer = OBSERVER, rankKey = PROVIDER, minRank = 2.0, limit = DEPTH, question = features != null, rerankCount = features?.get("_rerank")?.toInt(), rankFeatures = features.orEmpty().filterKeys { !it.startsWith("_") })
                             val t0 = System.nanoTime()
-                            val at = index.searchRanked(q).indexOfFirst { it.hit.id == c.expect }
+                            val byMeaning = features?.get("_semantic")
+                            val asked = if (byMeaning == 1.0) semantic.recalled(listOf(q)).single() else q
+                            val hits = index.searchRanked(asked)
+                            val boosts = byMeaning?.let { semantic.multipliers(c.query, hits.map { h -> h.hit.id }) }
+                            val order = if (boosts == null) hits else hits.zip(boosts).sortedByDescending { (h, b) -> h.score!! * b }.map { it.first }
+                            val at = order.indexOfFirst { it.hit.id == c.expect }
                             at to (System.nanoTime() - t0) / 1e6
                         }
                     if (features == null) runs.forEachIndexed { i, r -> base[i] = r.first in 0..9 }

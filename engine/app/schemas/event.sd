@@ -1178,8 +1178,10 @@ schema event {
             query(question_trust) double: 0.33
             # What a found-by-meaning hit's similarity (rawScore(id), 0..100)
             # is worth in per-word bm25 points at 100. 0 unless the store sends
-            # ids found by embedding (EventQuery.semanticIds).
-            query(w_question_dense) double: 8.0
+            # ids found by embedding (EventQuery.semanticIds). MEASURED (plan §8.3): 8
+            # finds more across languages and pushes the word matches a sentence
+            # in the document's own language needs off the page; 4 is the balance.
+            query(w_question_dense) double: 4.0
             # ---- RECENCY (docs/recency-ranking.md) ----
             # The query instant, epoch SECONDS, stamped by EventYql on every
             # ranked text query. Vespa's own `now` is evaluated per content

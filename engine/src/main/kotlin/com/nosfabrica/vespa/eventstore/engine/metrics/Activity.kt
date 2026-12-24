@@ -66,6 +66,9 @@ enum class Activity {
     /** The orphan-score sweep. */
     Sweep,
 
+    /** Embedding new events and backfilling old ones (`sort:semantic`'s passages). */
+    Embed,
+
     /** The guard-owner cache refresh. */
     GuardRefresh,
 

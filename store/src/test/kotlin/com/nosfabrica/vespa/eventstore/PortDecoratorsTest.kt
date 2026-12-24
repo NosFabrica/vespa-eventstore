@@ -58,6 +58,7 @@ class PortDecoratorsTest {
             // A reader's backstop: an inherited read default would answer slowly, an inherited
             // write default (putIfNewer, putAll) would merely be refused one call later.
             "store/src/main/kotlin/com/nosfabrica/vespa/eventstore/runtime/ReadOnlyIndexes.kt",
+            "store/src/main/kotlin/com/nosfabrica/vespa/eventstore/semantic/PassageProjection.kt",
             // Not published, and it still counts: this one's whole job is
             // reporting what the store asks of the engine, so a member it
             // inherits is a measurement of the PORT's default round trips

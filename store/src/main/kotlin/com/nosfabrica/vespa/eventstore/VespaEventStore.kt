@@ -21,8 +21,11 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.PassageIndex
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
+import com.nosfabrica.vespa.eventstore.engine.app.SemanticModel
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
+import com.nosfabrica.vespa.eventstore.engine.client.VespaPassageIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.CostLedger
@@ -38,6 +41,9 @@ import com.nosfabrica.vespa.eventstore.runtime.ReadOnlyReputationIndex
 import com.nosfabrica.vespa.eventstore.runtime.WriterTopology
 import com.nosfabrica.vespa.eventstore.runtime.readOnlyRefusal
 import com.nosfabrica.vespa.eventstore.search.SearchExpansionLimits
+import com.nosfabrica.vespa.eventstore.semantic.PassageProjection
+import com.nosfabrica.vespa.eventstore.semantic.PassageWorker
+import com.nosfabrica.vespa.eventstore.semantic.SemanticSearch
 import com.nosfabrica.vespa.eventstore.trust.TrustCoverage
 import com.nosfabrica.vespa.eventstore.trust.TrustExplain
 import com.nosfabrica.vespa.eventstore.trust.TrustKeyingMigration
@@ -98,6 +104,10 @@ class VespaEventStore internal constructor(
     private val keyingProgress: TrustKeyingProgress = TrustKeyingProgress(),
     /** Opened with `readOnly = true`: the trust repairs below refuse too, as the store's own writes do. */
     private val readOnly: Boolean = false,
+    /** The vectors behind `sort:semantic`, where a model is configured. */
+    private val passages: PassageIndex? = null,
+    /** What keeps [passages] in step; null too where another process writes. */
+    private val passageWorker: PassageWorker? = null,
 ) : LensedEventStore by store {
     private fun checkWritable(operation: String) {
         if (readOnly) readOnlyRefusal(operation)
@@ -323,6 +333,19 @@ class VespaEventStore internal constructor(
     /** Seconds since the cached kind-10040 pass was issued, or null while none is — see `NostrSemanticsStore.trustProviderAgeSecs`. */
     fun trustProviderAgeSecs(): Long? = store.trustProviderAgeSecs()
 
+    /**
+     * Embed every article and wiki page by a trusted author that has no vector yet, and drop the vectors
+     * whose event is gone ([PassageWorker.reconcile]): what the store does on open and every six hours,
+     * now. For a store that was just filled, whose first pass ran before its trust did. Hours on a large
+     * corpus the first time (~16 ms an article on four cores), and interrupting it loses nothing.
+     * Refused by a store with no embedding model, and by a read-only one.
+     */
+    suspend fun reconcilePassages() {
+        checkWritable("reconcilePassages")
+        val worker = checkNotNull(passageWorker) { "no embedding model is configured (${SemanticModel.MODEL_ENV})" }
+        withActivity(Activity.Embed) { worker.reconcile() }
+    }
+
     override fun close() {
         // Drainer first: queued work survives in the persisted marker for the
         // next open — shutdown must not block on a six-figure walk.
@@ -337,6 +360,8 @@ class VespaEventStore internal constructor(
         // store, for the life of the process.
         keying?.cancel()
         store.close()
+        // After the store, whose decorator stops the worker that writes them.
+        passages?.close()
     }
 
     companion object {
@@ -496,12 +521,16 @@ class VespaEventStore internal constructor(
             // store's own reads, the projection's, a sweep's. Nothing above
             // needs a call-site timer.
             val metered = MeteredEventIndex(ledger, eventIndex)
+            // Search by meaning: a passage per article, maintained behind the writes by whoever writes.
+            val passages = tuning.semanticOrEnv()?.let { VespaPassageIndex(url, feedEndpoints = feedEndpoints, queryEndpoints = queryEndpoints, tuning = client) }
+            val worker = passages?.takeUnless { readOnly }?.let { PassageWorker(metered, it, reputations) }
+            worker?.let { ledger.gauge("semantic.queued") { it.queued().toLong() } }
             // The port-level backstop of a reader; the store's own entry points refuse first.
             val trust =
                 if (readOnly) {
                     TrustProjection(ReadOnlyEventIndex(metered), ReadOnlyReputationIndex(reputations))
                 } else {
-                    TrustProjection(metered, reputations)
+                    TrustProjection(worker?.let { PassageProjection(metered, it) } ?: metered, reputations)
                 }
             val store =
                 NostrSemanticsStore(
@@ -518,7 +547,9 @@ class VespaEventStore internal constructor(
                     guardOwnersDisabled = tuning.guardOwnersDisabled,
                     intentProbe = tuning.intentProbe ?: EngineTuning.intentProbeFromEnv(System.getenv()),
                     sentenceSearch = tuning.sentenceSearch ?: EngineTuning.switchedOn(System.getenv(), EngineTuning.SENTENCE_SEARCH),
+                    semantic = passages?.let(::SemanticSearch),
                 )
+            worker?.start()
             // GAUGES: instantaneous, pulled at snapshot time, and read from
             // their owners rather than mirrored — a queue depth has no
             // cumulative form and must never be diffed like a counter.
@@ -586,7 +617,7 @@ class VespaEventStore internal constructor(
             ledger.gauge("trust.keying.visited") { keyingMigration.progress.visited.get() }
             ledger.gauge("trust.keying.total") { keyingMigration.progress.total.get() }
             ledger.gauge("trust.keying.keys.removed") { keyingMigration.progress.keysRemoved.get() }
-            return VespaEventStore(store, eventIndex, metered, reconciler, trust, drainScope, keying, keyingMigration.progress, readOnly)
+            return VespaEventStore(store, eventIndex, metered, reconciler, trust, drainScope, keying, keyingMigration.progress, readOnly, passages, worker)
         }
 
         /**
@@ -644,7 +675,7 @@ class VespaEventStore internal constructor(
             mode: SchemaDeploy = SchemaDeploy.IF_CHANGED,
             tuning: EngineTuning = EngineTuning(),
             awaitTimeout: Duration = Duration.ofMinutes(10),
-        ): SchemaDeployment = runSchemaDeploy(SchemaDeployer(configUrl), url, mode, tuning.accessLogOrEnv(), awaitTimeout, tuning.bucketMap())
+        ): SchemaDeployment = runSchemaDeploy(SchemaDeployer(configUrl), url, mode, tuning.accessLogOrEnv(), awaitTimeout, tuning.bucketMap(), tuning.semanticOrEnv())
 
         /** Backoff between drain retries after an engine failure. */
         private const val DRAIN_RETRY_MILLIS = 5_000L

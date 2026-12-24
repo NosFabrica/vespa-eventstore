@@ -28,6 +28,7 @@ import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.nosfabrica.vespa.eventstore.semantic.SemanticSearch
 import com.nosfabrica.vespa.eventstore.trust.Enrolment
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
@@ -88,6 +89,8 @@ internal class PageAssembly(
     private val enrolments: suspend (String?) -> Enrolment,
     /** The `sort:links` rerank ([LinkRerank]), or null to ignore the token. */
     private val linkRerank: LinkRerank? = null,
+    /** The `sort:semantic` rerank ([SemanticSearch]), or null to ignore the token. */
+    private val semantic: SemanticSearch? = null,
 ) {
     /**
      * How to read one row type, and how to recall it — everything the pipeline
@@ -133,7 +136,15 @@ internal class PageAssembly(
             linkRerank
                 ?.takeIf { rerank -> queries.isNotEmpty() && queries.all { it.keepsEngineOrder() } && queries.any { rerank.linkersOf(it) != null } }
                 ?.requested(filters)
-        val recall = if (strength != null) queries.map(linkRerank::widened) else queries
+        // One `sort:` a search, so never both reranks. Sentences only: a uniform nudge by meaning
+        // hurt names (docs/embedding-experiment.md §7.1).
+        val sentence = semantic?.takeIf { strength == null && it.requested(filters) != null }?.sentenceOf(queries)
+        val recall =
+            when {
+                strength != null -> queries.map(linkRerank::widened)
+                sentence != null -> queries.map { q -> if (q.limit != null && q.limit in 1 until SemanticSearch.WINDOW) q.copy(limit = SemanticSearch.WINDOW) else q }
+                else -> queries
+            }
         val recalled =
             recallOrdered(
                 // Companions are deduplicated against the UNWIDENED queries they
@@ -144,8 +155,14 @@ internal class PageAssembly(
                 projection.idOf,
                 projection.search,
                 projection.searchRanked,
-                expansion != null || strength != null,
-            ).let { page -> if (strength == null) page else reranked(page, queries, filters, strength, projection) }
+                expansion != null || strength != null || sentence != null,
+            ).let { page ->
+                when {
+                    strength != null -> reranked(page, queries, filters, strength, projection)
+                    sentence != null -> closest(page, sentence, filters, projection)
+                    else -> page
+                }
+            }
         return spliced(expansion, recalled, projection.keys, projection.pointerOf, projection.searchRanked)
             .asked(expansion, filters, projection.kindOf, projection.idOf, projection.authorOf)
             .diverse(queries.all { it.keepsEngineOrder() }, projection.authorOf)
@@ -335,22 +352,42 @@ internal class PageAssembly(
         val head = minOf(rerank.window, page.hits.size)
         val targets = List(head) { i -> page.hits[i].let { LinkTarget(projection.idOf(it), projection.authorOf(it), projection.keys.addressOf(it)) } }
         val links = projection.scoreLinks(targets, linkers, rerank.weights)
-        val boosted =
-            List(head) { i ->
-                // A hit nothing scorable links to is absent from the answer: engagement 0, multiplier 1.
-                val engagement = links[targets[i].id]?.score ?: 0.0
-                scores[i]!! * LinkRerank.multiplier(engagement, strength, rerank.maxBoost)
-            }
-        // The WHOLE page, not just its head: a head hit that drew reports can
-        // fall below a tail hit nothing rescored, and a page past the window
-        // must still come out in score order — the splice places members by it.
-        // Stable: equal rescored hits keep the engine's order between them.
-        val order = page.hits.indices.sortedByDescending { if (it < head) boosted[it] else scores[it]!! }
+        // A hit nothing scorable links to is absent from the answer: engagement 0, multiplier 1.
+        val multipliers = targets.map { LinkRerank.multiplier(links[it.id]?.score ?: 0.0, strength, rerank.maxBoost) }
+        return rescored(page, scores, multipliers).cutPerFilter(filters, projection.kindOf, projection.idOf, projection.authorOf)
+    }
+
+    /** [reranked]'s twin for `sort:semantic`: the head rescored by how close each hit is to [sentence]. */
+    private suspend fun <R> closest(
+        page: Page<R>,
+        sentence: String,
+        filters: List<Filter>,
+        projection: Projection<R>,
+    ): Page<R> {
+        val scores = page.scores?.takeIf { s -> s.none { it == null } }
+        val multipliers = scores?.let { semantic?.multipliers(sentence, page.hits.take(SemanticSearch.WINDOW).map(projection.idOf)) }
+        val ordered = if (scores == null || multipliers == null) page else rescored(page, scores, multipliers)
+        return ordered.cutPerFilter(filters, projection.kindOf, projection.idOf, projection.authorOf)
+    }
+
+    /**
+     * [page] with its head's scores multiplied, and re-sorted: the WHOLE page, not just its head. A head
+     * hit that drew reports can fall below a tail hit nothing rescored, and a page past the window
+     * must still come out in score order — the splice places members by it. Stable: equal
+     * rescored hits keep the engine's order between them.
+     */
+    private fun <R> rescored(
+        page: Page<R>,
+        scores: List<Double?>,
+        multipliers: List<Double>,
+    ): Page<R> {
+        val after = scores.mapIndexed { i, score -> score!! * (multipliers.getOrNull(i) ?: 1.0) }
+        val order = page.hits.indices.sortedByDescending { after[it] }
         return Page(
             order.map { page.hits[it] },
-            order.map { if (it < head) boosted[it] else scores[it] },
+            order.map { after[it] },
             page.texts?.let { texts -> order.map { texts[it] } },
-        ).cutPerFilter(filters, projection.kindOf, projection.idOf, projection.authorOf)
+        )
     }
 
     /**

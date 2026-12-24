@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
+import com.nosfabrica.vespa.eventstore.engine.app.SemanticModel
 import com.nosfabrica.vespa.eventstore.engine.client.FeedCompression
 import com.nosfabrica.vespa.eventstore.engine.client.RecencyStrategy
 import com.nosfabrica.vespa.eventstore.engine.tuning.ProcessKnob
@@ -159,7 +160,7 @@ class EngineTuningTest {
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
         assertEquals(120, EngineTuning.DEFAULT_RECOVERY_SETTLE_SECS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(33, EngineTuning.VARIABLES.size)
+        assertEquals(35, EngineTuning.VARIABLES.size)
     }
 
     /** 0 turns the window off, so it is in range; a negative or unparseable one is a bad setting, named at boot. */
@@ -197,6 +198,15 @@ class EngineTuningTest {
         assertEquals(true, EngineTuning.switchedOn(mapOf(EngineTuning.SENTENCE_SEARCH to " ON "), EngineTuning.SENTENCE_SEARCH))
         assertEquals(true, EngineTuning.fromEnv(mapOf(EngineTuning.SENTENCE_SEARCH to "1")).sentenceSearch)
         assertEquals(null, EngineTuning.fromEnv(emptyMap()).sentenceSearch)
+    }
+
+    @Test
+    fun `the embedding model and its tokenizer are set together`() {
+        val both = mapOf(SemanticModel.MODEL_ENV to "http://m/model.onnx", SemanticModel.TOKENIZER_ENV to "http://m/tokenizer.json")
+        assertEquals("http://m/model.onnx", EngineTuning.fromEnv(both).semanticModel)
+        assertEquals(null, EngineTuning.fromEnv(emptyMap()).semanticModel)
+        val e = assertFailsWith<IllegalArgumentException> { EngineTuning.fromEnv(both - SemanticModel.TOKENIZER_ENV + (EngineTuning.SENTENCE_SEARCH to "maybe")) }
+        assertTrue(SemanticModel.TOKENIZER_ENV in e.message!! && EngineTuning.SENTENCE_SEARCH in e.message!!, "every bad setting at once: ${e.message}")
     }
 
     /** The shard count decides where documents live, so it parses strictly and reaches the client. */

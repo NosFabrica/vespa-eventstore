@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.app.AuthorShards
+import com.nosfabrica.vespa.eventstore.engine.app.SemanticModel
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.nosfabrica.vespa.eventstore.engine.client.ClientTuning
 import com.nosfabrica.vespa.eventstore.engine.client.FeedCompression
@@ -171,6 +172,15 @@ class EngineTuning(
     // ---- per store, search: LAST for the same reason --------------------------
     /** `VESPA_SENTENCE_SEARCH` — true matches a search that reads as a sentence on any of its words (`search/SentenceQuery`, docs/semantic-search-plan.md). Default off. */
     val sentenceSearch: Boolean? = null,
+    /**
+     * `VESPA_SEMANTIC_MODEL` with [semanticTokenizer]: the URL of multilingual-e5-small's ONNX file, which turns
+     * `sort:semantic` on (`semantic/SemanticSearch`, docs/semantic-search-plan.md §8). PER DEPLOY as well as per
+     * store: it adds the `passage` type to the package `open()` deploys, and a deployment that ships its
+     * own package must add the same type. Default none: no type, no model, and the token does nothing.
+     */
+    val semanticModel: String? = null,
+    /** `VESPA_SEMANTIC_TOKENIZER`: the URL of that model's `tokenizer.json`. */
+    val semanticTokenizer: String? = null,
 ) {
     init {
         feedBatch?.let { require(it in 0..MAX_FEED_BATCH) { "feedBatch $it is outside 0..$MAX_FEED_BATCH" } }
@@ -181,6 +191,7 @@ class EngineTuning(
         recoverySettleSecs?.let { require(it >= 0) { "recoverySettleSecs $it is below 0" } }
         authorShards?.let { require(it in 1..AuthorShards.MAX) { "authorShards $it is outside 1..${AuthorShards.MAX}" } }
         bucketMap()
+        SemanticModel.of(semanticModel, semanticTokenizer)
     }
 
     private fun positives() =
@@ -254,6 +265,12 @@ class EngineTuning(
     internal fun accessLogOrEnv(): String? = accessLog ?: System.getenv(VespaApp.ACCESS_LOG_ENV)
 
     /**
+     * The embedding model, this tuning's, else the environment's: read there too, leniently as the
+     * access log is, so a store opened with no tuning and the package beside it agree.
+     */
+    internal fun semanticOrEnv(): SemanticModel? = SemanticModel.of(semanticModel, semanticTokenizer) ?: SemanticModel.of(System.getenv(SemanticModel.MODEL_ENV), System.getenv(SemanticModel.TOKENIZER_ENV))
+
+    /**
      * The author bucket map for the deployed package and the client alike: [authorBuckets], else an
      * even split of [authorShards], else one cluster. Read from the environment only by [fromEnv].
      */
@@ -304,6 +321,8 @@ class EngineTuning(
             "authorBuckets" to authorBuckets,
             "recoverySettleSecs" to recoverySettleSecs,
             "sentenceSearch" to sentenceSearch,
+            "semanticModel" to semanticModel,
+            "semanticTokenizer" to semanticTokenizer,
         ).filter { it.second != null }
             .joinToString(", ", prefix = "EngineTuning(", postfix = ")") { (k, v) -> "$k=$v" }
 
@@ -385,6 +404,8 @@ class EngineTuning(
                 AuthorShards.BUCKETS_ENV,
                 ClientTuning.RECOVERY_SETTLE_SECS,
                 SENTENCE_SEARCH,
+                SemanticModel.MODEL_ENV,
+                SemanticModel.TOKENIZER_ENV,
             )
 
         private val PIN_LOCK = Any()
@@ -442,6 +463,10 @@ class EngineTuning(
                 } else {
                     true
                 }
+            // As above: checked with the rest, and left out when it would only fail the constructor.
+            val semantic =
+                runCatching { SemanticModel.of(setting(SemanticModel.MODEL_ENV), setting(SemanticModel.TOKENIZER_ENV)) }
+                    .getOrElse { e -> null.also { problems += "${SemanticModel.MODEL_ENV}: ${e.message}" } }
             val tuning =
                 EngineTuning(
                     feedBatch = int(ClientTuning.FEED_BATCH, 0..MAX_FEED_BATCH),
@@ -484,6 +509,8 @@ class EngineTuning(
                     authorBuckets = bucketsRaw.takeIf { buckets != null && agreeing },
                     recoverySettleSecs = int(ClientTuning.RECOVERY_SETTLE_SECS, 0..Int.MAX_VALUE),
                     sentenceSearch = flag(SENTENCE_SEARCH),
+                    semanticModel = semantic?.modelUrl,
+                    semanticTokenizer = semantic?.tokenizerUrl,
                 )
             require(problems.isEmpty()) { "the store's environment has ${problems.size} bad setting(s): ${problems.joinToString("; ")}" }
             return tuning

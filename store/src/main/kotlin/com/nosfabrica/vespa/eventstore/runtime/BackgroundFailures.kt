@@ -55,6 +55,15 @@ internal object BackgroundFailures {
     /** The one-time re-keying of a store fed under the observer-keyed model (TrustKeyingMigration). */
     const val TRUST_KEYING = "trust.keying"
 
+    /** Embedding what was just written (`semantic/PassageWorker`). */
+    const val SEMANTIC_WORKER = "semantic.worker"
+
+    /** The passage backfill and sweep (`PassageWorker.reconcile`). */
+    const val SEMANTIC_RECONCILE = "semantic.reconcile"
+
+    /** `sort:semantic` reads that fell back to the page the words made (`semantic/SemanticSearch`): not a worker, but the same silence. */
+    const val SEMANTIC_READ = "semantic.read"
+
     /** Exception chain depth reported — a timeout wrapped three deep says more than the outermost class. */
     private const val CAUSE_DEPTH = 4
 

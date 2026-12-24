@@ -1,0 +1,71 @@
+# What an event's text is ABOUT, as one vector: read by the store's `sort:semantic`
+# rerank and recall (docs/semantic-search-plan.md §8). NOT in the bundled package:
+# VespaApp adds this schema, and the embedder it names, only where an operator set
+# one (VESPA_SEMANTIC_MODEL), so every other deployment has no such type.
+#
+# A type of its own, not a field on `event`: an empty tensor field still cost every
+# event ~8.6 bytes of memory (measured), and this can be dropped and rebuilt without
+# touching an event. Everything here is derived: the store embeds, removes and sweeps.
+#
+# The document's id is the event's id.
+schema passage {
+
+    document passage {
+
+        # Matched by `id in (...)`: the rerank's lookup.
+        field id type string {
+            indexing: attribute | summary
+            attribute: fast-search
+        }
+
+        # The author, so a deployment split by author (AuthorShards) can split this too.
+        field pubkey type string {
+            indexing: attribute
+        }
+
+        # NIP-40, as event.sd has it: the engine's own garbage collection deletes the
+        # expired event without telling the store, so the vector needs the same rule.
+        field expires_at type long {
+            indexing: attribute
+        }
+
+        # The text to embed, in ONE of these two. `page_text` is an article or a wiki
+        # page and can be FOUND by meaning; `note_text` is a note, and can only be
+        # compared once words found it. The split is a memory one: an HNSW index lives
+        # in RAM (about 1 KB a document), and notes outnumber articles by far.
+        field page_text type string {
+        }
+
+        field note_text type string {
+        }
+    }
+
+    field page_vector type tensor<bfloat16>(x[384]) {
+        indexing: input page_text | embed passage | attribute | index
+        attribute {
+            distance-metric: prenormalized-angular
+        }
+    }
+
+    # paged: read for the hundred ids of one page, so it can live on disk.
+    field note_vector type tensor<bfloat16>(x[384]) {
+        indexing: input note_text | embed passage | attribute
+        attribute: paged
+    }
+
+    document-summary similarity {
+        summary id {
+        }
+    }
+
+    # The cosine: the embedder normalises, and the vector a document lacks sums to 0.
+    rank-profile similarity {
+        inputs {
+            query(q) tensor<float>(x[384])
+        }
+
+        first-phase {
+            expression: sum(query(q) * attribute(page_vector)) + sum(query(q) * attribute(note_vector))
+        }
+    }
+}

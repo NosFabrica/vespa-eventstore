@@ -59,6 +59,7 @@ import com.nosfabrica.vespa.eventstore.search.SentenceQuery
 import com.nosfabrica.vespa.eventstore.search.SubjectKeys
 import com.nosfabrica.vespa.eventstore.search.countUnion
 import com.nosfabrica.vespa.eventstore.search.isRanked
+import com.nosfabrica.vespa.eventstore.semantic.SemanticSearch
 import com.nosfabrica.vespa.eventstore.trust.Delegations
 import com.nosfabrica.vespa.eventstore.trust.Enrolment
 import com.nosfabrica.vespa.eventstore.trust.ProviderRefresher
@@ -246,6 +247,8 @@ class NostrSemanticsStore(
      * no positional argument shifts.
      */
     private val sentenceSearch: Boolean = false,
+    /** Search by meaning ([SemanticSearch]), for a deployment with an embedding model; null ignores `sort:semantic`. */
+    private val semantic: SemanticSearch? = null,
 ) : LensedEventStore {
     init {
         require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
@@ -302,9 +305,15 @@ class NostrSemanticsStore(
      * query ([QueryIntent]), for the two paths that SERVE a ranked page. Counts and gates read
      * neither, so they skip the probe.
      */
-    private suspend fun lensedRanked(queries: List<EventQuery>): List<EventQuery> {
+    private suspend fun lensedRanked(
+        queries: List<EventQuery>,
+        filters: List<Filter>,
+    ): List<EventQuery> {
         val resolved = lensed(queries)
-        val read = if (sentenceSearch) SentenceQuery.apply(resolved) else resolved
+        // Asking for `sort:semantic` asks for sentence mode too: it is what the rerank reorders.
+        val byMeaning = semantic?.requested(filters)
+        val sentences = if (sentenceSearch || byMeaning != null) SentenceQuery.apply(resolved) else resolved
+        val read = if (byMeaning == SemanticSearch.Mode.RECALL) semantic.recalled(sentences) else sentences
         return intent?.apply(read) ?: read
     }
 
@@ -443,7 +452,7 @@ class NostrSemanticsStore(
      * holding no 10040s that read is never cached, so it resolves at most once
      * per observer, and only on the paths that consult the gate.
      */
-    private val pages = PageAssembly(searchExpansion, maxHitsPerAuthor, { observer -> if (observer == null) Enrolment.NONE else delegations().of(observer) }, linkRerank)
+    private val pages = PageAssembly(searchExpansion, maxHitsPerAuthor, { observer -> if (observer == null) Enrolment.NONE else delegations().of(observer) }, linkRerank, semantic)
 
     /**
      * How the page assembly reads and recalls a stored document.
@@ -954,7 +963,7 @@ class NostrSemanticsStore(
     private suspend fun <T : Event> pageOf(filters: List<Filter>): List<T> {
         val observer = connectionObserver()
         val cutoff = nowSecs()
-        val queries = lensedRanked(filters.mapNotNull { it.toExpiryQuery(cutoff, observer) })
+        val queries = lensedRanked(filters.mapNotNull { it.toExpiryQuery(cutoff, observer) }, filters)
         // Reconstruct via Quartz's by-kind factory straight from the stored
         // fields, skipping the serialize+parse round trip; see [toEvent].
         return pages.serve(queries, filters, docPage).map { it.toEvent() } as List<T>
@@ -981,7 +990,7 @@ class NostrSemanticsStore(
             reportingPartial {
                 val observer = connectionObserver()
                 val cutoff = nowSecs()
-                val queries = lensedRanked(filters.mapNotNull { it.toExpiryQuery(cutoff, observer) })
+                val queries = lensedRanked(filters.mapNotNull { it.toExpiryQuery(cutoff, observer) }, filters)
                 if (queries.isNotEmpty() && index.rawStream(queries.map { served(it) }, onEach)) null else pages.serve(queries, filters, rawPage)
             }
         rows?.forEach(onEach)

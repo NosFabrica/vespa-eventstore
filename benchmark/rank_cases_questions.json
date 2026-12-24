@@ -1,0 +1,542 @@
+[
+ {
+  "query": "Is it possible to flash an old Chromebook with Linux?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: installing Linux on a Chromebook. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00000182, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Are books about programing languages still relevant?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: whether programming books are still worth reading. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0000060e, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "How can you verify that seed generation on a hardware wallet has enough entropy?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: checking a hardware wallet's seed entropy (dice rolls, audits). 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00000c43, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "What is the best excel alternative for Linux?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: spreadsheet programs for Linux. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 000016d1, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "wtf is a chat control?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: Chat Control, the EU message-scanning proposal. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00005095, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is there such a thing as a seed phrase back for a Nostr nsec?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: backing up a Nostr key as seed words (NIP-06 or similar). 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0000dff1, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Are there Nostr alternatives to substack?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: long-form or newsletter publishing on Nostr. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 004e20fc, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "What's that best self hosted option for running a relay and a blossom server?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: self-hosting a relay and a Blossom media server. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00a7dbeb, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Noobie Nostr questions but what does this purple tag on Amethyst mean?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: what Amethyst's badges or tags on a note mean. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 01a4196f, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Are you RF profiling your house to detect rogue devices, anon?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: finding unknown radio devices at home. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0342bab2, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Are there any ecash wallets/mints currently supporting bolt 12?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: BOLT12 support in ecash wallets or mints. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 03477906, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "how to revoke nwc in rizful wallet?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: revoking a Nostr Wallet Connect connection, in Rizful or in general. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0382016f, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "What will come first: the digitization of humanity or gene editing?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: the future of mind uploading or human gene editing. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 03f024af, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Do you ever notice the effects of Atmospheric Pressure?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: how air pressure affects how people feel. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 046d2754, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Question. Does anyone know of a relation between eating lots of meat and gout?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: meat, purines and gout. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 049a4b43, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "In detail, also ELI5, what does the broadcast button do?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: what broadcasting a note to relays does. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 04a462f4, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is there a good visualisation of all active Nostr relays and how much notes they accepted?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: relay statistics or maps. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00002955, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "For a personal relay - what solution is preferred nowadays?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: software for a personal relay. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00000262, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "How do you all buy LN with monero?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: swapping Monero for lightning bitcoin. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00000030, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Have you all noticed that the Bitcoin that satoshi gifted us, has completely lost its way?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: the argument that Bitcoin has left its original purpose. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0000e190, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is robosats legit for fiat to btc?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: experience with, or explanation of, RoboSats. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00006cc6, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is an \"nsite\" or \"nsyte\" or whatever kind of redundant with a Tor hidden service?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: what nsites are, against Tor hidden services. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 000088c3, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "What is currently the convenient and not cost exploding TEE option for private AI?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: private AI in trusted execution environments. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0000d1c0, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is there at least a remote possibility to reflash adaptations for an ECU at home?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: reflashing a car's ECU oneself. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 015845b4, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Best way to cook scallops?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: cooking scallops. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 000054f9, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Dual GPU build vs Mac Studio vs DGX spark?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: hardware for running models locally. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0000742c, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Constantly moving bitcoin as a quantum mitigation strategy?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: protecting bitcoin from quantum computers. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0a8f5c99, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "easiest way to stream a podcast on Nostr?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: live-streaming or podcasting over Nostr. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 04f36975, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Anyone built a RPi blockclock with an e-ink display?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: building a bitcoin block clock with a Raspberry Pi and e-ink. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 12d74be2, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Web of trust could replace governments, on a bitcoin standard?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: web of trust as a way to organise society. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 17fd1008, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "An iOS solution for signing with an extension instead of nsec?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: signing Nostr events on iOS without pasting a key. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 1ebc4185, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Anybody built a good RAG system?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: building retrieval-augmented generation. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 21c0bde1, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Anyone have experience with Bitkey 2 of 3 multisig?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: Bitkey, or 2-of-3 multisig custody. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 223d270e, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "anyone got a tutorial on bitchat + cashu?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: using ecash in bitchat. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 25a9d5f0, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Best desktop nostr client (for kind1 social feeds)?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: desktop Nostr clients. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 25cfab15, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Anyone here using Radicle for hosting your code?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: Radicle, peer-to-peer code hosting. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 2c65dd14, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Best way to share YouTube videos and non YouTube music on Nostr?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: sharing video and music on Nostr. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0e5e3d6d, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "People, exist some template to document a new NIP?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: how to write or propose a NIP. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 000000fd, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is it true that the FAA has issued a nation wide ground stop?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: news of an FAA ground stop. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 0000d14e, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Is it in any way not recommendable to run knots 29.2?",
+  "expect": "",
+  "intent": "question",
+  "lang": "en",
+  "need": "QUESTION: running Bitcoin Knots, and its risks. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00005fec, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "O que você acha necessário numa VPS para um relay?",
+  "expect": "",
+  "intent": "question",
+  "lang": "pt",
+  "need": "QUESTION: VPS requirements for running a Nostr relay. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 000000a4, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Ao tirar o CIN (Identidade Digital) o que pode dar errado?",
+  "expect": "",
+  "intent": "question",
+  "lang": "pt",
+  "need": "QUESTION: Brazil's CIN identity card and its problems. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 00000129, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Como fazer para todo que eu posto no twitter venha pro NOSTR automático?",
+  "expect": "",
+  "intent": "question",
+  "lang": "pt",
+  "need": "QUESTION: mirroring Twitter posts to Nostr automatically. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note d5b9da8c, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Qual local LLM vocês utilizam?",
+  "expect": "",
+  "intent": "question",
+  "lang": "pt",
+  "need": "QUESTION: which local language models people run. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 7911f1c5, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Alguém aí sabe o nome do Sony Vegas na vida, só que gratuito e código-aberto?",
+  "expect": "",
+  "intent": "question",
+  "lang": "pt",
+  "need": "QUESTION: free, open-source video editors. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note fd24d203, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "¿Cómo se gestionan la propiedad intelectual y los derechos de autor en Nostr?",
+  "expect": "",
+  "intent": "question",
+  "lang": "es",
+  "need": "QUESTION: copyright and intellectual property on Nostr. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 9944c78c, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Como creen que deberia ser un pinterest en NOSTR?",
+  "expect": "",
+  "intent": "question",
+  "lang": "es",
+  "need": "QUESTION: a Pinterest-like app on Nostr. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 2a8b59c3, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "¿Dónde hay buenos cursos de Bitcoin en español en YouTube?",
+  "expect": "",
+  "intent": "question",
+  "lang": "es",
+  "need": "QUESTION: Bitcoin courses in Spanish. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 685cbafd, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "¿Cómo está el mercado laboral para los empleos en el sector tecnológico en España?",
+  "expect": "",
+  "intent": "question",
+  "lang": "es",
+  "need": "QUESTION: the technology job market in Spain. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 5e5d9ef9, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Una duda, ¿la cuenta PRIMAL NOTIFICATIONS es fake?",
+  "expect": "",
+  "intent": "question",
+  "lang": "es",
+  "need": "QUESTION: whether the Primal Notifications account is genuine. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note a0751e7d, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Bitcoin realmente es decentralizado cuando bosotros ya no podemos mibar las mobedas?",
+  "expect": "",
+  "intent": "question",
+  "lang": "es",
+  "need": "QUESTION: whether Bitcoin mining is still decentralised (the typos are the asker's). 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 2135cc79, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Kann man den Aurora App Store nicht mehr nutzen, ohne sich über Google anmelden zu müssen ?",
+  "expect": "",
+  "intent": "question",
+  "lang": "de",
+  "need": "QUESTION: Aurora Store without a Google login. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 2ef296f7, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Sind die Daten von www.nostrzap.com zuverlässig?",
+  "expect": "",
+  "intent": "question",
+  "lang": "de",
+  "need": "QUESTION: how reliable zap statistics are. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 058d229e, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Gibt es eine einundzwanzig Gruppe auf Mallorca?",
+  "expect": "",
+  "intent": "question",
+  "lang": "de",
+  "need": "QUESTION: Einundzwanzig bitcoin meetups in Mallorca. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note a578e9c0, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "128ビットPCは何故登場しないのか？",
+  "expect": "",
+  "intent": "question",
+  "lang": "ja",
+  "need": "QUESTION: why there are no 128-bit PCs. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 9aca6762, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "消費税減税 家計の恩恵は限定的?",
+  "expect": "",
+  "intent": "question",
+  "lang": "ja",
+  "need": "QUESTION: whether a consumption tax cut helps Japanese households. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 9202a139, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "モンドセレクションって金賞以外あるの？",
+  "expect": "",
+  "intent": "question",
+  "lang": "ja",
+  "need": "QUESTION: the Monde Selection awards and their grades. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note a86ec7db, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "為什麼總感覺睡不飽？",
+  "expect": "",
+  "intent": "question",
+  "lang": "zh",
+  "need": "QUESTION: why one is always tired despite sleeping. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 684f9805, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "如何繞過Android上的防火牆？",
+  "expect": "",
+  "intent": "question",
+  "lang": "zh",
+  "need": "QUESTION: getting around a firewall on Android. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "dev",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note b3a4a92b, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ },
+ {
+  "query": "Nano Banana 和gemini是什么关系？",
+  "expect": "",
+  "intent": "question",
+  "lang": "zh",
+  "need": "QUESTION: how Nano Banana relates to Google's Gemini. 3 = answers it, or is about exactly this; 2 = clearly helps with it; 1 = the subject in passing; 0 = shares its words and not its subject, or is only the same question asked again. An answer in another language counts in full.",
+  "split": "test",
+  "note": "QUESTIONS (2026-12-24): asked on Nostr in note 88f28e42, chosen before any page was seen (benchmark/embedding/make_question_cases.py)."
+ }
+]

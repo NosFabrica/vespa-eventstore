@@ -33,6 +33,42 @@ import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 
 /**
+ * The model behind `sort:semantic` ([VespaApp.zipBytes]): two URLs the Vespa CONTAINER downloads when the
+ * package is deployed, an ONNX export and its `tokenizer.json`. Both or neither, since one without the
+ * other is a deploy Vespa refuses.
+ *
+ * The rest of the embedder is fixed here, not configurable, because it is what the numbers were measured
+ * with and what `passage.sd` is typed for: multilingual-e5-small's 384 values, its `query: ` and
+ * `passage: ` prefixes, mean pooling, normalised. Any export of THAT model fits (float, or int8 for
+ * the host's CPU); another model needs this and the schema changed together.
+ */
+data class SemanticModel(
+    val modelUrl: String,
+    val tokenizerUrl: String,
+) {
+    init {
+        for (url in listOf(modelUrl, tokenizerUrl)) require(url.startsWith("http://") || url.startsWith("https://")) { "'$url' is not an http(s) url" }
+    }
+
+    companion object {
+        const val MODEL_ENV = "VESPA_SEMANTIC_MODEL"
+        const val TOKENIZER_ENV = "VESPA_SEMANTIC_TOKENIZER"
+
+        /** The model two settings name: null when neither is set, refused when only one is. */
+        fun of(
+            modelUrl: String?,
+            tokenizerUrl: String?,
+        ): SemanticModel? {
+            val model = modelUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val tokenizer = tokenizerUrl?.trim()?.takeIf { it.isNotEmpty() }
+            if (model == null && tokenizer == null) return null
+            require(model != null && tokenizer != null) { "$MODEL_ENV and $TOKENIZER_ENV are set together or not at all" }
+            return SemanticModel(model, tokenizer)
+        }
+    }
+}
+
+/**
  * The Vespa application package (event + reputation schemas, rank profiles),
  * bundled into this jar as a zip by the build — shipped with the code so
  * schema and code can never drift.
@@ -58,6 +94,9 @@ import javax.xml.transform.stream.StreamResult
  *
  * And one PROTOTYPE topology choice: the author-shard count ([zipBytes]'s `authorShards`) splits the content cluster into several,
  * by author, each holding its authors' events and reputation documents ([shardContent]).
+ *
+ * And one optional ADDITION: a [SemanticModel] adds the `passage` document type and the embedder
+ * that fills it. Without one the package has neither.
  */
 object VespaApp {
     /** Classpath location of the bundled package (see vespa/build.gradle.kts). */
@@ -81,6 +120,10 @@ object VespaApp {
 
     /** The search chain services.xml defines for text-free `select` reads; see the comment there. */
     const val LEAN_CHAIN = "lean"
+
+    /** The optional document type, its embedder's component id, and the schema both are written in. */
+    private const val PASSAGE = "passage"
+    private const val PASSAGE_SCHEMA = "schemas/$PASSAGE.sd"
 
     private const val SERVICES = "services.xml"
     private const val CONTAINER = "container"
@@ -118,15 +161,17 @@ object VespaApp {
     fun zipBytes(
         accessLog: String?,
         authorShards: Int = 1,
+        semantic: SemanticModel? = null,
     ): ByteArray {
         require(authorShards in 1..AuthorShards.MAX) { "authorShards $authorShards is outside 1..${AuthorShards.MAX}" }
-        return zipBytes(accessLog, AuthorShards.BucketMap.even(authorShards))
+        return zipBytes(accessLog, AuthorShards.BucketMap.even(authorShards), semantic)
     }
 
     /** [zipBytes] with the authors split by an explicit [buckets] map ([AuthorShards.BucketMap]); a one-cluster map ships the package as built. */
     fun zipBytes(
         accessLog: String?,
         buckets: AuthorShards.BucketMap,
+        semantic: SemanticModel? = null,
     ): ByteArray {
         val raw =
             VespaApp::class.java.getResourceAsStream(RESOURCE)?.use { it.readBytes() }
@@ -140,12 +185,62 @@ object VespaApp {
         }
         // Off unless asked for: unset or blank is `disabled`.
         val disable = value == null || value == "disabled"
-        if (!disable && buckets.clusters == 1) return raw
+        if (!disable && buckets.clusters == 1 && semantic == null) return raw
 
-        return rewrite(raw, SERVICES) { xml ->
-            val sharded = if (buckets.clusters > 1) shardContent(xml, buckets) else xml
+        val added = if (semantic == null) emptyMap() else mapOf(PASSAGE_SCHEMA to resource("/passage.sd"))
+        return rewrite(raw, SERVICES, added) { xml ->
+            // Before the split, which must divide the passages by author too.
+            val embedding = if (semantic != null) addSemantic(xml, semantic) else xml
+            val sharded = if (buckets.clusters > 1) shardContent(embedding, buckets) else embedding
             if (disable) disableAccessLog(sharded) else sharded
         }
+    }
+
+    private fun resource(path: String): ByteArray = VespaApp::class.java.getResourceAsStream(path)?.use { it.readBytes() } ?: error("$path not found on the classpath")
+
+    /**
+     * [servicesXml] with the `passage` type in its content cluster, under `event`'s own expiry rule,
+     * and the embedder `passage.sd` names in its container. Vespa downloads the model while it
+     * PREPARES the deploy, so a URL it cannot reach fails the deploy and the old package keeps serving.
+     *
+     * Taking it out again is refused by Vespa until the operator's own package allows
+     * `schema-removal`: a deploy without the type would delete every vector.
+     */
+    internal fun addSemantic(
+        servicesXml: String,
+        model: SemanticModel,
+    ): String {
+        val doc = parse(servicesXml)
+        val container = doc.getElementsByTagName(CONTAINER).let { if (it.length == 1) it.item(0) as Element else error("$SERVICES declares ${it.length} <$CONTAINER> elements; the embedder goes in exactly one") }
+        val documents = doc.getElementsByTagName("documents").let { if (it.length == 1) it.item(0) as Element else error("$SERVICES declares ${it.length} <documents> elements; '$PASSAGE' goes in exactly one") }
+
+        fun Element.add(
+            tag: String,
+            text: String? = null,
+            vararg attributes: Pair<String, String>,
+        ): Element =
+            doc.createElement(tag).also { child ->
+                attributes.forEach { (k, v) -> child.setAttribute(k, v) }
+                text?.let { child.textContent = it }
+                appendChild(child)
+            }
+
+        val embedder = doc.createElement("component")
+        embedder.setAttribute("id", PASSAGE)
+        embedder.setAttribute("type", "hugging-face-embedder")
+        embedder.add("transformer-model", null, "url" to model.modelUrl)
+        embedder.add("tokenizer-model", null, "url" to model.tokenizerUrl)
+        // One vector per document: four chunks an article did not beat its first 256 tokens (plan §3).
+        embedder.add("max-tokens", "256")
+        // Off by default, and passage.sd's dot product is a cosine only with it.
+        embedder.add("normalize", "true")
+        embedder.add("prepend").also {
+            it.add("query", "query: ")
+            it.add("document", "passage: ")
+        }
+        container.insertBefore(embedder, container.firstChild)
+        documents.add(DOCUMENT, null, "type" to PASSAGE, "mode" to "index", "selection" to "$PASSAGE.expires_at > now()")
+        return serialize(doc, servicesXml.length + 1024)
     }
 
     /**
@@ -200,13 +295,14 @@ object VespaApp {
                     when (name) {
                         "event" -> buckets.selection("event.pubkey", index)
                         "reputation" -> buckets.selection("id.specific", index)
+                        PASSAGE -> buckets.selection("$PASSAGE.pubkey", index)
                         else -> error("$SERVICES' content cluster holds document type '$name', which author sharding has no key for")
                     }
                 seen += name
                 val existing = type.getAttribute("selection")
                 type.setAttribute("selection", if (existing.isBlank()) shard else "($existing) and $shard")
             }
-            require(seen == setOf("event", "reputation")) { "$SERVICES' content cluster holds $seen; author sharding needs event and reputation together" }
+            require(seen - PASSAGE == setOf("event", "reputation")) { "$SERVICES' content cluster holds $seen; author sharding needs event and reputation together" }
         }
         doc.documentElement.insertBefore(doc.createComment(" $BUCKETS_MARK${buckets.spec()} "), doc.documentElement.firstChild)
         doc.documentElement.insertBefore(doc.createTextNode("\n  "), doc.documentElement.firstChild)
@@ -481,7 +577,7 @@ object VespaApp {
     }
 
     /**
-     * Copy [zip] entry by entry, passing only [target] through [transform].
+     * Copy [zip] entry by entry, passing only [target] through [transform], then [added].
      * Every other entry is copied as RAW BYTES — decoding them as text would
      * silently replace anything that is not valid UTF-8 with U+FFFD, and the
      * package carries schemas, not just this one file.
@@ -489,6 +585,7 @@ object VespaApp {
     private fun rewrite(
         zip: ByteArray,
         target: String,
+        added: Map<String, ByteArray> = emptyMap(),
         transform: (body: String) -> String,
     ): ByteArray {
         val out = ByteArrayOutputStream(zip.size)
@@ -505,6 +602,11 @@ object VespaApp {
                     zos.closeEntry()
                     entry = zis.nextEntry
                 }
+            }
+            for ((name, body) in added) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(body)
+                zos.closeEntry()
             }
         }
         return out.toByteArray()

@@ -1,6 +1,7 @@
 # Embeddings in search: what they would replace, add and cost, and a plan
 
-Status: **PLAN, nothing built (2026-12-24).** It follows `embedding-experiment.md`, which tested
+Status: **BUILT, all of it off by default (2026-12-24).** What was built, what it measured and what is
+still owed is §8; §1-§6 are the plan as it was written, kept for the reasons. It follows `embedding-experiment.md`, which tested
 embeddings on short keyword queries and did not ship them. That verdict stands. This page covers
 the query shape that experiment did not hold: sentences.
 
@@ -218,7 +219,7 @@ the query through the same `dotProduct(id, ...)`.
 - The human grades never happen. The last experiment's 414-row pool is still ungraded, and step 2
   cannot be judged by a model.
 
-## 7. Reproduce
+## 7. Reproduce the plan's numbers
 
 ```bash
 python3 benchmark/embedding/title_body_eval.py capture /tmp/tb        # read-only REQs
@@ -227,3 +228,80 @@ python3 benchmark/embedding/title_body_eval.py eval /tmp/tb model_qint8_avx512_v
 
 The articles are the live relay's, so a new capture gives slightly different numbers. The chunking,
 int8, trust-gate, empty-tensor and `rawScore` checks were one-off scripts and are not in the repo.
+
+## 8. What was built, and what it measured
+
+| step | turned on by | default |
+|---|---|---|
+| sentence mode | `VESPA_SENTENCE_SEARCH=true` | off |
+| reorder by meaning | `VESPA_SEMANTIC_MODEL` + `VESPA_SEMANTIC_TOKENIZER`, then `sort:semantic` in a search | off |
+| recall by meaning | the same, then `sort:semantic:recall` | off |
+
+`sort:semantic` implies sentence mode for that one search. Everything else about a search is unchanged
+by all three, and with no model configured the application package is byte for byte the one before.
+
+All numbers below: a real Vespa on this repository's package, 41,000 real events (8,973 articles) with
+their authors' trust, one query per article (its own title or summary, cut out of the indexed copy),
+the article the one right answer. Tuned on 533 `dev` queries; **the table is the 367 held-out `test`
+queries, run once**. Probe: `./gradlew :benchmark:sentenceProbe` over `benchmark/embedding/sentence_corpus.py`'s
+corpus.
+
+| | summary S@10 / MRR | title S@10 / MRR | S@100, summary / title | won / lost against today | p50 / p95 ms |
+|---|---|---|---|---|---|
+| every word (today) | 0.238 / 0.226 | 0.315 / 0.258 | 0.238 / 0.331 | | 36 / 72 |
+| sentence mode | 0.661 / 0.525 | 0.646 / 0.487 | 0.825 / 0.815 | 157 / 18 | 64 / 119 |
+| + `sort:semantic` | **0.757 / 0.637** | **0.742 / 0.617** | 0.825 / 0.809 | 182 / 8 | 71 / 127 |
+| + `sort:semantic:recall` | 0.693 / 0.596 | 0.753 / 0.603 | 0.841 / 0.876 | 178 / 14 | 81 / 122 |
+
+The times are one four-core container's, for comparing rows, not production's.
+
+### 8.1 Sentence mode
+
+`SentenceQuery` decides it (four words or more, two of them content words, no quotes) and the engine
+matches ANY of the words, scoring by which share of the sentence's weight a document holds
+(`event.sd`, `question_text()`). Different from §6.2:
+
+- **No separate profile and no `today's clause OR`**: the word groups themselves became optional, so
+  a document with every word still collects its old score and the two are compared in one number.
+- **The score spans the name tier, not the body rung**, and trust enters at a third of its usual
+  exponent for these hits. At the full exponent the right answer sat under trusted passing mentions.
+- COUNT and live events keep today's rule, as recommended.
+
+### 8.2 Reordering
+
+`semantic/SemanticSearch`, called by `PageAssembly` as `LinkRerank` is: the top 100, each hit's score
+multiplied by `exp(40 x (its cosine - the page's mean))`, between 1/30 and 30. A hit with no vector keeps
+its score. Any failure serves the page the words made and is counted under `semantic.read`.
+
+Different from §6.3: vectors are `bfloat16`, not int8, because Vespa's embedder writes them itself and
+int8 would have needed a component of our own; and an article's vector sits in a second field with an
+HNSW index, for step 3. A note of 200 characters or more gets a vector WHEN IT ARRIVES and is not
+backfilled, so on an existing store the reorder at first acts on articles and wiki pages.
+
+### 8.3 Recall
+
+The 200 nearest articles are OR'd into the query by id, each with its closeness as a rank feature.
+It does find what no word matched (S@100 up), and **costs some of the top 10 on summaries**, so it
+is a separate token. What it is for is another language: of 33 questions put to articles in a language
+other than their own, words found 3% in the top 10, words and reorder 6-12%, recall 18%. Small, and
+the 33 questions were translated by a model, so that is a direction, not a result.
+
+`w_question_dense` (4) weighs it: 2 gave the best same-language page and lost most of the
+cross-language gain, 8 the reverse (0.24).
+
+### 8.4 Cost
+
+- An article or wiki page: about 1 KB of RAM (the vector and its HNSW links), so 5-6 GB for the ~5.8M
+  by trusted authors. Plan for 16 ms of four cores an article to embed; 5.8M is about a day of them.
+- A search with the token: one more query, one model call.
+- Sentence mode: roughly twice the time of today's rule, which finds almost nothing for these queries.
+
+### 8.5 Still owed
+
+- **Human grades.** The corpus above asks with words the article's author chose, which favours word
+  matching and is not how people ask. `benchmark/rank_cases_questions.json` holds 60 questions people
+  asked on Nostr, 20 of them held out and 20 not in English, ungraded. Until people grade them, no part of this should
+  become a default (`search-evaluation.md` §5.3: a model may not judge when a model ranks).
+- **Questions that avoid the document's words**, written by people.
+- **Production's package.** The Helm chart renders its own `services.xml`; it needs the `passage` type and the
+  embedder that `VespaApp.addSemantic` adds here.

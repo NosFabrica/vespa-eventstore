@@ -4366,6 +4366,16 @@ match sets. **Not shipped**: it needs a corpus large enough for the win to appea
 prove the reranking is acceptable — search relevance is a headline feature, not
 overhead to cut blind.
 
+## Sentence search and search by meaning (2026-12-24)
+
+`benchmark/embedding/sentence_corpus.py` builds the corpus from read-only REQs (its docstring has the
+steps) and `./gradlew :benchmark:sentenceProbe --args="<cases.json> dev|test '<config;config>'"` scores each
+rule on it. The two `semantic` configs need the `passage` type and its vectors in that Vespa. Tune on `dev`, run `test`
+once. `SentenceSearchIT` and `SemanticSearchIT` hold the behaviour; the second runs only where
+`VESPA_SEMANTIC_MODEL` and `VESPA_SEMANTIC_TOKENIZER` name a model the Vespa container can download, and
+skips silently otherwise. Results: `docs/semantic-search-plan.md` §8. Topics for a graded run:
+`benchmark/rank_cases_questions.json` (`make_question_cases.py`).
+
 ## Allocation and GC on a production corpus (2026-10-26)
 
 vespa-relay over this store, profiled with JFR (`settings=profile`, allocation samples by

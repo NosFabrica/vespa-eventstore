@@ -4,6 +4,30 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## Sentence search and search by meaning, both off (2026-12)
+
+**`VESPA_SENTENCE_SEARCH=true`** matches a sentence (four words or more, two of them content words, no
+quotes) on ANY of its words instead of all, ordered by how much of the sentence a document holds. Such
+a search takes about twice as long. Every other search, every COUNT and every live
+subscription is unchanged. The schema gains rank features for it and needs a deploy, not a reindex.
+
+**`VESPA_SEMANTIC_MODEL` and `VESPA_SEMANTIC_TOKENIZER`**, URLs the Vespa CONTAINER downloads (the
+ONNX file of multilingual-e5-small, float or int8, and its `tokenizer.json`; the package is written for that model), turn on `sort:semantic` and `sort:semantic:recall`. Set both on every
+process that opens the store, then deploy. Know before you do:
+
+- The package gains a document type, `passage`, and an embedder in the container (~120 MB for the int8 model).
+- The store embeds articles and wiki pages by trusted authors in the background, at open and every six
+  hours: ~16 ms of four cores and ~1 KB of RAM each. Notes of 200 characters or more are embedded as they
+  arrive. New lines: the `semantic.queued` gauge, and `semantic.worker`, `semantic.reconcile` and
+  `semantic.read` among the background failures.
+- **Turning it off again is not just unsetting them.** Vespa refuses a package that drops a document type with
+  documents until a `schema-removal` validation override allows it.
+- **A deployment that ships its own `services.xml`** gets none of this from the variables. Without the type
+  and the embedder every `sort:semantic` search is served as sentence mode and counted as a failure.
+- After an author-shard bucket move, the moved authors' vectors come back with the next six-hour pass.
+
+Results and what is not known yet: `docs/semantic-search-plan.md` §8.
+
 ## A dying node no longer closes client reads; a rejoining one no longer counts short (2026-12)
 
 Measured on a two-node Vespa 8.763.13 by stopping and killing one content node.

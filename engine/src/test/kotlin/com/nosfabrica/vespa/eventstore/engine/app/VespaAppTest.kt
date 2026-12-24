@@ -31,6 +31,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -460,6 +461,50 @@ class VespaAppTest {
         val both = parse(entry("services.xml", VespaApp.zipBytes("disabled", authorShards = 2)))
         assertEquals(2, both.getElementsByTagName("content").length)
         assertEquals(1, both.getElementsByTagName("accesslog").length)
+    }
+
+    private val model = SemanticModel("https://models.example/model.onnx?a=1&b=2", "https://models.example/tokenizer.json")
+
+    /** Without a model the package has no trace of one; with it, the type, its schema and its embedder, all named alike. */
+    @Test
+    fun `an embedding model adds the passage type, its schema and the embedder it names, and nothing else`() {
+        val plain = SchemaDeployer.files(VespaApp.zipBytes(null))
+        assertEquals(emptyList(), plain.keys.filter { "passage" in it })
+        assertFalse("hugging-face-embedder" in plain.getValue("services.xml").decodeToString())
+
+        val files = SchemaDeployer.files(VespaApp.zipBytes(null, semantic = model))
+        assertEquals(plain.keys + "schemas/passage.sd", files.keys)
+        for (name in plain.keys - "services.xml") assertContentEquals(plain[name], files[name], name)
+        assertTrue("embed passage" in files.getValue("schemas/passage.sd").decodeToString(), "the schema names the component below")
+
+        val xml = parse(files.getValue("services.xml").decodeToString())
+        val embedder = xml.getElementsByTagName("component").item(0) as Element
+        assertEquals("passage", embedder.getAttribute("id"))
+        assertEquals(model.modelUrl, (embedder.getElementsByTagName("transformer-model").item(0) as Element).getAttribute("url"))
+        assertEquals("true", embedder.getElementsByTagName("normalize").item(0).textContent, "the profile's dot product is a cosine only when normalised")
+        val types = xml.getElementsByTagName("document").let { list -> (0 until list.length).map { list.item(it) as Element } }.filter { it.hasAttribute("type") }
+        assertEquals("passage.expires_at > now()", types.single { it.getAttribute("type") == "passage" }.getAttribute("selection"))
+        assertEquals(1, xml.getElementsByTagName("accesslog").length, "composes with the access-log rewrite")
+    }
+
+    @Test
+    fun `author shards split the passages with their authors`() {
+        val xml = parse(entry("services.xml", VespaApp.zipBytes(null, authorShards = 2, semantic = model)))
+        val selections =
+            xml
+                .getElementsByTagName("document")
+                .let { list -> (0 until list.length).map { list.item(it) as Element } }
+                .filter { it.getAttribute("type") == "passage" }
+                .map { it.getAttribute("selection") }
+        assertEquals((0 until 2).map { "(passage.expires_at > now()) and " + AuthorShards.selection("passage.pubkey", it, 2) }, selections)
+    }
+
+    @Test
+    fun `a model needs its tokenizer, and both are urls`() {
+        assertEquals(null, SemanticModel.of(null, " "))
+        assertEquals(model, SemanticModel.of(model.modelUrl, " ${model.tokenizerUrl} "))
+        assertFailsWith<IllegalArgumentException> { SemanticModel.of(model.modelUrl, null) }
+        assertFailsWith<IllegalArgumentException> { SemanticModel.of("model.onnx", model.tokenizerUrl) }
     }
 
     /** An operator's own four-node package, the shape of `docs/services-multinode-example.xml`. */
