@@ -274,7 +274,7 @@ class TrustReconcilerTest {
                     override suspend fun search(query: EventQuery) = if (!serving && query.kinds == listOf(TrustProviderListEvent.KIND)) emptyList() else index.search(query)
                 }
             val restarted = TrustProjection(cold, reputations)
-            runCatching { restarted.backlog.drain(WriteGate.DIRECT) }
+            val _ = runCatching { restarted.backlog.drain(WriteGate.DIRECT) }
             assertEquals(healthy, reputations.get(subject)?.influenceScores, "the cold drain left the document alone")
             assertNotNull(reputations.get(ProjectionLedger.MARKER_KEY), "and kept the marker, so the work is not lost")
 

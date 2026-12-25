@@ -128,7 +128,11 @@ object VespaRunner {
                 println("\nper-event insert() of ${extra.size} fresh events onto the loaded index ...")
                 val singleNanos =
                     measureNanoTime {
-                        runBlocking { for (e in extra) runCatching { store.insert(e) } }
+                        runBlocking {
+                            for (e in extra) {
+                                val _ = runCatching { store.insert(e) }
+                            }
+                        }
                     }
                 report("insert()", extra.size, singleNanos)
 
@@ -140,7 +144,11 @@ object VespaRunner {
                 println("per-event re-insert of the same ${extra.size} events (all duplicates) ...")
                 val dupNanos =
                     measureNanoTime {
-                        runBlocking { for (e in extra) runCatching { store.insert(e) } }
+                        runBlocking {
+                            for (e in extra) {
+                                val _ = runCatching { store.insert(e) }
+                            }
+                        }
                     }
                 report("insert() duplicates", extra.size, dupNanos)
             }
@@ -166,7 +174,7 @@ object VespaRunner {
         reps: Int,
         crossinline op: suspend (Int) -> Any?,
     ) = runBlocking {
-        repeat((reps / 10).coerceIn(1, 50)) { runCatching { op(it) } }
+        repeat((reps / 10).coerceIn(1, 50)) { val _ = runCatching { op(it) } }
         var checksum = 0L
         val lat = SampledLatencies()
         val nanos =

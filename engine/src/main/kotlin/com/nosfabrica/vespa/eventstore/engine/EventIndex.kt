@@ -159,7 +159,7 @@ interface EventIndex : AutoCloseable {
         withDTag: Boolean = false,
         onPage: suspend (List<DocRef>) -> Boolean,
     ) {
-        onPage(search(query).map { DocRef(it.id, it.createdAt, if (withDTag) it.dTag() else null) })
+        val _ = onPage(search(query).map { DocRef(it.id, it.createdAt, if (withDTag) it.dTag() else null) })
     }
 
     /**
@@ -199,7 +199,7 @@ interface EventIndex : AutoCloseable {
         query: EventQuery,
         onPage: suspend (List<List<List<String>>>) -> Boolean,
     ) {
-        onPage(search(query).map { it.tags })
+        val _ = onPage(search(query).map { it.tags })
     }
 
     /**

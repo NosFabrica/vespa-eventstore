@@ -164,11 +164,11 @@ object TransportProbe {
             call: (String) -> Int,
             payload: String,
         ): Triple<Double, Double, Double> {
-            repeat(5) { call(payload) }
+            repeat(5) { val _ = call(payload) }
             val lat = DoubleArray(reps)
             for (i in 0 until reps) {
                 val t0 = System.nanoTime()
-                call(payload)
+                val _ = call(payload)
                 lat[i] = (System.nanoTime() - t0) / 1e6
             }
             lat.sort()

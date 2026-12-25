@@ -104,7 +104,7 @@ object MixedLoadBench {
                             val chunks = feeds[wi].chunked(batch).iterator()
                             while (System.nanoTime() < deadline && chunks.hasNext()) {
                                 val c = chunks.next()
-                                runCatching { store.batchInsert(c) }
+                                val _ = runCatching { store.batchInsert(c) }
                                 written.addAndGet(c.size.toLong())
                             }
                         }

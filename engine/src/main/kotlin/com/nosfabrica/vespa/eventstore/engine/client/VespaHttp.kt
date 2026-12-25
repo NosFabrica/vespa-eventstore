@@ -405,7 +405,7 @@ internal class VespaHttp(
      */
     private suspend fun Call.await(): HttpResp =
         suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation { runCatching { cancel() } }
+            cont.invokeOnCancellation { val _ = runCatching { cancel() } }
             enqueue(
                 object : Callback {
                     override fun onFailure(

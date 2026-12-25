@@ -229,7 +229,7 @@ object QueryBench {
         crossinline op: suspend () -> Int,
     ): Long =
         runBlocking {
-            val lat = LongArray(reps) { measureNanoTime { op() } }
+            val lat = LongArray(reps) { measureNanoTime { val _ = op() } }
             lat.sort()
             lat[reps / 2]
         }

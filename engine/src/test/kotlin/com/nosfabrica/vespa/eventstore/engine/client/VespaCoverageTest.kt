@@ -407,7 +407,7 @@ class VespaCoverageTest {
         runBlocking {
             index.put(doc("1".repeat(64)))
 
-            suspend fun marked(read: suspend () -> Unit): Boolean = ServedDegraded().also { t -> withContext(t) { runCatching { read() } } }.seen
+            suspend fun marked(read: suspend () -> Unit): Boolean = ServedDegraded().also { t -> withContext(t) { val _ = runCatching { read() } } }.seen
 
             assertFalse(marked { index.search(EventQuery(limit = 10, acceptsPartial = true)) }, "a complete page")
             mock.nonIdealStateCoverage = true
