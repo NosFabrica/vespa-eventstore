@@ -75,7 +75,7 @@ class InMemoryReputationIndex : ReputationIndex {
 
     override suspend fun visitPubkeys(onPage: suspend (List<String>) -> Boolean) {
         // One snapshot page — plenty for the reference; the real client streams.
-        onPage(docs.keys.toList())
+        val _ = onPage(docs.keys.toList())
     }
 
     override fun close() {}

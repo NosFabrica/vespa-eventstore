@@ -1,5 +1,5 @@
 [versions]
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 # The library version published to Maven Central (com.nosfabrica.vespa.eventstore:*).
 app = "1.0.1"
 # vanniktech's Maven Publish plugin — the same one Quartz ships to Central with.
@@ -564,12 +564,12 @@ mavenPublish = "0.37.0"
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
 quartz = "2.35.0"
 coroutines = "1.11.0"
-serialization = "1.12.0"
+serialization = "1.13.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.
 sqlite = "2.7.1"
 # Likewise Quartz's own okhttp line (it already was, at the previous pin).
 okhttp = "5.5.1"
-ktor = "3.6.1"
+ktor = "3.6.3"
 # Vespa's official feed client: async document writes multiplexed over HTTP/2.
 vespa-feed = "8.781.11"
 # The container API the :bundle request handler compiles against (compile-only: Vespa provides it

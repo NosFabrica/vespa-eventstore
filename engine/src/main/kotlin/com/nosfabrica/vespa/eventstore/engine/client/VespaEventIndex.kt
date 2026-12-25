@@ -621,7 +621,7 @@ class VespaEventIndex(
                 return
             } catch (e: Throwable) {
                 if (++attempt > FED_COLUMN_GENERATIONS || !fallbacks.isMissingFedColumn(e.message)) throw refusalOf(e)
-                retry.forEach { runCatching { it.await() } }
+                retry.forEach { val _ = runCatching { it.await() } }
             }
         }
     }
@@ -2581,7 +2581,9 @@ class VespaEventIndex(
             // newest N a page at a time.
             if (query.limit <= minOf(idPageSize, unboundedHits)) {
                 val hits = newestExact(query, withDTag, query.limit)
-                if (hits.isNotEmpty()) onPage(hits)
+                if (hits.isNotEmpty()) {
+                    val _ = onPage(hits)
+                }
                 return
             }
             // Past one page, the cursor: it hands every tie group over whole

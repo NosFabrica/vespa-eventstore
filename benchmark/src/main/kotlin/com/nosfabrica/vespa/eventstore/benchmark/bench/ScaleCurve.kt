@@ -105,8 +105,8 @@ object ScaleCurve {
                 )
             for ((name, store) in engines) {
                 for ((shape, reps, op) in shapes) {
-                    repeat((reps / 10).coerceAtLeast(3)) { runCatching { op(store, it) } }
-                    val nanos = measureNanoTime { runBlocking { repeat(reps) { i -> runCatching { op(store, i) } } } }
+                    repeat((reps / 10).coerceAtLeast(3)) { val _ = runCatching { op(store, it) } }
+                    val nanos = measureNanoTime { runBlocking { repeat(reps) { i -> val _ = runCatching { op(store, i) } } } }
                     val qps = reps / (nanos / 1e9)
                     println(String.format("%-8s %-18s %10.1f q/s", name, shape, qps))
                     emit(size, name, shape, qps)

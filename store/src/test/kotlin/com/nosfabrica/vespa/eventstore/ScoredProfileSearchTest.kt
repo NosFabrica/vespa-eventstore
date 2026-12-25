@@ -65,7 +65,7 @@ class ScoredProfileSearchTest {
      * cached for every lensed read) is loaded, then counted from a clean slate.
      */
     private suspend fun <T> reads(block: suspend () -> T): T {
-        block()
+        val _ = block()
         ranked.clear()
         searched.clear()
         return block()

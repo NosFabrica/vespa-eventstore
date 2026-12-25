@@ -292,7 +292,9 @@ object EventStoreBenchmark {
         batch: Int,
     ) = runBlocking {
         val (perEventStore, perEventCounter) = Backends.countingVespa()
-        for (e in corpus) runCatching { perEventStore.insert(e) }
+        for (e in corpus) {
+            val _ = runCatching { perEventStore.insert(e) }
+        }
         perEventStore.close()
 
         val (bulkStore, bulkCounter) = Backends.countingVespa()
@@ -351,7 +353,11 @@ object EventStoreBenchmark {
         runBlocking { preload.chunked(1_000).forEach { single.batchInsert(it) } }
         val singleNanos =
             measureNanoTime {
-                runBlocking { for (e in probe) runCatching { single.insert(e) } }
+                runBlocking {
+                    for (e in probe) {
+                        val _ = runCatching { single.insert(e) }
+                    }
+                }
             }
         single.close()
 
@@ -414,7 +420,7 @@ object EventStoreBenchmark {
         crossinline op: suspend (Int) -> Any?,
     ) = runBlocking {
         val warm = (reps / 10).coerceIn(1, 100)
-        repeat(warm) { runCatching { op(it) } }
+        repeat(warm) { val _ = runCatching { op(it) } }
         var checksum = 0L
         val lat = SampledLatencies()
         val nanos =

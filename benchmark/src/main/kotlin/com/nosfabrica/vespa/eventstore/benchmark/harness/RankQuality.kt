@@ -138,8 +138,8 @@ object RankQuality {
     ): SampledLatencies {
         val lat = SampledLatencies()
         runBlocking {
-            repeat((reps / 10).coerceAtLeast(3)) { op() }
-            repeat(reps) { lat.record(measureNanoTime { runBlocking { op() } }) }
+            repeat((reps / 10).coerceAtLeast(3)) { val _ = op() }
+            repeat(reps) { lat.record(measureNanoTime { runBlocking { val _ = op() } }) }
         }
         return lat
     }

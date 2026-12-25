@@ -66,7 +66,7 @@ object IdLookupProbe {
         println(String.format("%4s %-8s %12s %14s %12s", "ids", "engine", "q/s", "events/query", "µs/query"))
         for (n in ns) {
             for ((name, s) in engines) {
-                repeat((reps / 10).coerceAtLeast(3)) { i -> runCatching { s.query<Event>(Filter(ids = w.idList(i, n))) } }
+                repeat((reps / 10).coerceAtLeast(3)) { i -> val _ = runCatching { s.query<Event>(Filter(ids = w.idList(i, n))) } }
                 var events = 0L
                 val nanos =
                     measureNanoTime {

@@ -179,7 +179,9 @@ internal class VespaFeed(
         }
 
     init {
-        if (eager) built.value
+        if (eager) {
+            val _ = built.value
+        }
     }
 
     private fun build(uris: List<URI>): FeedClient =
