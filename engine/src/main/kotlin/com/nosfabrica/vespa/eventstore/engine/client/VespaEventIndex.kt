@@ -77,6 +77,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -310,6 +311,8 @@ class VespaEventIndex(
      */
     recoverySettleMillis: Long = tuning.recoverySettleSecsOrEnv() * 1000L,
     recoveryClock: () -> Long = System::nanoTime,
+    /** Holds reads and writes off an engine that is not ready ([EngineGate]); null, the default, holds nothing. Last. */
+    gateSettings: EngineGateSettings? = null,
 ) : EventIndex {
     private val recovery = RecoverySettle(recoverySettleMillis * 1_000_000L, recoveryClock)
 
@@ -352,7 +355,16 @@ class VespaEventIndex(
     /** The clusters a visit walks; `[null]` on the bundled single cluster. */
     private val clusters: List<String?> = authorClusters.visitClusters
 
-    private val visits = VespaVisits(http, ::documentEndpoint, visitSlices, visitConcurrency, visitStreaming, clusters, authorClusters::verify)
+    /** The gate's own transport: every stream of [http] may be held by queries a dying node never answers. */
+    private val gateHttp: VespaHttp? = gateSettings?.let { VespaHttp() }
+
+    /** Null unless this index was opened with one. */
+    val gate: EngineGate? = gateSettings?.let { EngineGate(it, ::probeEngine, resources::usage, recovery) }
+
+    private val visits =
+        VespaVisits(http, ::documentEndpoint, visitSlices, visitConcurrency, visitStreaming, clusters, authorClusters::verify) {
+            gate?.admitRead(whole = true, waits = true)
+        }
 
     private val fallbacks = SchemaFallbacks()
 
@@ -460,6 +472,27 @@ class VespaEventIndex(
 
     // ---- get / put / remove -------------------------------------------------
 
+    init {
+        gate?.start()
+    }
+
+    /** The gate's question, over the serving clusters; asked once, since the gate asks again by itself. */
+    private suspend fun probeEngine(): SearchRoot {
+        val scoped = authorClusters.clustersFor(authors = null)?.let { scopedYql(EngineGate.PROBE_YQL, it) }
+        val body =
+            buildJsonObject {
+                put("yql", scoped?.first ?: EngineGate.PROBE_YQL)
+                scoped?.let { put("model.restrict", it.second) }
+                put("hits", 0)
+                put("timeout", EngineGate.PROBE_TIMEOUT)
+            }
+        val resp = gateHttp!!.postJsonOnce("${queryEndpoint()}/search/", body.toString())
+        // A 503 or 504 can carry the coverage block too, and that is the answer. Without one it is a container
+        // shedding load, which says nothing of the content nodes.
+        check(resp.statusCode() < 400 || "\"coverage\"" in resp.body()) { "vespa probe ${resp.statusCode()}: ${resp.body().take(200)}" }
+        return resp.decodeSearch().root
+    }
+
     override suspend fun get(id: String): EventDoc? {
         // A stored event's id is 64 hex, so anything else is absent, and it
         // never reaches a url: kind-5 targets arrive here having passed only
@@ -468,6 +501,7 @@ class VespaEventIndex(
         // Address-keyed replaceables aren't at the id docid; resolve by the id
         // attribute instead (finds regular AND replaceable).
         if (addressKeyed) return searchById(id)
+        gate?.admitRead(whole = false)
         val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
@@ -493,6 +527,7 @@ class VespaEventIndex(
      */
     private suspend fun stored(id: String): Boolean {
         if (!Hex.isHexKey(id)) return false
+        gate?.admitRead(whole = false)
         val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}?fieldSet=$EVENT_DOCTYPE:id")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return false
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
@@ -523,6 +558,7 @@ class VespaEventIndex(
 
     /** One id's [removalStub] off the document API, or null when it is not stored. */
     private suspend fun stub(id: String): EventDoc? {
+        gate?.admitRead(whole = false)
         val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}?fieldSet=$STUB_FIELDS")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
@@ -3787,6 +3823,8 @@ class VespaEventIndex(
         // Author sharding: the clusters this read may touch ([requestBody]), checked against the
         // deployment before the first read that relies on them. Null on one cluster.
         val scoped = authorClusters.clustersFor(vq.authorFilter)
+        // A strict read over some clusters may be whole while another cluster's node is down.
+        gate?.admitRead(whole = !vq.acceptsPartial && scoped == null)
         if (scoped != null) authorClusters.verify()
         if (form != null) {
             // Only on one content cluster: the chain inherits `content`'s, so it reads that cluster alone.
@@ -4358,6 +4396,8 @@ class VespaEventIndex(
      */
     override fun close() {
         hintScope.cancel()
+        gate?.close()
+        gateHttp?.close()
         try {
             feed.close()
         } finally {

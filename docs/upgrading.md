@@ -4,6 +4,31 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A store can hold its work off a cluster that is reloading (2026-12)
+
+`VespaEventStore.open(gate = StoreGateSettings(...))`, off by default. A content node that dies of an
+OOM replays its transaction log for many minutes, and until now everything kept asking: every REQ,
+every insert's probes, every background walk. An opened gate asks one id lookup that matches
+nothing (every 5 s, every 2 s while held) and holds work by the coverage of its answer:
+
+- **Strict reads, walks and writes** until the whole corpus is searchable, and through the
+  `VESPA_RECOVERY_SETTLE_SECS` window after a node rejoins (so a hold ends about two minutes after
+  the node is back). A process that starts on a healthy cluster is held only until its first answer.
+- **Every read** under `readFloor` percent of the corpus (50).
+- **Inserts** while a node's memory is at `memoryHold` (0.90, below Vespa's own feed block) until
+  every node is under `memoryResume` (0.88), and while the engine reports its feed blocked. Deletes
+  go through, since they free space.
+
+A held write throws what a blocked feed throws (`isStoreRefusingWrites()`); a held read throws a
+`PartialAnswer` that `isStoreNotReady()` names, and sends nothing. Drains, reconciles, sweeps and
+document walks wait instead, unless they hold a writer lock; `readsWait = true` makes every read wait,
+for a process with no clients. `store.gate` is the state, `telemetry().gate` carries it, and
+`awaitCorpus()` waits for a whole corpus.
+
+What it does not do: Vespa's own replay costs what it costs, a write already started runs to its
+end, and a hole shorter than the probe interval is not seen. A probe that times out changes nothing,
+so a slow but whole cluster is not held.
+
 ## A dying node no longer closes client reads; a rejoining one no longer counts short (2026-12)
 
 Measured on a two-node Vespa 8.763.13 by stopping and killing one content node.

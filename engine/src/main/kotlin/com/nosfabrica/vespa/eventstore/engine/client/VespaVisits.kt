@@ -70,6 +70,8 @@ internal class VespaVisits(
     private val clusters: List<String?> = listOf(null),
     /** Run before every walk: the check that [clusters] are the deployment's ([AuthorClusters.verify]). */
     private val verify: suspend () -> Unit = {},
+    /** Run before every request, so a walk pauses while the engine is held off ([EngineGate]). */
+    private val admit: suspend () -> Unit = {},
 ) {
     init {
         require(clusters.isNotEmpty()) { "a visit covers at least one cluster" }
@@ -87,6 +89,7 @@ internal class VespaVisits(
         fieldSet: String,
         onDocuments: suspend (List<VisitedDoc>) -> Boolean,
     ) {
+        admit()
         verify()
         // Every cluster AT ONCE, into the one serial consumer: under author sharding the clusters
         // are separate nodes, and walking them one after another made a full walk K times its
@@ -154,6 +157,7 @@ internal class VespaVisits(
         maxDocs: Int,
     ): DocsPage {
         if (clusters.size == 1) return clusterDocsPage(clusters[0], selection, resumeFrom, maxDocs)
+        admit()
         verify()
         // Several clusters: the token is `<cluster count>/<cluster index>:<that cluster's token>`
         // ([ClusterToken]), and a cluster walked to its end hands over to the next one within the
@@ -213,6 +217,7 @@ internal class VespaVisits(
             visitUrl(endpoint(), selection, "[document]", cluster) +
                 "&wantedDocumentCount=${maxDocs.coerceIn(1, VISIT_PAGE)}" +
                 "&concurrency=$bucketConcurrency"
+        admit()
         val resp = http.getVisit(resumeFrom?.let { "$base&continuation=$it" } ?: base)
         require(resp.statusCode() < 400) { "vespa visit ${resp.statusCode()}: ${resp.body().take(300)}" }
         val env = resp.decode(VESPA_JSON, DocVisitEnvelope.serializer())
@@ -236,6 +241,7 @@ internal class VespaVisits(
                 "&concurrency=$bucketConcurrency"
         var continuation: String? = null
         while (true) {
+            admit()
             val resp = http.getVisit(continuation?.let { "$base&continuation=$it" } ?: base)
             require(resp.statusCode() < 400) { "vespa visit ${resp.statusCode()}: ${resp.body().take(300)}" }
             val env = resp.decode(VESPA_JSON, PagedVisitEnvelope.serializer())
@@ -297,6 +303,7 @@ internal class VespaVisits(
         while (true) {
             val url = token?.let { "$base&continuation=$it" } ?: base
             uncertified.clear()
+            admit()
             var thrown: IOException? = null
             val end =
                 try {

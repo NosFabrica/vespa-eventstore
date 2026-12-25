@@ -238,6 +238,8 @@ class NostrSemanticsStore(
      * request reached the server it names. LAST, so no positional argument shifts.
      */
     val relayAliases: Set<NormalizedRelayUrl> = emptySet(),
+    /** Asked before every write; throws while the engine is not ready for it. Told whether the write only frees space. Last. */
+    private val admitWrite: (freesSpace: Boolean) -> Unit = {},
 ) : LensedEventStore {
     init {
         require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
@@ -246,12 +248,16 @@ class NostrSemanticsStore(
     }
 
     /**
-     * Refuses [operation] on a [readOnly] store, before it takes a lock or reads anything: the
+     * Refuses [operation] on a [readOnly] store or an engine not ready for it, before it takes a lock or reads anything: the
      * per-event admission path turns some failures into `Failed` outcomes, and a reader's batch
      * must not come back as a column of quiet failures.
      */
-    private fun checkWritable(operation: String) {
+    private fun checkWritable(
+        operation: String,
+        freesSpace: Boolean = false,
+    ) {
         if (readOnly) readOnlyRefusal(operation)
+        admitWrite(freesSpace)
     }
 
     /** The two writer mutexes and their wait/hold accounting — see [WriteLocks]. */
@@ -1434,7 +1440,7 @@ class NostrSemanticsStore(
      * the gate split exists to keep clear.
      */
     override suspend fun delete(filters: List<Filter>) {
-        checkWritable("delete")
+        checkWritable("delete", freesSpace = true)
         withActivity(Activity.Delete) { deleteUnder(filters) }
     }
 
@@ -1581,7 +1587,7 @@ class NostrSemanticsStore(
      * stored.
      */
     override suspend fun deleteExpiredEvents() {
-        checkWritable("deleteExpiredEvents")
+        checkWritable("deleteExpiredEvents", freesSpace = true)
         withActivity(Activity.Delete) {
             // expiresBefore is strict (<): +1 makes "expires exactly now" due, per NIP-40.
             // NOT `complete`. The walk refuses a degraded page anyway (the cursor's
@@ -1618,7 +1624,7 @@ class NostrSemanticsStore(
         pubkey: String,
         onErasing: suspend (List<ErasedEvent>) -> Unit,
     ): Long {
-        checkWritable("eraseAuthor")
+        checkWritable("eraseAuthor", freesSpace = true)
         require(Hex.isHexKey(pubkey)) { "eraseAuthor takes a hex pubkey, not '$pubkey'" }
         return withActivity(Activity.Delete) {
             var erased = 0L

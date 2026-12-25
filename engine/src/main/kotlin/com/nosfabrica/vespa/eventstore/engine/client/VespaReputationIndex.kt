@@ -55,6 +55,8 @@ class VespaReputationIndex(
     tuning: ClientTuning = ClientTuning(),
     /** Updates per request through the bundled batch handler, as [VespaEventIndex]'s `feedBatch`; 0 or 1 sends each alone. */
     feedBatch: Int = tuning.feedBatchOrEnv(),
+    /** The event index's gate, which answers for the engine both live in. Last. */
+    private val gate: EngineGate? = null,
 ) : ReputationIndex {
     private val documentApi = EndpointRotation(endpoints, baseUrl)
 
@@ -87,6 +89,7 @@ class VespaReputationIndex(
         // Not hex-checked: the store keeps non-hex marker documents here. The
         // segment allow-list is what keeps a key inside its docid.
         val segment = docIdSegment(pubkey) ?: return null
+        gate?.admitRead(whole = false)
         val resp = http.get("${documentApi.next()}/document/v1/$NAMESPACE/$DOCTYPE/docid/$segment")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
         require(resp.statusCode() < 400) { "vespa reputation get ${resp.statusCode()}: ${resp.body().take(300)}" }
@@ -277,6 +280,7 @@ class VespaReputationIndex(
      * page returns partial + continuation instead of dying.
      */
     override suspend fun visitPubkeys(onPage: suspend (List<String>) -> Boolean) {
+        gate?.admitRead(whole = true, waits = true)
         authorClusters.verify()
         for (cluster in clusters) if (!visitPubkeys(cluster, onPage)) return
     }
@@ -296,6 +300,7 @@ class VespaReputationIndex(
                 clusterParam(cluster)
         var continuation: String? = null
         while (true) {
+            gate?.admitRead(whole = true, waits = true)
             val resp = http.getVisit(continuation?.let { "$base&continuation=$it" } ?: base)
             require(resp.statusCode() < 400) { "vespa reputation visit ${resp.statusCode()}: ${resp.body().take(300)}" }
             val env = resp.decode(Json, JsonObject.serializer())
@@ -313,6 +318,7 @@ class VespaReputationIndex(
     }
 
     override suspend fun visitDocs(onPage: suspend (List<ReputationDoc>) -> Boolean) {
+        gate?.admitRead(whole = true, waits = true)
         authorClusters.verify()
         for (cluster in clusters) if (!visitDocs(cluster, onPage)) return
     }
@@ -331,6 +337,7 @@ class VespaReputationIndex(
                 clusterParam(cluster)
         var continuation: String? = null
         while (true) {
+            gate?.admitRead(whole = true, waits = true)
             val resp = http.getVisit(continuation?.let { "$base&continuation=$it" } ?: base)
             require(resp.statusCode() < 400) { "vespa reputation visit ${resp.statusCode()}: ${resp.body().take(300)}" }
             val env = resp.decode(Json, JsonObject.serializer())
