@@ -106,13 +106,13 @@ class VespaReputationIndex(
     private fun removeOp(pubkey: String) = feed.client.remove(DocumentId.of(NAMESPACE, DOCTYPE, pubkey), feedParams())
 
     override suspend fun put(reputation: ReputationDoc) {
-        feed.enqueue { putOp(reputation) }.await()
+        feed.send { putOp(reputation) }.await()
     }
 
     /** All puts stay in flight together — the feed client multiplexes them over HTTP/2. */
     override suspend fun putAll(reputations: List<ReputationDoc>) {
         // Chunked for the enqueue-time deadline, as VespaEventIndex.putAll is.
-        reputations.chunked(VespaEventIndex.FEED_CHUNK).forEach { chunk -> feed.enqueueAll(chunk, ::putOp).forEach { it.await() } }
+        reputations.chunked(VespaEventIndex.FEED_CHUNK).forEach { chunk -> feed.sendAll(chunk, ::putOp).forEach { it.await() } }
     }
 
     /**
@@ -184,9 +184,10 @@ class VespaReputationIndex(
 
     private suspend fun updateCellsChunk(updates: List<CellUpdate>) {
         feed
-            .enqueueAll(updates) { u -> u.creates to feed.client.update(DocumentId.of(NAMESPACE, DOCTYPE, u.subject), u.body, feedParams().createIfNonExistent(u.creates)) }
-            .forEach { (creates, op) ->
-                if (creates) op.await() else runCatching { op.await() }.onFailure { if (!it.isAbsentDocumentFailure()) throw it }
+            .sendAll(updates) { u -> feed.client.update(DocumentId.of(NAMESPACE, DOCTYPE, u.subject), u.body, feedParams().createIfNonExistent(u.creates)) }
+            .zip(updates)
+            .forEach { (op, u) ->
+                if (u.creates) op.await() else runCatching { op.await() }.onFailure { if (!it.isAbsentDocumentFailure()) throw it }
             }
     }
 
@@ -264,13 +265,13 @@ class VespaReputationIndex(
     }
 
     override suspend fun remove(pubkey: String) {
-        feed.enqueue { removeOp(pubkey) }.await()
+        feed.send { removeOp(pubkey) }.await()
     }
 
     /** All removes in flight together over HTTP/2, like [putAll]. */
     override suspend fun removeAll(pubkeys: List<String>) {
         pubkeys.chunked(VespaEventIndex.FEED_CHUNK).forEach { chunk ->
-            feed.enqueueAll(chunk, ::removeOp).forEach { it.await() }
+            feed.sendAll(chunk, ::removeOp).forEach { it.await() }
         }
     }
 

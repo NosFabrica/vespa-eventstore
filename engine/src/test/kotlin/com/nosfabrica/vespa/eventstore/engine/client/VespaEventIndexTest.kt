@@ -37,6 +37,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -4280,6 +4281,26 @@ class VespaEventIndexTest {
         }
 
     /**
+     * The scan's rows, one tag list per document: a document lost or delivered twice shows in the
+     * count. `visitIds` is served by the index and streams nothing, so it cannot test the stream.
+     */
+    private suspend fun streamedRows(from: VespaEventIndex): List<String> {
+        val rows = ArrayList<String>()
+        from.visitTags(EventQuery(kinds = listOf(30382))) { page ->
+            rows += page.map { it.toString() }
+            true
+        }
+        return rows.sorted()
+    }
+
+    /** [count] documents that each carry a tag of their own; returns the rows [streamedRows] owes. */
+    private fun seedRows(count: Int): List<String> {
+        val docs = (1..count).map { n -> doc(kind = 30382).copy(tags = listOf(listOf("t", "row$n"))) }
+        seed(*docs.toTypedArray())
+        return docs.map { it.tags.toString() }.sorted()
+    }
+
+    /**
      * A broken streamed visit must resume from the last per-bucket continuation
      * token and still deliver EXACTLY the match set: the cut bucket re-streams
      * in full on resume, so its pre-cut (uncertified) docs must not have been
@@ -4288,20 +4309,31 @@ class VespaEventIndexTest {
     @Test
     fun `streamed visit resumes a broken stream exactly once`() =
         runBlocking {
-            seed(*(1..23).map { doc(kind = 30382) }.toTypedArray())
+            val owed = seedRows(23)
             // One slice so the one-shot cut deterministically hits the walk.
-            val single = VespaEventIndex(mock.url, visitSlices = 1)
-            try {
+            VespaEventIndex(mock.url, visitSlices = 1).use { single ->
                 mock.cutStreamedVisitAfterDocs = 12 // mid-bucket (buckets of 5), after two certified tokens
-                val got = ArrayList<DocRef>()
-                single.visitIds(EventQuery(kinds = listOf(30382))) {
-                    got += it
-                    true
+                assertEquals(owed, streamedRows(single), "resume must lose nothing and deliver nothing twice")
+                assertEquals(0, mock.cutStreamedVisitAfterDocs, "the stream was cut")
+            }
+        }
+
+    /** A resume shed as a 200 with no body is overload, as a 503 is: it is asked again, not taken for a server without streams. */
+    @Test
+    fun `streamed visit resumes past an empty 200`() =
+        runBlocking {
+            val owed = seedRows(23)
+            VespaEventIndex(mock.url, visitSlices = 1).use { single ->
+                mock.cutStreamedVisitAfterDocs = 12
+                val visits = AtomicInteger()
+                mock.answerWhere = { _, _, query ->
+                    // While the cut stream is being served, so the resume after it is the one shed.
+                    if ("stream=true" in query.orEmpty() && visits.incrementAndGet() == 1) mock.emptyAnswers = 1
+                    null
                 }
-                val expected = reference.search(EventQuery(kinds = listOf(30382))).map { DocRef(it.id, it.createdAt) }
-                assertEquals(expected.sortedBy { it.id }, got.sortedBy { it.id }, "resume must lose nothing and deliver nothing twice")
-            } finally {
-                single.close()
+                assertEquals(owed, streamedRows(single))
+                assertEquals(0, mock.emptyAnswers, "the resume was shed")
+                assertEquals(2, visits.get(), "the cut stream and the resume that was served")
             }
         }
 
@@ -4309,19 +4341,9 @@ class VespaEventIndexTest {
     @Test
     fun `streamed visit falls back to paging when the server ignores streaming`() =
         runBlocking {
-            seed(*(1..30).map { doc(kind = 30382) }.toTypedArray())
+            val owed = seedRows(30)
             mock.ignoreStreamedVisits = true
-            try {
-                val got = ArrayList<DocRef>()
-                index.visitIds(EventQuery(kinds = listOf(30382))) {
-                    got += it
-                    true
-                }
-                val expected = reference.search(EventQuery(kinds = listOf(30382))).map { DocRef(it.id, it.createdAt) }
-                assertEquals(expected.sortedBy { it.id }, got.sortedBy { it.id })
-            } finally {
-                mock.ignoreStreamedVisits = false
-            }
+            assertEquals(owed, streamedRows(index), "the paged fallback must deliver the complete set")
         }
 
     /** VESPA_VISIT_STREAM=0 (visitStreaming=false) walks the paged path directly and is still complete. */

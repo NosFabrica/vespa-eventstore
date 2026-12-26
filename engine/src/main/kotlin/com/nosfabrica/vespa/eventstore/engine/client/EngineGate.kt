@@ -127,6 +127,8 @@ class EngineGate internal constructor(
     private class Seen(
         val reachable: Int,
         val nodes: Int,
+        /** Vespa called the answer whole, but a node is gone from it ([RecoverySettle.lost]). */
+        val lost: Boolean = false,
     )
 
     private val states =
@@ -170,10 +172,11 @@ class EngineGate internal constructor(
         repeat(endpoints) { i ->
             val at = (endpoint + i) % endpoints
             try {
+                val askedAt = recovery.now()
                 val root = withTimeoutOrNull(PROBE_DEADLINE_MILLIS) { probe(at) }
                 if (root != null) {
                     endpoint = at
-                    lastUsable = answered(root, counted)
+                    lastUsable = answered(root, counted, askedAt)
                     return lastUsable
                 }
                 failure = PROBE_TIMED_OUT
@@ -258,8 +261,9 @@ class EngineGate internal constructor(
     private fun answered(
         root: SearchRoot,
         counted: Boolean,
+        askedAt: Long,
     ): Boolean {
-        recovery.observe(root.coverage, root.errors)
+        recovery.observe(root.coverage, root.errors, askedAt = askedAt)
         val coverage = root.coverage
         val lost = root.errors.any { it.backendCommunication }
         val timedOut = coverage.setFlags.any { it in RecoverySettle.TIMEOUTS }
@@ -284,7 +288,7 @@ class EngineGate internal constructor(
                 }
 
                 else -> {
-                    seen = Seen(100, coverage.nodes)
+                    seen = Seen(100, coverage.nodes, recovery.lost(coverage))
                     mostNodes = maxOf(mostNodes, coverage.nodes)
                     lastFailure = null
                 }
@@ -325,6 +329,7 @@ class EngineGate internal constructor(
             seen.nodes == 0 -> Hold(Reason.UNREACHABLE, "no content node is answering" + lastFailure?.let { " ($it)" }.orEmpty(), since)
             unanswered >= UNANSWERED_LIMIT -> Hold(Reason.UNANSWERED, "$unanswered probes in a row had no usable answer" + lastFailure?.let { " ($it)" }.orEmpty(), since)
             seen.reachable < 100 -> Hold(Reason.NODES_MISSING, missingDetail(seen), since)
+            seen.lost -> Hold(Reason.NODES_MISSING, "${seen.nodes} of $mostNodes content node(s) answering; Vespa has not reported the others down yet", since)
             recovery.settling() -> Hold(Reason.SETTLING, "a content node came back moments ago and its documents may not all be searchable yet", since)
             awaitingMemory -> Hold(Reason.STARTING, "the content nodes' memory has not been read yet", since)
             else -> null

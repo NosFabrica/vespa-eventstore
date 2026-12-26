@@ -26,11 +26,14 @@ import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.ingest.Rejections
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.metadata.MetadataEvent
+import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.normalizeRelayUrl
 import com.vitorpamplona.quartz.nip01Core.store.IEventStore
+import com.vitorpamplona.quartz.utils.EventFactory
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -242,6 +245,29 @@ class VespaTextTest {
             val thrown = runCatching { store.insert(e) }.exceptionOrNull()
             assertTrue(thrown is RejectedException, "expected a semantic rejection, got $thrown")
             assertEquals(Rejections.UNSTORABLE_TEXT, thrown.message)
+            store.close()
+        }
+
+    @Test
+    fun `the lowest long and int are refused, their neighbours stored`() =
+        runBlocking {
+            val store = store()
+
+            fun at(
+                createdAt: Long,
+                kind: Int,
+                vararg tags: Array<String>,
+            ) = EventFactory.create<Event>(id(), alice, createdAt, kind, arrayOf(*tags), "", "")
+            val kept = at(Long.MIN_VALUE + 1, Int.MIN_VALUE + 1)
+            val vanish = at(Long.MIN_VALUE, 62, arrayOf("relay", relayUrl.url))
+            val refused = IEventStore.InsertOutcome.Rejected(Rejections.UNSTORABLE_NUMBER)
+            assertEquals(
+                listOf(IEventStore.InsertOutcome.Accepted, refused, refused),
+                store.batchInsert(listOf(kept, at(Long.MIN_VALUE, 1), at(1L, Int.MIN_VALUE))),
+            )
+            // Accepted, this one erased its whole author: "everything before it" wrapped to the far future.
+            assertEquals(Rejections.UNSTORABLE_NUMBER, assertFailsWith<RejectedException> { store.insert(vanish) }.message)
+            assertEquals(listOf(kept.id), store.query<Event>(Filter(authors = listOf(alice))).map { it.id })
             store.close()
         }
 

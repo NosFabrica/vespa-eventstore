@@ -22,7 +22,22 @@
      here and run ./gradlew :benchmark:shardPackage over it.                   -->
 <services version="1.0">
 
-  <!-- Config servers are declared in your deployment tooling (3 for HA). -->
+  <!-- KEEP some <admin>: Vespa refuses a package over more than one host without
+       it. The config servers it names are the hosts VESPA_CONFIGSERVERS lists;
+       use 3 of them and 3 cluster controllers for HA. The cluster controllers
+       decide which content nodes are up, so with one, losing its host freezes that. -->
+  <admin version="2.0">
+    <configservers>
+      <configserver hostalias="config-0" />
+    </configservers>
+    <adminserver hostalias="config-0" />
+    <cluster-controllers>
+      <cluster-controller hostalias="config-0" />
+    </cluster-controllers>
+    <slobroks>
+      <slobrok hostalias="config-0" />
+    </slobroks>
+  </admin>
 
   <!-- TWO container clusters, one per role (docs/scaling.md, "Feed and query
        containers"). Neither holds data, so they scale and fail independently:
@@ -126,6 +141,12 @@
           <maxtlssize>4294967296</maxtlssize>
         </memory>
       </flush>
+      <!-- KEEP: while Vespa compacts its lid space, queries silently miss the documents
+           being moved, and writes decided from them are wrong for good (see the bundled
+           services.xml comment). 1.0 = never while there is a document to move. -->
+      <lidspacecompaction>
+        <allowedlidbloatfactor>1.0</allowedlidbloatfactor>
+      </lidspacecompaction>
     </config>
   </content>
 

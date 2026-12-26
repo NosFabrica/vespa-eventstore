@@ -20,8 +20,10 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import com.nosfabrica.vespa.eventstore.engine.EngineDeadline
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.time.Duration
@@ -30,10 +32,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * A response body that stops mid-stream on a LIVE connection must end in an
- * IOException, while the wait for an answer stays unbounded.
+ * IOException, while the wait for an answer is not held to that short deadline
+ * (it has its own, far longer: [VespaHttp.ANSWER_WAIT], LostRequestTest).
  *
  * Unlike [VespaReadFailureTest]'s abort, nothing fails here: the mock sends
  * headers and part of a gzipped body, then holds the stream open, and the
@@ -81,10 +87,24 @@ class VespaHttpBodyStallTest {
     fun `the wait for an answer is not bounded by the body deadline`(): Unit =
         runBlocking {
             // An engine still matching sends no headers at all: three body windows of nothing.
+            // It looks just like a lost request, so only the minutes-long ANSWER_WAIT may end it.
             mock.delayAnswersMs = 3_000
 
             val resp = withTimeout(20_000) { http.get(docUrl) }
 
             assertTrue(resp.statusCode() in 200..499, "a slow answer must still be read, got ${resp.statusCode()}")
+        }
+
+    @Test
+    fun `a read under a deadline fails when the engine never answers it`(): Unit =
+        runBlocking {
+            mock.delayAnswersMs = 8_000
+            val bounded = VespaHttp(deadlineGrace = 200.milliseconds)
+
+            val started = TimeSource.Monotonic.markNow()
+            val failure = withContext(EngineDeadline(300.milliseconds)) { runCatching { bounded.get(docUrl) }.exceptionOrNull() }
+
+            assertTrue(failure is IOException, "expected a transport failure, got $failure")
+            assertTrue(started.elapsedNow() < 5.seconds, "given up on past its deadline and asked once, took ${started.elapsedNow()}")
         }
 }

@@ -25,6 +25,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.test.Test
@@ -161,6 +162,38 @@ class VespaAppTest {
                 ?.textContent,
             "feed concurrency is a measured value, not something a rewrite may touch",
         )
+    }
+
+    /**
+     * Compaction makes searches miss live documents without a word (services.xml), and nothing
+     * that fails would say this was dropped. LidSpaceCompactionIT proves what it does.
+     */
+    @Test
+    fun `no package lets Vespa compact its lid space while documents remain`() {
+        val packages =
+            mapOf(
+                "shipped" to entry("services.xml"),
+                "access log off" to entry("services.xml", VespaApp.zipBytes("disabled")),
+                "multi-node example" to File("../docs/services-multinode-example.xml").readText(),
+            )
+        for ((name, xml) in packages) {
+            val factor =
+                parse(xml)
+                    .child("lidspacecompaction")
+                    ?.child("allowedlidbloatfactor")
+                    ?.textContent
+                    ?.trim()
+                    ?.toDouble()
+            assertEquals(1.0, factor, "$name: proton's default of 0.01 compacts under live reads")
+        }
+    }
+
+    /** Vespa refuses a package over more than one host with no `<admin>`: the example shipped without one and could not deploy. */
+    @Test
+    fun `the multi-node example names its admin hosts`() {
+        val admin = parse(File("../docs/services-multinode-example.xml").readText()).getElementsByTagName("admin")
+        assertEquals(1, admin.length)
+        assertTrue((admin.item(0) as Element).getElementsByTagName("configserver").length > 0)
     }
 
     /**

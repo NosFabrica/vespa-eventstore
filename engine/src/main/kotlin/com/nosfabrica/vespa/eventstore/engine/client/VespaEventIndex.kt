@@ -96,6 +96,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.ceil
+import kotlin.time.toJavaDuration
+import kotlin.time.toKotlinDuration
 
 /**
  * The real [EventIndex]: Vespa over HTTP. Writes go through Vespa's official
@@ -313,6 +315,10 @@ class VespaEventIndex(
     recoveryClock: () -> Long = System::nanoTime,
     /** Holds reads and writes off an engine that is not ready ([EngineGate]); null, the default, holds nothing. Last. */
     gateSettings: EngineGateSettings? = null,
+    /** How long a request waits for the engine's answer before it counts as lost ([VespaHttp.ANSWER_WAIT]). Last. */
+    answerWait: Duration = VespaHttp.ANSWER_WAIT.toJavaDuration(),
+    /** [answerWait] under a writer lock ([VespaHttp.LOCKED_ANSWER_WAIT]). Last, beside it. */
+    lockedAnswerWait: Duration = VespaHttp.LOCKED_ANSWER_WAIT.toJavaDuration(),
 ) : EventIndex {
     private val recovery = RecoverySettle(recoverySettleMillis * 1_000_000L, recoveryClock)
 
@@ -339,7 +345,7 @@ class VespaEventIndex(
 
     private val feed = VespaFeed(documentApi.urls, eager = eagerFeed, tuning = tuning)
 
-    private val http = VespaHttp()
+    private val http = VespaHttp(answerWait = answerWait.toKotlinDuration(), lockedAnswerWait = lockedAnswerWait.toKotlinDuration())
 
     /**
      * The headroom probe, on the endpoint this client already uses:
@@ -612,8 +618,8 @@ class VespaEventIndex(
     private fun feedsEdge(): Boolean = bodyEdgeFeed && fallbacks.bodyEdgeAvailable
 
     /**
-     * The write-side twin of [SchemaFallbacks.withNearFallback]: await [ops],
-     * and if the engine refused a document for naming a near column it does not
+     * The write-side twin of [SchemaFallbacks.withNearFallback]: read the answers of
+     * [ops] (all in by now, [VespaFeed.sendAll]), and if the engine refused a document for naming a near column it does not
      * have, drop those columns and feed again.
      *
      * Without this net, upgrading the library against an already-serving cluster
@@ -641,9 +647,6 @@ class VespaEventIndex(
             try {
                 op.await()
             } catch (e: Throwable) {
-                // Await the rest before reacting: they are already in flight,
-                // and leaving futures unawaited would surface later as
-                // unhandled completions on an unrelated call.
                 if (!fallbacks.isMissingFedColumn(e.message)) throw refusalOf(e)
                 refused = e
             }
@@ -654,13 +657,12 @@ class VespaEventIndex(
         // one flag for good.
         var attempt = 0
         while (true) {
-            val retry = feed.enqueueAll(docs) { putOp(it, params) }
+            val retry = feed.sendAll(docs) { putOp(it, params) }
             try {
                 retry.forEach { it.await() }
                 return
             } catch (e: Throwable) {
                 if (++attempt > FED_COLUMN_GENERATIONS || !fallbacks.isMissingFedColumn(e.message)) throw refusalOf(e)
-                retry.forEach { val _ = runCatching { it.await() } }
             }
         }
     }
@@ -669,7 +671,7 @@ class VespaEventIndex(
 
     override suspend fun put(doc: EventDoc) {
         if (putDirect(doc)) return
-        awaitPuts(listOf(doc), listOf(feed.enqueue { putOp(doc) }))
+        awaitPuts(listOf(doc), listOf(feed.send { putOp(doc) }))
     }
 
     /**
@@ -684,7 +686,8 @@ class VespaEventIndex(
      * running ([batchWrites]) and no other direct put is in flight: nothing pending can be
      * overtaken. A write issued after it is behind it, since [put] returns only once it is
      * stored. A 507 is a feed block and throws [EngineRefusesWrites] at once; anything else but
-     * a 2xx — a refused column, pushback, a transport failure — goes the feed client's way
+     * a 2xx with a body — a refused column, pushback, a transport failure, and the bodiless 200
+     * an overloaded container can shed a request with ([VespaHttp]) — goes the feed client's way
      * instead, which owns the retries and the schema-fallback net. A transport failure after the
      * request left may still have been applied, so the feed client then puts the same document
      * again: the same as its own retry of a put on a reset connection, and harmless, since a put
@@ -720,7 +723,7 @@ class VespaEventIndex(
                         null
                     }
                 }
-            val stored = resp != null && resp.statusCode() in 200..299
+            val stored = resp != null && resp.statusCode() in 200..299 && !resp.isEmpty()
             if (stored) directPutsSent.incrementAndGet()
             // The engine has answered (or the bound passed): a cancelled caller stops here, with
             // nothing of this put left in flight.
@@ -766,7 +769,7 @@ class VespaEventIndex(
      * still threw. What the client keeps in flight is its throttler's window
      * (`targetInflight`), not `connections x streams`: see [FEED_CHUNK]. Past
      * that window an enqueue WAITS for a slot, on the enqueuing thread, which
-     * is why every operation here is handed over through [VespaFeed.enqueueAll].
+     * is why every operation here is handed over through [VespaFeed.sendAll].
      */
     override suspend fun putAll(docs: List<EventDoc>) {
         // Batched first when it is on: whatever it does not confirm stored goes the feed client's
@@ -792,7 +795,7 @@ class VespaEventIndex(
         val handedBack = batchFeed?.available == true
         rest.chunked(FEED_CHUNK).forEach { chunk ->
             val params = if (handedBack) fallbackParams(chunk.size) else feedParams()
-            awaitPuts(chunk, feed.enqueueAll(chunk) { putOp(it, params) }, params)
+            awaitPuts(chunk, feed.sendAll(chunk) { putOp(it, params) }, params)
         }
     }
 
@@ -820,7 +823,7 @@ class VespaEventIndex(
         // own operation (the test-and-set condition), so it carries its own.
         suspend fun attempt(): Result =
             feed
-                .enqueue {
+                .send {
                     feed.client.put(
                         DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, address),
                         doc.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable),
@@ -898,9 +901,9 @@ class VespaEventIndex(
             var refusals = 0
             while (pending.isNotEmpty()) {
                 val params = if (handedBack) fallbackParams(pending.size) else feedParams()
-                // Handed over through enqueueAll like every feed operation: past the client's
+                // Handed over through sendAll like every feed operation: past the client's
                 // throttle window a hand-over sleeps on its thread, which was the caller's here.
-                val ops = feed.enqueueAll(pending) { ifStoredOp(it, params) }
+                val ops = feed.sendAll(pending) { ifStoredOp(it, params) }
                 val refused = ArrayList<EventDoc>()
                 var failure: Throwable? = null
                 // Every op is awaited before anything is thrown: they are in
@@ -943,7 +946,7 @@ class VespaEventIndex(
         // Under address-keying the doc may live at an address docid, so resolve
         // it before removing.
         val docId = if (addressKeyed) get(id)?.let { docIdOf(it) } ?: id else id
-        feed.enqueue { removeOp(docId) }.await()
+        feed.send { removeOp(docId) }.await()
     }
 
     /** All removes in flight together over HTTP/2, like [putAll]. */
@@ -964,13 +967,13 @@ class VespaEventIndex(
             if (docs.isNotEmpty()) removeDocs(docs)
             return
         }
-        ids.chunked(FEED_CHUNK).forEach { chunk -> feed.enqueueAll(chunk, ::removeOp).forEach { it.await() } }
+        ids.chunked(FEED_CHUNK).forEach { chunk -> feed.sendAll(chunk, ::removeOp).forEach { it.await() } }
     }
 
     /** Bulk remove with the docs in hand: the docid comes straight from each doc, so no address-keyed resolve-by-get per id. Chunked like [putAll]. */
     override suspend fun removeDocs(docs: List<EventDoc>) {
         docs.chunked(FEED_CHUNK).forEach { chunk ->
-            feed.enqueueAll(chunk) { removeOp(docIdOf(it)) }.forEach { it.await() }
+            feed.sendAll(chunk) { removeOp(docIdOf(it)) }.forEach { it.await() }
         }
     }
 
@@ -4078,7 +4081,19 @@ class VespaEventIndex(
     ): SearchRoot {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
         val sent = if (EventYql.P_MATCH_PHASE_MAX_HITS in vq.params && servingNodes.get() != 1) vq.copy(params = vq.params - EventYql.P_MATCH_PHASE_MAX_HITS) else vq
-        val envelope = queryBody(sent, hits).decodeSearch()
+        val askedAt = recovery.now()
+        var envelope = queryBody(sent, hits).decodeSearch()
+        // A HIT REMOVED WHILE IT WAS READ: matched, then deleted or replaced before its summary was
+        // fetched, which Vespa answers as an error beside every other hit ([SearchError.emptySummary]).
+        // Asked again, since the document that is gone no longer matches. Refused outright, about
+        // one read in ten of an author whose articles were being replaced failed.
+        var reasks = 0
+        while (reasks < REMOVED_HIT_REASKS && envelope.root.errors.isNotEmpty() && envelope.root.errors.all { it.emptySummary }) {
+            publish(vq, envelope.root, envelope.timing, currentActivity())
+            IngestStats.tick(REMOVED_HIT_STAGE)
+            delay(REMOVED_HIT_WAIT_MS * reasks++)
+            envelope = queryBody(sent, hits).decodeSearch()
+        }
         val root = envelope.root
         root.coverage.nodes
             .takeIf { it > 0 }
@@ -4104,7 +4119,8 @@ class VespaEventIndex(
         // whole verdict, decided once so the tally books what is thrown.
         val refusal = root.coverage.refusal(allowMatchPhase = allowMatchPhase, acceptsPartial = vq.acceptsPartial)
         // Every answer, before anything refuses it: a hole and the node that ends it are both seen here.
-        recovery.observe(root.coverage, root.errors)
+        val scope = authorClusters.clustersFor(vq.authorFilter)
+        recovery.observe(root.coverage, root.errors, scope, askedAt)
         // Before the coverage check, which counts only the nodes that answered and so cannot see one that did not.
         // A node dying under the query is the one exception, for a read that may be served partial
         // ([nodeDyingOnly]) and whose coverage the check below then serves: its block already names the hole.
@@ -4137,7 +4153,7 @@ class VespaEventIndex(
         }
         refusal?.let { throw it }
         // A match-phase cut is as whole as an undegraded answer here: both say no node is missing, so both may be settling.
-        if (root.coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, root.coverage)
+        if (root.coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, root.coverage, scope)
         if (vq.complete && servedWhole) {
             root.requireEverything()
         } else if (vq.complete || vq.completeCoverage) {
@@ -4205,6 +4221,7 @@ class VespaEventIndex(
         hits: Int,
     ): JsonObject? {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
+        val askedAt = recovery.now()
         val envelope = queryBody(vq, hits).decode(Json, JsonObject.serializer())
         // Published here too, not just in [searchRoot]. COUNT and the
         // distinct-author grouping come through this path, so without it a
@@ -4235,7 +4252,8 @@ class VespaEventIndex(
                 // Before the coverage check, as in [searchRoot]: a node that did not answer is outside what coverage counts.
                 val errors = root["errors"]?.let { VESPA_JSON.decodeFromJsonElement(ListSerializer(SearchError.serializer()), it) }.orEmpty()
                 val coverage = root["coverage"]?.let { VESPA_JSON.decodeFromJsonElement(SearchCoverage.serializer(), it) }
-                coverage?.let { recovery.observe(it, errors) }
+                val scope = authorClusters.clustersFor(vq.authorFilter)
+                coverage?.let { recovery.observe(it, errors, scope, askedAt) }
                 if (errors.isNotEmpty()) {
                     // Served past its errors only as [searchRootOnce] serves one: a dying node, beside a hole the read may take.
                     val dying = coverage != null && coverage.refusal(acceptsPartial = vq.acceptsPartial) == null && nodeDyingOnly(errors, coverage, vq.acceptsPartial)
@@ -4249,21 +4267,23 @@ class VespaEventIndex(
                     )
                     if (!dying) refuseErrors(errors)
                 }
-                coverage?.let { checkGrouping(vq, it) }
+                coverage?.let { checkGrouping(vq, it, scope) }
             }
     }
 
     /**
      * An answer with no node missing (undegraded, or cut by match-phase alone) while a rejoined node
-     * may still be settling ([RecoverySettle]): booked, then served marked partial to a read that
-     * accepts it, and refused to every other, as the missing node it may be hiding would have been.
+     * may still be settling, or while one is gone unreported ([RecoverySettle]): booked, then
+     * served marked partial to a read that accepts it, and refused to every other, as the missing node it may be hiding would have been.
      * A no-op outside the window.
      */
     private suspend fun settled(
         vq: VespaQuery,
         coverage: SearchCoverage,
+        scope: List<String>?,
     ) {
-        if (!recovery.settling()) return
+        val lost = recovery.lost(coverage, scope)
+        if (!lost && !recovery.settling()) return
         DegradedReads.record(
             profile = vq.ranking,
             flags = setOf(PartialAnswer.SETTLING),
@@ -4276,8 +4296,9 @@ class VespaEventIndex(
             throw PartialAnswer(
                 degradation = PartialAnswer.SETTLING,
                 message =
-                    "vespa answered with no node missing over ${coverage.documents} document(s), but a content node rejoined moments ago, " +
-                        "and a rejoining node's documents can stay unsearchable while every search calls itself complete " +
+                    "vespa answered with no node missing over ${coverage.documents} document(s), but " +
+                        (if (lost) "only ${coverage.nodes} content node(s) answered, fewer than before, " else "a content node rejoined moments ago, ") +
+                        "and a node's documents can stay unsearchable while every search calls itself complete " +
                         "(VESPA_RECOVERY_SETTLE_SECS); refused rather than derived from until the cluster has settled.",
             )
         }
@@ -4291,8 +4312,9 @@ class VespaEventIndex(
     private suspend fun checkGrouping(
         vq: VespaQuery,
         coverage: SearchCoverage,
+        scope: List<String>?,
     ) {
-        if (coverage.undegraded) return settled(vq, coverage)
+        if (coverage.undegraded) return settled(vq, coverage, scope)
         val refusal = coverage.refusal(acceptsPartial = vq.acceptsPartial)
         DegradedReads.record(
             profile = vq.ranking,
@@ -4303,7 +4325,7 @@ class VespaEventIndex(
             documents = coverage.documents,
         )
         refusal?.let { throw it }
-        if (coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, coverage)
+        if (coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, coverage, scope)
     }
 
     /** [publish] for the grouping/count shape, whose tree is walked generically rather than decoded into [SearchRoot]. */
@@ -4476,6 +4498,15 @@ class VespaEventIndex(
          * query; small enough (40 KB an array) to send on every one of them.
          */
         internal const val FIRST_ASK_HITS = 10_000
+
+        /** How many times [searchRootOnce] asks again when a hit was removed between its match and its summary. */
+        private const val REMOVED_HIT_REASKS = 5
+
+        /** The wait before each such ask, times the asks already made: the first goes at once. */
+        private const val REMOVED_HIT_WAIT_MS = 10L
+
+        /** Ticked per such ask. */
+        internal const val REMOVED_HIT_STAGE = "search.removed.reask"
 
         /** How many times [searchSized] asks again when writes outgrew its last count. */
         private const val MAX_SIZED_REASKS = 4
@@ -4811,7 +4842,7 @@ class VespaEventIndex(
          * of [LOCKED_FALLBACK_TIMEOUT]: 500 puts a second.
          *
          * Why it needs one: the feed client starts an operation's deadline when it is HANDED the
-         * operation, which [VespaFeed.enqueueAll] does just before the operation waits for a slot
+         * operation, which [VespaFeed.sendAll] does just before the operation waits for a slot
          * in the throttle window (vespa-feed-client 8.781.11: the `HttpRequest`, and its
          * deadline, are built before `HttpRequestStrategy.acquireSlot`). So a put waits out every
          * put of its chunk the window let ahead of it, up to the whole chunk once the window
@@ -4828,9 +4859,11 @@ class VespaEventIndex(
          *
          * 500 is under 60% of the slowest healthy rate, so a healthy chunk drains inside its
          * deadline with room, and a full chunk's deadline is 5 + 8.2 = 13.2 s, under the
-         * [FEED_TIMEOUT] it replaces. The lock stays bounded: a re-put that fails throws at its
-         * first failing chunk, so a commit waits at most one chunk's deadline past the work an
-         * engine writing faster than this did.
+         * [FEED_TIMEOUT] it replaces. The lock stays bounded: a re-put throws at its first failing
+         * chunk, and a chunk stops being handed over at the first put the engine leaves unanswered
+         * ([VespaFeed.sendAll]), so a commit waits one deadline, at most about two, past the work
+         * an engine writing faster than this did. Before that stop it was a deadline for every
+         * window (64 puts by default) of the chunk.
          */
         const val LOCKED_FALLBACK_PUTS_PER_SECOND = 500L
 
@@ -4855,7 +4888,7 @@ class VespaEventIndex(
          * endpoints (64 with the default 32 connections), is held there by
          * pushback, and may climb to 256x that (vespa-feed-client 8.781.11,
          * `StaticThrottler` / `DynamicThrottler`). An enqueue past it waits on
-         * the enqueuing thread for a slot ([VespaFeed.enqueueAll]). What the
+         * the enqueuing thread for a slot ([VespaFeed.sendAll]). What the
          * transport can carry at once is connections x streams (32 x 128 =
          * 4096 by default), which is this chunk: a window that has climbed
          * past it would leave the excess queued inside Jetty with its deadline

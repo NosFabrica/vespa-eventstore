@@ -49,9 +49,10 @@ internal object Rejections {
     // One constant string, not one per field/code point: callers tally
     // rejections by reason, and a per-event reason fragments that tally.
     const val UNSTORABLE_TEXT = "blocked: text carries a code point the engine cannot store"
+    const val UNSTORABLE_NUMBER = "blocked: created_at or kind is a value the engine cannot store"
 
     /** Every reason this store can produce — the CLOSED set the outcome tally is keyed by. */
-    val ALL: List<String> = listOf(EXPIRED, DUPLICATE, DELETED, VANISHED, REPLACED, INSERT_FAILED, UNSTORABLE_TEXT)
+    val ALL: List<String> = listOf(EXPIRED, DUPLICATE, DELETED, VANISHED, REPLACED, INSERT_FAILED, UNSTORABLE_TEXT, UNSTORABLE_NUMBER)
 
     /**
      * The closed-set reason a rejection [message] belongs to.

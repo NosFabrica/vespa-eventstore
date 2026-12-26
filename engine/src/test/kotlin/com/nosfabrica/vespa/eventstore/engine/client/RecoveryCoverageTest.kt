@@ -248,6 +248,7 @@ class RecoveryCoverageTest {
         // Every hit asked for, cut by match-phase off one node: a full page the recall takes as proven, with no exact rerun.
         mock.matchPhaseUnderdeliver = 1_000
         mock.matchPhaseNodes = 1
+        mock.contentNodes = 1
         assertTrue(marked { index.search(EventQuery(kinds = listOf(1), limit = 6, acceptsPartial = true)) }, "a client page")
         assertEquals(PartialAnswer.SETTLING, refusal { index.search(EventQuery(kinds = listOf(1), limit = 6)) }?.degradation, "a strict page")
         pastTheWindow()
@@ -323,6 +324,140 @@ class RecoveryCoverageTest {
             back()
             assertEquals(3, runBlocking { off.count(EventQuery(kinds = listOf(1))) })
         }
+    }
+
+    // ---- a node gone that Vespa has not reported ----
+
+    /** A node shutting down: still counted, its documents already gone, and then no longer counted. */
+    @Test
+    fun `half the documents gone at once is a node going, though every node answered`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+
+        fun lost(
+            nodes: Int,
+            documents: Long,
+        ): Boolean {
+            nanos += 100_000_000L
+            val answer = SearchCoverage(nodes = nodes, documents = documents)
+            recovery.observe(answer, emptyList())
+            return recovery.lost(answer)
+        }
+        assertFalse(lost(2, 90_000))
+        assertTrue(lost(2, 45_000), "still counted")
+        assertTrue(lost(1, 45_100), "the short answer did not become the measure")
+        assertTrue(lost(1, 89_990))
+        assertFalse(lost(1, 90_000))
+        // One node answers for itself, and a big delete is spread over many answers or a long silence.
+        assertFalse(lost(1, 10_000), "a single node")
+        assertFalse(lost(2, 90_000))
+        nanos += 60_000_000_000L
+        assertFalse(lost(2, 45_000), "a minute since the last answer")
+    }
+
+    /** Cut pages alone, from a cluster made smaller: with no whole answer to say so, only time does. */
+    @Test
+    fun `match-phase cuts from fewer nodes are lost for the window and no longer`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+        val cut = SearchCoverage(nodes = 1, coverage = 1, documents = 3, degraded = buildJsonObject { put("match-phase", JsonPrimitive(true)) })
+        recovery.observe(SearchCoverage(nodes = 2, documents = 10), emptyList())
+        recovery.observe(cut, emptyList())
+        assertTrue(recovery.lost(cut))
+        pastTheWindow()
+        repeat(2) {
+            recovery.observe(cut, emptyList())
+            assertFalse(recovery.lost(cut))
+        }
+        // And the first page over a node that returned can be a cut one.
+        recovery.observe(SearchCoverage(nodes = 2, coverage = 1, documents = 3, degraded = cut.degraded), emptyList())
+        assertTrue(recovery.settling())
+    }
+
+    /** Fewer nodes, coverage 100, nothing degraded: what a two-node cluster answered for 5 to 20 s after a node died or hung. */
+    @Test
+    fun `a whole-looking answer over fewer nodes than before is refused to strict reads and marked for a client`() {
+        seed()
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+        mock.answeringNodes = 1
+        mock.hiddenDocuments = 2
+        assertEquals(PartialAnswer.SETTLING, refusal { index.search(EventQuery(kinds = listOf(1), limit = 10)) }?.degradation, "a strict page")
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "a strict count")
+        assertEquals(PartialAnswer.SETTLING, refusal { index.existingIds(listOf("0".repeat(64), "1".repeat(64))) }?.degradation, "a dedup probe")
+        assertTrue(marked { index.search(EventQuery(kinds = listOf(1), limit = 10, acceptsPartial = true)) }, "a client page")
+
+        // The replicas took over: as many documents as before, from the nodes that are left.
+        mock.hiddenDocuments = 0
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+        // And the smaller cluster is the whole one from here on.
+        assertEquals(3, runBlocking { index.search(EventQuery(kinds = listOf(1), limit = 10)).size })
+    }
+
+    @Test
+    fun `a smaller cluster is taken for whole once its window has passed`() {
+        seed()
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+        mock.answeringNodes = 1
+        mock.hiddenDocuments = 2
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation)
+        pastTheWindow()
+        assertEquals(null, strictCount(), "a node Vespa never reported")
+
+        back()
+        mock.hiddenDocuments = 0
+        strictCount()
+        pastTheWindow()
+        assertEquals(null, strictCount(), "back, and settled")
+        outage()
+        clientCount()
+        mock.nonIdealStateCoverage = false
+        mock.hiddenDocuments = 1
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "the first whole answers after a reported hole")
+        nanos += 11_000_000_000L
+        assertEquals(null, strictCount(), "a node it did report")
+    }
+
+    /** The survivor held everything, so it became the whole cluster; the node that returns still opens its buckets over seconds. */
+    @Test
+    fun `a node returning to a cluster that had recovered without it is settling`() {
+        seed()
+        assertEquals(3, runBlocking { index.count(EventQuery(kinds = listOf(1))) })
+        mock.answeringNodes = 1
+        mock.hiddenDocuments = 2
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation)
+        nanos += 30_000_000_000L
+        mock.hiddenDocuments = 0
+        assertEquals(null, strictCount(), "the replicas took over")
+        back()
+        assertEquals(PartialAnswer.SETTLING, strictCount()?.degradation, "the returning node")
+        pastTheWindow()
+        assertEquals(null, strictCount())
+    }
+
+    /** Groups of unequal size answer in turn, each whole: nothing went and nothing came back. */
+    @Test
+    fun `groups answering with different node counts never settle`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+        repeat(6) { i ->
+            nanos += 1_000_000L
+            val answer = SearchCoverage(nodes = if (i % 2 == 0) 3 else 2, documents = 10)
+            recovery.observe(answer, emptyList())
+            assertFalse(recovery.lost(answer))
+        }
+        assertFalse(recovery.settling())
+    }
+
+    /** An answer both nodes gave can arrive after the first one that lost a node; it is not that node's return. */
+    @Test
+    fun `an answer asked before the node went opens no window`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+        val both = SearchCoverage(nodes = 2, documents = 10)
+        recovery.observe(both, emptyList())
+        nanos = 100
+        recovery.observe(SearchCoverage(nodes = 1, documents = 5), listOf(SearchError(code = 10)), askedAt = 40)
+        nanos = 110
+        recovery.observe(both, emptyList(), askedAt = 50)
+        assertFalse(recovery.settling(), "asked before the hole was seen")
+        recovery.observe(both, emptyList(), askedAt = 105)
+        assertTrue(recovery.settling(), "asked after it")
     }
 
     @Test

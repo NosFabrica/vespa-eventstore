@@ -25,12 +25,20 @@ import ai.vespa.feed.client.FeedClient
 import ai.vespa.feed.client.FeedClientBuilder
 import ai.vespa.feed.client.OperationParameters
 import ai.vespa.feed.client.Result
+import ai.vespa.feed.client.ResultParseException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.future.await
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.net.URI
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -120,26 +128,41 @@ internal class VespaFeed(
                     unanswered.decrementAndGet()
                     throw t
                 }
-            future.whenComplete { _, _ -> unanswered.decrementAndGet() }
-            return future
+            // The counted future, never [future]: its waiters run newest first, so one could wake before the count drops.
+            return future.whenComplete { _, _ -> unanswered.decrementAndGet() }
         }
     }
 
     /**
      * The tuned client. Only construction and health live here; operations go through it, but
-     * HANDED to it by [enqueue] / [enqueueAll], never from a caller's own dispatcher.
+     * HANDED to it by [send] / [sendAll], never from a caller's own dispatcher.
      */
     val client: FeedClient get() = built.value
 
-    /**
-     * [op] run on [Dispatchers.IO]: one operation handed to [client]. See [enqueueAll].
-     */
-    suspend fun <R> enqueue(op: () -> R): R = withContext(Dispatchers.IO) { op() }
+    /** One operation handed to [client] and answered: [sendAll] of one. */
+    suspend fun send(op: () -> CompletableFuture<Result>): CompletableFuture<Result> = sendAll(listOf(Unit)) { op() }.single()
 
     /**
      * [op] applied to each of [items] in order on [Dispatchers.IO], cancellation checked before
-     * each: the futures (or whatever [op] returns) of operations handed to [client], in [items]'
-     * order.
+     * each: the futures of the operations handed to [client], in [items]' order, every one of
+     * them ANSWERED (stored, refused or timed out) by the time this returns or throws.
+     *
+     * WHATEVER WAS HANDED OVER IS WAITED OUT, for a cancelled caller too, and before one failed
+     * operation is reported. The store's rules are query-then-write under its lock, so a write
+     * still in flight when the lock is released is one the next holder's reads cannot see: a kind 5
+     * found none of a cancelled batch's events stored, removed nothing, and the batch then landed
+     * behind the tombstone. The client orders operations on one document, which does not help a
+     * remove that is never sent.
+     *
+     * AN ENGINE THAT STOPS ANSWERING ENDS THE HAND-OVER: at the first operation that timed out or
+     * lost its connection ([isSilence]) nothing more is handed over, what was is waited out, and
+     * that failure is THROWN, so a caller never holds fewer futures than [items]. An operation's
+     * deadline starts when it is handed over and only a window's worth (64 by default) is at once,
+     * so without this a frozen engine cost ceil(items / window) deadlines, all of them under the
+     * writer lock: 1,000 removes at [VespaEventIndex.FEED_TIMEOUT] were about 8 minutes. Now it is
+     * about one deadline, two for an operation handed over just as the first ones failed. A
+     * REFUSAL (an unknown column, an absent document, a feed block) is an answer and stops
+     * nothing: callers read each one.
      *
      * Handing an operation to the client is NOT asynchronous once its throttle window is full.
      * `HttpRequestStrategy.acquireSlot` (vespa-feed-client 8.781.11) spins
@@ -163,20 +186,40 @@ internal class VespaFeed(
      * in-flight one BEFORE `acquireSlot`, and an interrupt there leaves that record standing, so
      * every later operation on the document would wait on a future that never completes. A
      * cancelled call therefore enqueues at most the one operation whose slot it is waiting for,
-     * then stops; what it already enqueued is in flight and lands (or fails) unawaited, as it
-     * does when a call is cancelled while awaiting. Order within [items] is enqueue order, which
+     * then stops handing over and waits for what it did. Order within [items] is enqueue order, which
      * is what the client's per-document ordering keys on.
      */
-    suspend fun <T, R> enqueueAll(
+    suspend fun <T> sendAll(
         items: List<T>,
-        op: (T) -> R,
-    ): List<R> =
-        withContext(Dispatchers.IO) {
-            items.map {
-                ensureActive()
-                op(it)
+        op: (T) -> CompletableFuture<Result>,
+    ): List<CompletableFuture<Result>> {
+        val sent = ArrayList<CompletableFuture<Result>>(items.size)
+        val silence = AtomicReference<Throwable?>()
+        try {
+            withContext(Dispatchers.IO) {
+                for (item in items) {
+                    ensureActive()
+                    if (silence.get() != null) break
+                    sent += op(item).also { it.whenComplete { _, e -> if (e != null && e.isSilence()) silence.compareAndSet(null, e) } }
+                }
             }
+        } finally {
+            withContext(NonCancellable) { sent.forEach { val _ = runCatching { it.await() } } }
         }
+        currentCoroutineContext().ensureActive()
+        if (sent.size < items.size) silence.get()?.let { throw (it as? CompletionException)?.cause ?: it }
+        return sent
+    }
+
+    /**
+     * Whether an operation failed for want of an answer: its deadline passed, or its connection
+     * failed past the client's retries. An answer the client could not parse is an [IOException]
+     * underneath too, but it is an answer.
+     */
+    private fun Throwable.isSilence(): Boolean {
+        val chain = generateSequence(this) { it.cause }.take(MAX_CAUSES).toList()
+        return chain.none { it is ResultParseException } && chain.any { it is TimeoutException || it is IOException }
+    }
 
     init {
         if (eager) {
@@ -254,6 +297,9 @@ internal class VespaFeed(
     }
 
     private companion object {
+        /** How deep [isSilence] looks: a failure's chain is three or four long, and one can be a cycle. */
+        const val MAX_CAUSES = 8
+
         /**
          * Trusts no certificate and presents none: for a client whose endpoints are all
          * `http://`, where no handshake ever happens. Empty arrays, not nulls, which would load

@@ -37,6 +37,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * A lone put skips the feed client (and its dispatcher's millisecond sleep) only when nothing the
@@ -152,5 +153,29 @@ class DirectPutTest {
             index.put(d)
             assertEquals(0, index.directPuts)
             assertNotNull(index.get(d.id))
+        }
+
+    @Test
+    fun `a direct put answered 200 with no body is not taken for stored`() =
+        runBlocking<Unit> {
+            // How an overloaded container sheds a request: nothing was written.
+            mock.emptyAnswers = 1
+            val d = doc()
+            index.put(d)
+            assertEquals(0, index.directPuts)
+            assertNotNull(index.get(d.id), "the feed client's way stored it")
+        }
+
+    @Test
+    fun `neither other write path takes a 200 with no body for stored`() =
+        runBlocking<Unit> {
+            VespaEventIndex(mock.url, feedBatch = 0).use { unbatched ->
+                for (path in listOf(index, unbatched)) {
+                    val docs = listOf(doc(), doc())
+                    mock.emptyAnswers = 1
+                    val failed = runCatching { path.putAll(docs) }.isFailure
+                    assertTrue(failed || docs.all { index.get(it.id) != null }, "a write reported stored is stored")
+                }
+            }
         }
 }

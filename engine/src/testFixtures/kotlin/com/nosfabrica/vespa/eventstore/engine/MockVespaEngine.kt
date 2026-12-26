@@ -112,6 +112,9 @@ class MockVespaEngine(
      */
     @Volatile var stallBodiesMidStream: Int = 0
 
+    /** Answer the next N requests 200 with no body, as an overloaded container answers some searches. */
+    @Volatile var emptyAnswers: Int = 0
+
     /**
      * Hold every answer this long before its headers: an engine still matching,
      * which sends nothing at all until it has a result. 0 answers at once.
@@ -280,6 +283,12 @@ class MockVespaEngine(
      * the live node's hits, HTTP 200).
      */
     @Volatile var nodeDying: Boolean = false
+
+    /**
+     * How many of the next searches answer as real Vespa does when a document they matched is
+     * removed before its summary is fetched: the other hits, and one [REMOVED_HIT_ERRORS] beside them.
+     */
+    val removedHitAnswers = AtomicInteger()
 
     /**
      * An operator-capped query profile (`maxHits` below the match set, the
@@ -489,6 +498,9 @@ class MockVespaEngine(
      */
     @Volatile var answeringNodes: Int? = null
 
+    /** Documents an undegraded answer leaves out of the count it says it searched: those of a node gone unreported. */
+    @Volatile var hiddenDocuments: Int = 0
+
     /** Whether the last [matchPhaseCutAboveUntil] match dropped a candidate; read and cleared by the same search. */
     private var cutAboveUntilFired = false
 
@@ -619,6 +631,13 @@ class MockVespaEngine(
                             response.headers.put(HttpHeader.CONTENT_LENGTH, 4096L)
                             Content.Sink.write(response, false, """{"root":{"children":[""", Callback.NOOP)
                             callback.failed(IOException("simulated mid-body abort"))
+                            return true
+                        }
+                        if (emptyAnswers > 0) {
+                            emptyAnswers--
+                            response.status = 200
+                            response.headers.put(HttpHeader.CONTENT_TYPE, "application/json")
+                            callback.succeeded()
                             return true
                         }
                         if (stallBodiesMidStream > 0) {
@@ -876,11 +895,17 @@ class MockVespaEngine(
     private fun search(params: Map<String, String>): Reply {
         if (contentUnreachable) return Reply(200, CONTENT_UNREACHABLE)
         val reply = searchAnswer(params)
-        if (!nodeDying || reply.status != 200) return reply
-        // The answer as it was, plus the dying node's error beside it.
+        if (reply.status != 200) return reply
+        val errors =
+            when {
+                nodeDying -> NODE_DYING_ERRORS
+                removedHitAnswers.getAndUpdate { maxOf(0, it - 1) } > 0 -> REMOVED_HIT_ERRORS
+                else -> return reply
+            }
+        // The answer as it was, plus the error beside it.
         val root = Json.parseToJsonElement(reply.body).jsonObject
         val inner = root.getValue("root").jsonObject
-        return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(NODE_DYING_ERRORS))))).toString())
+        return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(errors))))).toString())
     }
 
     private fun searchAnswer(params: Map<String, String>): Reply {
@@ -1125,9 +1150,10 @@ class MockVespaEngine(
                     },
                 ),
             )
-            put("documents", JsonPrimitive(documents))
+            put("documents", JsonPrimitive(documents - hiddenDocuments))
             put("full", JsonPrimitive(full))
-            put("nodes", JsonPrimitive(answeringNodes ?: contentNodes))
+            // A cluster whose cut pages come from two nodes has two: one that said otherwise would read as a node joining.
+            put("nodes", JsonPrimitive(answeringNodes ?: maxOf(contentNodes, matchPhaseNodes)))
             put("results", JsonPrimitive(1))
             put("resultsFull", JsonPrimitive(if (full) 1 else 0))
             reason?.let { put("degraded", buildJsonObject { put(it, JsonPrimitive(true)) }) }
@@ -1481,6 +1507,11 @@ class MockVespaEngine(
         const val NODE_DYING_ERRORS =
             """[{"code":10,"summary":"Backend communication error","source":"content",""" +
                 """"message":"Error response from rpc node connection to vespa-container:19121: Connection error"}]"""
+
+        /** [removedHitAnswers]' error, as Vespa 8.763.13 sent it (the hit's description cut). */
+        const val REMOVED_HIT_ERRORS =
+            """[{"code":13,"summary":"Empty document summaries","source":"content",""" +
+                """"message":"Missing hit summary data for summary [presentation] for [hit index:content/0/e607d143d18d5a5d47ab5795]"}]"""
 
         /** Max docs per visit response — small enough that tests always cross a page boundary. */
         const val VISIT_PAGE_CAP = 7

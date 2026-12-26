@@ -198,6 +198,10 @@ internal class BulkRecordInsert(
                     outcome[i] = IEventStore.InsertOutcome.Rejected(Rejections.DUPLICATE)
                 }
 
+                VespaText.hasUnsetNumber(e) -> {
+                    outcome[i] = IEventStore.InsertOutcome.Rejected(Rejections.UNSTORABLE_NUMBER)
+                }
+
                 // Last of the free checks (it walks the content) — still far
                 // cheaper than the feed client throwing mid-batch and taking
                 // every event beside it down. See [VespaText].
