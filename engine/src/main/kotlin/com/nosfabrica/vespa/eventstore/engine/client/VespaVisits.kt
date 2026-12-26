@@ -409,7 +409,12 @@ internal class VespaVisits(
                         if (resp.code == 400) return@use StreamEnd.NOT_JSONL
                         throw IOException("vespa streamed visit ${resp.code}: $preview")
                     }
-                    if (resp.header("Content-Type")?.contains("jsonl") != true) return@use StreamEnd.NOT_JSONL
+                    if (resp.header("Content-Type")?.contains("jsonl") != true) {
+                        // An overloaded container also sheds a request as a 200 with no body
+                        // ([VespaHttp]): its 503, to resume from, not a server without streams.
+                        if (resp.body.source().exhausted()) throw IOException("vespa answered a streamed visit 200 with an empty body (overloaded)")
+                        return@use StreamEnd.NOT_JSONL
+                    }
                     val source = resp.body.source()
                     var complete = false
                     while (true) {
