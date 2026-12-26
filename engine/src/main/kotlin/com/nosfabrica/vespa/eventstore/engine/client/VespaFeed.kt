@@ -128,8 +128,8 @@ internal class VespaFeed(
                     unanswered.decrementAndGet()
                     throw t
                 }
-            future.whenComplete { _, _ -> unanswered.decrementAndGet() }
-            return future
+            // The counted future, never [future]: its waiters run newest first, so one could wake before the count drops.
+            return future.whenComplete { _, _ -> unanswered.decrementAndGet() }
         }
     }
 
