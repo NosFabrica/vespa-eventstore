@@ -82,6 +82,7 @@ internal class RecoverySettle(
     private class Whole(
         var nodes: Int,
         var documents: Long,
+        var seenAt: Long,
         var lostAt: Long? = null,
         var reported: Boolean = false,
         /** Whether [nodes] is what a node that went left behind, rather than the size it has always answered with. */
@@ -121,6 +122,20 @@ internal class RecoverySettle(
         }
     }
 
+    /**
+     * Half a node's share of the documents gone since an answer moments ago, though every node
+     * answered: a node shutting down is still counted for 0.1 s after it stopped searching (2,987 of
+     * 6,000 on a `docker stop`). No delete is that fast, and one node alone answers for itself.
+     */
+    private fun emptied(
+        coverage: SearchCoverage,
+        last: Whole,
+    ): Boolean {
+        if (last.nodes < 2 || !coverage.undegraded) return false
+        val gone = last.documents - coverage.documents
+        return gone >= MIN_EMPTIED && gone >= last.documents / (2L * last.nodes) && (last.lostAt ?: nanoTime()) - last.seenAt < EMPTIED_NANOS
+    }
+
     /** Follows [scope]'s node count; true when [coverage] looks whole but a node is [lost] from it. */
     private fun markLost(
         coverage: SearchCoverage,
@@ -138,29 +153,28 @@ internal class RecoverySettle(
         // A match-phase cut counts only part of what it could have searched.
         val counted = coverage.undegraded
         if (last == null) {
-            if (counted) wholes[scope] = Whole(coverage.nodes, coverage.documents)
+            if (counted) wholes[scope] = Whole(coverage.nodes, coverage.documents, nanoTime())
             return false
         }
-        if (coverage.nodes < last.nodes) {
+        if (coverage.nodes < last.nodes || emptied(coverage, last)) {
             val since = last.lostAt ?: nanoTime().also { last.lostAt = it }
-            val wait = if (last.reported) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
+            val wait = if (last.reported || coverage.nodes >= last.nodes) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
             if ((!counted || coverage.documents < last.documents) && nanoTime() - since < wait) return true
         }
         // A smaller group of a grouped cluster is whole at once; only a node that went takes time to replace.
         if (coverage.nodes < last.nodes) last.shrunk = last.shrunk || last.lostAt?.let { nanoTime() - it >= SHRUNK_NANOS } == true
         last.lostAt = null
         last.reported = false
+        // Cut answers count here too: the first page over a returned node can be one, and a smaller cluster may send nothing else.
+        if (coverage.nodes > last.nodes && (last.shrunk || coverage.nodes > last.most)) {
+            rejoinedAt = nanoTime()
+            last.shrunk = false
+        }
+        last.most = maxOf(last.most, coverage.nodes)
+        last.nodes = coverage.nodes
         if (counted) {
-            if (coverage.nodes > last.nodes && (last.shrunk || coverage.nodes > last.most)) {
-                rejoinedAt = nanoTime()
-                last.shrunk = false
-            }
-            last.most = maxOf(last.most, coverage.nodes)
+            last.seenAt = nanoTime()
             last.documents = coverage.documents
-            last.nodes = coverage.nodes
-        } else if (coverage.nodes < last.nodes) {
-            // Its window passed: taken for the whole cluster, or cut answers alone would be lost for good.
-            last.nodes = coverage.nodes
         }
         return false
     }
@@ -169,7 +183,7 @@ internal class RecoverySettle(
     fun lost(
         coverage: SearchCoverage,
         scope: List<String>? = null,
-    ): Boolean = synchronized(lock) { wholes[scope]?.let { it.lostAt != null && coverage.nodes < it.nodes } ?: false }
+    ): Boolean = synchronized(lock) { wholes[scope]?.let { it.lostAt != null && (coverage.nodes < it.nodes || emptied(coverage, it)) } ?: false }
 
     fun settling(): Boolean {
         val at = rejoinedAt ?: return false
@@ -178,6 +192,10 @@ internal class RecoverySettle(
 
     internal companion object {
         private const val NO_HOLE = -1
+
+        private const val MIN_EMPTIED = 1_000L
+
+        private const val EMPTIED_NANOS = 6_000_000_000L
 
         private const val SHRUNK_NANOS = 1_000_000_000L
 

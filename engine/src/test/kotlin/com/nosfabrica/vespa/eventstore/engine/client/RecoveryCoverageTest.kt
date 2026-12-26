@@ -328,6 +328,32 @@ class RecoveryCoverageTest {
 
     // ---- a node gone that Vespa has not reported ----
 
+    /** A node shutting down: still counted, its documents already gone, and then no longer counted. */
+    @Test
+    fun `half the documents gone at once is a node going, though every node answered`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+
+        fun lost(
+            nodes: Int,
+            documents: Long,
+        ): Boolean {
+            nanos += 100_000_000L
+            val answer = SearchCoverage(nodes = nodes, documents = documents)
+            recovery.observe(answer, emptyList())
+            return recovery.lost(answer)
+        }
+        assertFalse(lost(2, 90_000))
+        assertTrue(lost(2, 45_000), "still counted")
+        assertTrue(lost(1, 45_100), "the short answer did not become the measure")
+        assertTrue(lost(1, 89_990))
+        assertFalse(lost(1, 90_000))
+        // One node answers for itself, and a big delete is spread over many answers or a long silence.
+        assertFalse(lost(1, 10_000), "a single node")
+        assertFalse(lost(2, 90_000))
+        nanos += 60_000_000_000L
+        assertFalse(lost(2, 45_000), "a minute since the last answer")
+    }
+
     /** Cut pages alone, from a cluster made smaller: with no whole answer to say so, only time does. */
     @Test
     fun `match-phase cuts from fewer nodes are lost for the window and no longer`() {
@@ -341,6 +367,9 @@ class RecoveryCoverageTest {
             recovery.observe(cut, emptyList())
             assertFalse(recovery.lost(cut))
         }
+        // And the first page over a node that returned can be a cut one.
+        recovery.observe(SearchCoverage(nodes = 2, coverage = 1, documents = 3, degraded = cut.degraded), emptyList())
+        assertTrue(recovery.settling())
     }
 
     /** Fewer nodes, coverage 100, nothing degraded: what a two-node cluster answered for 5 to 20 s after a node died or hung. */
