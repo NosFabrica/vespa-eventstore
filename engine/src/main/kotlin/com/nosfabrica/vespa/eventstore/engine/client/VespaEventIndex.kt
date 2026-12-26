@@ -686,7 +686,8 @@ class VespaEventIndex(
      * running ([batchWrites]) and no other direct put is in flight: nothing pending can be
      * overtaken. A write issued after it is behind it, since [put] returns only once it is
      * stored. A 507 is a feed block and throws [EngineRefusesWrites] at once; anything else but
-     * a 2xx — a refused column, pushback, a transport failure — goes the feed client's way
+     * a 2xx with a body — a refused column, pushback, a transport failure, and the bodiless 200
+     * an overloaded container can shed a request with ([VespaHttp]) — goes the feed client's way
      * instead, which owns the retries and the schema-fallback net. A transport failure after the
      * request left may still have been applied, so the feed client then puts the same document
      * again: the same as its own retry of a put on a reset connection, and harmless, since a put
@@ -722,7 +723,7 @@ class VespaEventIndex(
                         null
                     }
                 }
-            val stored = resp != null && resp.statusCode() in 200..299
+            val stored = resp != null && resp.statusCode() in 200..299 && !resp.isEmpty()
             if (stored) directPutsSent.incrementAndGet()
             // The engine has answered (or the bound passed): a cancelled caller stops here, with
             // nothing of this put left in flight.
