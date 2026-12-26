@@ -188,6 +188,14 @@ class VespaAppTest {
         }
     }
 
+    /** Vespa refuses a package over more than one host with no `<admin>`: the example shipped without one and could not deploy. */
+    @Test
+    fun `the multi-node example names its admin hosts`() {
+        val admin = parse(File("../docs/services-multinode-example.xml").readText()).getElementsByTagName("admin")
+        assertEquals(1, admin.length)
+        assertTrue((admin.item(0) as Element).getElementsByTagName("configserver").length > 0)
+    }
+
     /**
      * The container's direct-buffer flags are load-bearing AVAILABILITY config,
      * not tuning: without them Vespa's derived 208 MiB ceiling saturates under
