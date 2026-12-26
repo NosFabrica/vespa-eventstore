@@ -25,6 +25,7 @@ import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -79,6 +80,16 @@ class EngineDeadlineTest {
             index.group(EventQuery(kinds = listOf(1)), "all(group(kind) each(output(count())))")
         }
         assertEquals(listOf<String?>(null), mock.searchRequests.map { it["timeout"] }.distinct())
+    }
+
+    @Test
+    fun `a query past its deadline is not asked again`() {
+        val asked = AtomicInteger()
+        mock.answerWhere = { _, path, _ -> if (path == "/search/") 504.also { asked.incrementAndGet() } else null }
+        assertFailsWith<IllegalArgumentException> {
+            runBlocking { withContext(EngineDeadline(20.seconds)) { index.search(EventQuery(kinds = listOf(1), limit = 10)) } }
+        }
+        assertEquals(1, asked.get(), "each ask costs the engine the whole deadline again")
     }
 
     @Test

@@ -112,6 +112,9 @@ class MockVespaEngine(
      */
     @Volatile var stallBodiesMidStream: Int = 0
 
+    /** Answer the next N requests 200 with no body, as an overloaded container answers some searches. */
+    @Volatile var emptyAnswers: Int = 0
+
     /**
      * Hold every answer this long before its headers: an engine still matching,
      * which sends nothing at all until it has a result. 0 answers at once.
@@ -617,6 +620,13 @@ class MockVespaEngine(
                             response.headers.put(HttpHeader.CONTENT_LENGTH, 4096L)
                             Content.Sink.write(response, false, """{"root":{"children":[""", Callback.NOOP)
                             callback.failed(IOException("simulated mid-body abort"))
+                            return true
+                        }
+                        if (emptyAnswers > 0) {
+                            emptyAnswers--
+                            response.status = 200
+                            response.headers.put(HttpHeader.CONTENT_TYPE, "application/json")
+                            callback.succeeded()
                             return true
                         }
                         if (stallBodiesMidStream > 0) {
