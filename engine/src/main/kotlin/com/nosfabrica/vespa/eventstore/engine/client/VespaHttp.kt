@@ -293,7 +293,7 @@ internal class VespaHttp(
      * Send [req], briefly retrying transient overload: 5xx (engine load-shed),
      * 429 (document-API pushback past 256 enqueued — not failure), and
      * transport [IOException]s (a body stalling past the read timeout is the
-     * same overload arriving as an exception). Shared by every read path — one
+     * same overload arriving as an exception), and a 200 holding nothing. Shared by every read path — one
      * 504/429 page must not abort a full-corpus walk.
      *
      * UNDER A WRITER LOCK ([WriterLockHeld]), NO BACK-OFF FOR A FAILURE, as the id
@@ -331,6 +331,15 @@ internal class VespaHttp(
                     continue
                 }
             val code = resp.statusCode()
+            // An overloaded container also sheds a request as a 200 with no body at all.
+            // MEASURED on 8.763 (2026-12-26): 2,000 searches at once came back as up to 124 empty
+            // 200s (`content-length: 0`, a json content type) beside its bodiless 503s. No answer
+            // asked for here is ever empty, so it is that 503, not the "JSON input: " it decoded to.
+            if (code == 200 && resp.isEmpty()) {
+                if (locked || attempt++ >= QUERY_RETRIES) throw IOException("vespa answered 200 with an empty body (overloaded): ${req.url.encodedPath}")
+                delay(500L * attempt)
+                continue
+            }
             if (locked) {
                 if (code == 429 && attempt < LOCKED_PUSHBACK_DELAYS_MS.size) {
                     delay(LOCKED_PUSHBACK_DELAYS_MS[attempt++])
@@ -356,6 +365,8 @@ internal class VespaHttp(
         private val payload: Buffer,
     ) {
         fun statusCode() = code
+
+        fun isEmpty(): Boolean = payload.size == 0L
 
         fun body(): String = text
 

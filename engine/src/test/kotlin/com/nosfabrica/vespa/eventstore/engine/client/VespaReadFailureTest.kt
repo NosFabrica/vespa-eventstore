@@ -25,6 +25,7 @@ import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -97,5 +98,28 @@ class VespaReadFailureTest {
             assertEquals(1, hits.size, "the retry should have recovered the read")
             assertEquals("1".repeat(64), hits.single().id)
             assertEquals(0, mock.abortBodiesMidStream, "both aborts should have been consumed")
+        }
+
+    /** The answer real Vespa gives some searches under overload: status 200, no body. */
+    @Test
+    fun `an empty 200 is retried like the overload it is`() =
+        runBlocking {
+            index.put(doc("1".repeat(64)))
+            mock.emptyAnswers = 2
+
+            val hits = withTimeout(20_000) { index.search(EventQuery(limit = 10)) }
+
+            assertEquals("1".repeat(64), hits.single().id)
+            assertEquals(0, mock.emptyAnswers, "both empty answers should have been consumed")
+        }
+
+    @Test
+    fun `an engine answering only empty 200s fails the read as a transport failure`() =
+        runBlocking {
+            mock.emptyAnswers = 99
+
+            val failure = withTimeout(20_000) { runCatching { index.search(EventQuery(limit = 10)) }.exceptionOrNull() }
+
+            assertTrue(failure is IOException, "expected a transport failure, got $failure")
         }
 }
