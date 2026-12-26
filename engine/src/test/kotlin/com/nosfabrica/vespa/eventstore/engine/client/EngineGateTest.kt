@@ -197,6 +197,119 @@ class EngineGateTest {
         }
 
     @Test
+    fun `a node that dies over the memory line is still held to the lower one when it comes back`() =
+        runBlocking {
+            open()
+            usage = nodes(0.5, 0.91)
+            gate.readUsage()
+            heard(partial(83, 5))
+            usage = nodes(0.5)
+            gate.readUsage()
+            heard(whole())
+            usage = nodes(0.5, 0.89)
+            gate.readUsage()
+            nanos += SETTLE_NANOS + 1
+            heard(whole())
+            assertNull(state.corpus)
+            assertEquals(EngineGate.Reason.MEMORY, state.writes?.reason)
+            usage = nodes(0.5)
+            gate.readUsage()
+            assertNull(state.writes, "a node that left the cluster holds nothing")
+        }
+
+    @Test
+    fun `memory nobody can read is said, and an old reading does not pass for a new one`() =
+        runBlocking {
+            usage = null
+            gate.readUsage()
+            heard(whole())
+            assertNull(state.writes)
+            assertTrue(state.memoryUnread)
+            usage = nodes(0.5)
+            gate.readUsage()
+            assertFalse(state.memoryUnread)
+            now += EngineGate.MEMORY_STALE_MILLIS + 1
+            gate.readUsage()
+            assertTrue(state.memoryUnread, "the client keeps answering with its last good reading")
+        }
+
+    @Test
+    fun `an engine that stops answering in time is held after a few probes, client reads too`() =
+        runBlocking {
+            open()
+            answer = { throw IllegalStateException("vespa probe 504") }
+            repeat(EngineGate.UNANSWERED_LIMIT - 1) { gate.ask() }
+            assertNull(state.writes)
+            gate.ask()
+            assertEquals(EngineGate.Reason.UNANSWERED, state.writes?.reason)
+            assertEquals(EngineGate.Reason.UNANSWERED, state.reads?.reason)
+            heard(whole())
+            assertNull(state.writes)
+        }
+
+    @Test
+    fun `one query container down of two holds nothing, both down hold everything`() =
+        runBlocking {
+            val down = mutableSetOf(0)
+            val asked = ArrayList<Int>()
+            val two =
+                EngineGate(
+                    EngineGateSettings(),
+                    probe = {
+                        asked += it
+                        if (it in down) throw IOException("refused") else whole()
+                    },
+                    usage = { usage },
+                    recovery = RecoverySettle(SETTLE_NANOS) { nanos },
+                    nowMillis = { now },
+                    endpoints = 2,
+                )
+            two.readUsage()
+            repeat(4) { two.ask() }
+            assertNull(two.state.value.writes)
+            assertEquals(listOf(0, 1, 1, 1, 1), asked, "the one that answered is asked first")
+            down += 1
+            repeat(2) { two.ask() }
+            assertEquals(
+                EngineGate.Reason.UNREACHABLE,
+                two.state.value.reads
+                    ?.reason,
+            )
+        }
+
+    @Test
+    fun `what waited out a long hold resumes spread out, and looks again`() =
+        runBlocking {
+            open()
+            heard(partial(83, 5))
+            now += 5_000
+            val waiters = List(20) { async { gate.awaitCorpus() } }
+            val heavy = async { gate.awaitCorpus(heavy = true) }
+            repeat(50) { yield() }
+            nanos += SETTLE_NANOS + 1
+            heard(whole())
+            nanos += SETTLE_NANOS + 1
+            heard(whole())
+            repeat(50) { yield() }
+            assertTrue(waiters.any { !it.isCompleted }, "not all in one instant")
+            assertFalse(heavy.isCompleted)
+            withTimeout(10_000) { waiters.forEach { it.await() } }
+            withTimeout(10_000) { heavy.await() }
+        }
+
+    @Test
+    fun `a refusal names no host and no figure`() =
+        runBlocking {
+            open()
+            usage = nodes(0.5, 0.93)
+            gate.readUsage()
+            val write = assertFailsWith<EngineRefusesWrites> { gate.admitWrite(freesSpace = false) }.message!!
+            heard(partial(40, 5))
+            val read = assertFailsWith<PartialAnswer> { gate.admitRead(whole = true) }.message!!
+            for (said in listOf(write, read)) assertFalse("c1" in said || "0.9" in said || "40" in said, said)
+        }
+
+    @Test
     fun `a blocked feed holds writes whatever the memory`() =
         runBlocking {
             open()

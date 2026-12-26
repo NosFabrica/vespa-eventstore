@@ -115,9 +115,17 @@ class VespaEventStore internal constructor(
     /** What is held off the engine right now, and why; null for a store opened without a gate. */
     val gate: StateFlow<StoreGateState>? get() = eventIndex.gate?.state
 
-    /** Suspends until the whole corpus is searchable; at once for a store opened without a gate. */
-    suspend fun awaitCorpus() {
-        eventIndex.gate?.awaitCorpus()
+    /**
+     * Suspends until the whole corpus is searchable; at once for a store opened without a gate. After a hold the
+     * waiters resume spread over up to a minute, and [heavy] ones, jobs over the whole corpus, over the minutes after.
+     */
+    suspend fun awaitCorpus(heavy: Boolean = false) {
+        eventIndex.gate?.awaitCorpus(heavy)
+    }
+
+    /** [awaitCorpus], for a store that takes writes. */
+    suspend fun awaitWritable(heavy: Boolean = false) {
+        eventIndex.gate?.awaitWrites(heavy)
     }
 
     /** The engine's feed-health status line (bulk-ingest backpressure), for progress/status output. */
@@ -566,7 +574,7 @@ class VespaEventStore internal constructor(
             // The reconciler's and drainer's mutating batches take the store's
             // writer lock (the gate): repairs must not race live inserts'
             // recomputes.
-            val gate = WriteGate { store.withWriteLock(it) }
+            val gate = WriteGate.after({ eventIndex.gate?.awaitWrites() }) { store.withWriteLock(it) }
             // THE METERED INDEX, like everything else that reads through the
             // port. The reconciler was handed the raw one, so its corpus walks
             // — the heaviest read this store makes, hundreds of thousands of

@@ -22,6 +22,7 @@ package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
+import com.nosfabrica.vespa.eventstore.trust.WriteGate
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip10Notes.TextNoteEvent
@@ -29,10 +30,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -96,6 +99,29 @@ class StoreGateTest {
                 assertTrue(assertFailsWith<Exception> { store.insert(note(1)) }.isStoreRefusingWrites())
                 assertEquals(0, store.count(Filter(kinds = listOf(1))))
                 store.delete(Filter(ids = listOf(note(1).id)))
+            }
+        }
+
+    /** The background trust writes take this gate and never pass the store's own entry points. */
+    @Test
+    fun `trust writes wait out a hold before they take the writer lock`() =
+        runBlocking {
+            mock.metricsReply = memory(0.93)
+            open().use { store ->
+                store.until { it.writes?.reason == EngineGate.Reason.MEMORY }
+                var locked = false
+                val gate =
+                    WriteGate.after({ store.awaitWritable() }) {
+                        locked = true
+                        it()
+                    }
+                assertNull(withTimeoutOrNull(300) { gate.holding { } })
+                assertFalse(locked)
+            }
+            VespaEventStore.open(url = mock.url, autoDeploy = false).use { store ->
+                var wrote = false
+                WriteGate.after({ store.awaitWritable() }) { it() }.holding { wrote = true }
+                assertTrue(wrote)
             }
         }
 

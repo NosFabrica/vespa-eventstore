@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.Locale
+import kotlin.random.Random
 
 /**
  * What a client may ask of the engine right now, kept by one cheap query every few seconds: a
@@ -51,20 +52,34 @@ import java.util.Locale
  * - [State.reads]: less than [EngineGateSettings.readFloor] percent is searchable. No read is sent.
  * - [State.writes]: [State.corpus], or a node's memory is over the line, or its feed is blocked.
  *
- * Everything is held until the first answer. A probe that times out proves neither state, so the
- * last one stands; an engine that refuses connections twice running is down.
+ * Everything is held until the first answer. One probe that times out proves neither state, so the
+ * last one stands; [UNANSWERED_LIMIT] in a row, or every endpoint refusing connections twice
+ * running, hold everything. Work that waited out a hold resumes spread over a while ([waitOut]).
  */
 class EngineGate internal constructor(
     private val settings: EngineGateSettings,
-    private val probe: suspend () -> SearchRoot,
+    /** Asks one query endpoint, 0 until [endpoints]. */
+    private val probe: suspend (Int) -> SearchRoot,
     private val usage: suspend () -> EngineResources.Usage?,
     private val recovery: RecoverySettle,
     private val nowMillis: () -> Long = System::currentTimeMillis,
+    /** Query containers to try: one that is down says nothing of the content nodes while another answers. */
+    private val endpoints: Int = 1,
 ) {
-    /** Why something is held. */
-    enum class Reason { STARTING, UNREACHABLE, NODES_MISSING, SETTLING, MEMORY, FEED_BLOCKED }
+    /** Why something is held; [words] name no host and no figure, so a client may read them. */
+    enum class Reason(
+        val words: String,
+    ) {
+        STARTING("the storage has not been checked yet"),
+        UNREACHABLE("the storage is not answering"),
+        UNANSWERED("the storage is too slow to answer"),
+        NODES_MISSING("part of the storage is reloading"),
+        SETTLING("part of the storage came back moments ago"),
+        MEMORY("the storage is short of memory"),
+        FEED_BLOCKED("the storage is not accepting writes"),
+    }
 
-    /** One hold: why, in words an operator can act on, and since when. */
+    /** One hold: why, in words an operator can act on ([detail] names hosts, so it is not for clients), and since when. */
     data class Hold(
         val reason: Reason,
         val detail: String,
@@ -78,16 +93,25 @@ class EngineGate internal constructor(
         val corpus: Hold?,
         val reads: Hold?,
         val writes: Hold?,
+        /** No memory reading for [MEMORY_STALE_MILLIS]: a node filling up would not be noticed. */
+        val memoryUnread: Boolean = false,
     )
 
     private val lock = Any()
     private var seen: Seen? = null
     private var lastFailure: String? = null
     private var refusedConnections = 0
+    private var unanswered = 0
     private var mostNodes = 0
     private var lastUsage: EngineResources.Usage? = null
     private var usageAsked = false
     private val memoryHosts = HashSet<String>()
+
+    /** Nodes seen over the upper line and not yet under the lower one; a node that goes away keeps its place until the corpus is back. */
+    private val overMemory = HashSet<String>()
+
+    /** The endpoint that answered last, asked first; read and written by the probe loop alone. */
+    private var endpoint = 0
 
     private class Seen(
         val reachable: Int,
@@ -121,22 +145,34 @@ class EngineGate internal constructor(
     }
 
     internal suspend fun ask() {
-        try {
-            val root = withTimeoutOrNull(PROBE_DEADLINE_MILLIS) { probe() }
-            if (root == null) {
-                note { lastFailure = "the probe query timed out" }
-            } else {
-                answered(root)
+        var refused = 0
+        var failure = PROBE_TIMED_OUT
+        repeat(endpoints) { i ->
+            val at = (endpoint + i) % endpoints
+            try {
+                val root = withTimeoutOrNull(PROBE_DEADLINE_MILLIS) { probe(at) }
+                if (root != null) {
+                    endpoint = at
+                    answered(root)
+                    return
+                }
+                failure = PROBE_TIMED_OUT
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                refused++
+                failure = "${e.javaClass.simpleName}: ${e.message}"
+            } catch (e: Exception) {
+                failure = "${e.javaClass.simpleName}: ${e.message?.take(200)}"
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: IOException) {
-            note {
-                lastFailure = "${e.javaClass.simpleName}: ${e.message}"
-                if (++refusedConnections >= CONNECTIONS_REFUSED) seen = Seen(0, 0)
+        }
+        note {
+            lastFailure = failure
+            if (refused < endpoints) {
+                unanswered++
+            } else if (++refusedConnections >= CONNECTIONS_REFUSED) {
+                seen = Seen(0, 0)
             }
-        } catch (e: Exception) {
-            note { lastFailure = "${e.javaClass.simpleName}: ${e.message?.take(200)}" }
         }
     }
 
@@ -151,9 +187,22 @@ class EngineGate internal constructor(
             }
         note {
             usageAsked = true
-            read?.let { fresh ->
+            // A document with no node's memory in it is no reading.
+            read?.takeIf { fresh -> fresh.nodes.any { it.memory > 0.0 || it.feedBlocked } }?.let { fresh ->
                 lastUsage = fresh
+                markMemory(fresh)
                 fresh.nodes.filter { it.memory > 0.0 }.mapTo(memoryHosts) { it.host }
+            }
+        }
+    }
+
+    private fun markMemory(fresh: EngineResources.Usage) {
+        val holdAt = settings.memoryHold ?: return
+        for (node in fresh.nodes) {
+            if (node.memory >= holdAt || node.feedBlocked) {
+                overMemory += node.host
+            } else if (node.memory > 0.0 && node.memory < settings.memoryResume) {
+                overMemory -= node.host
             }
         }
     }
@@ -165,6 +214,7 @@ class EngineGate internal constructor(
         val timedOut = coverage.setFlags.any { it in RecoverySettle.TIMEOUTS }
         note {
             refusedConnections = 0
+            var usable = true
             when {
                 // Vespa reports coverage 100 over no nodes when none answered.
                 coverage.nodes == 0 && (lost || !timedOut) -> {
@@ -177,8 +227,9 @@ class EngineGate internal constructor(
                     lastFailure = null
                 }
 
-                root.errors.isNotEmpty() || coverage.missingDocuments -> {
-                    lastFailure = root.errors.firstOrNull()?.summary ?: "the probe query timed out"
+                root.errors.isNotEmpty() || coverage.missingDocuments || coverage.nodes == 0 -> {
+                    usable = false
+                    lastFailure = root.errors.firstOrNull()?.summary ?: PROBE_TIMED_OUT
                 }
 
                 else -> {
@@ -187,6 +238,7 @@ class EngineGate internal constructor(
                     lastFailure = null
                 }
             }
+            unanswered = if (usable) 0 else unanswered + 1
         }
     }
 
@@ -202,8 +254,9 @@ class EngineGate internal constructor(
                     nodes = seen?.nodes ?: 0,
                     corpus = corpus,
                     // A settling node's documents are all counted reachable, so a client read goes through.
-                    reads = corpus?.takeIf { reachable < settings.readFloor || seen == null }?.let { Hold(it.reason, it.detail, was.reads?.sinceMillis ?: nowMillis()) },
-                    writes = (corpus ?: memoryHold(was.writes))?.let { Hold(it.reason, it.detail, was.writes?.sinceMillis ?: nowMillis()) },
+                    reads = corpus?.takeIf { reachable < settings.readFloor || seen == null || it.reason == Reason.UNANSWERED }?.let { Hold(it.reason, it.detail, was.reads?.sinceMillis ?: nowMillis()) },
+                    writes = (corpus ?: memoryHold())?.let { Hold(it.reason, it.detail, was.writes?.sinceMillis ?: nowMillis()) },
+                    memoryUnread = settings.memoryHold != null && usageAsked && (lastUsage?.let { nowMillis() - it.atMillis > MEMORY_STALE_MILLIS } ?: true),
                 )
         }
 
@@ -214,6 +267,7 @@ class EngineGate internal constructor(
         val awaitingMemory = settings.memoryHold != null && !usageAsked
         return when {
             seen.nodes == 0 -> Hold(Reason.UNREACHABLE, "no content node is answering" + lastFailure?.let { " ($it)" }.orEmpty(), since)
+            unanswered >= UNANSWERED_LIMIT -> Hold(Reason.UNANSWERED, "$unanswered probes in a row had no usable answer" + lastFailure?.let { " ($it)" }.orEmpty(), since)
             seen.reachable < 100 -> Hold(Reason.NODES_MISSING, missingDetail(seen), since)
             recovery.settling() -> Hold(Reason.SETTLING, "a content node came back moments ago and its documents may not all be searchable yet", since)
             awaitingMemory -> Hold(Reason.STARTING, "the content nodes' memory has not been read yet", since)
@@ -228,21 +282,40 @@ class EngineGate internal constructor(
         return "${seen.reachable}% of the corpus is searchable, ${seen.nodes}$of content node(s) answering$names"
     }
 
-    private fun memoryHold(was: Hold?): Hold? {
+    /** Asked only while the whole corpus is searchable, so a node with no reading then has left the cluster. */
+    private fun memoryHold(): Hold? {
         val nodes = lastUsage?.nodes ?: return null
         nodes.firstOrNull { it.feedBlocked }?.let { return Hold(Reason.FEED_BLOCKED, "the engine has blocked feed on ${it.host} (memory ${share(it.memory)}, disk ${share(it.disk)})", 0) }
         val holdAt = settings.memoryHold ?: return null
-        val worst = nodes.maxByOrNull { it.memory } ?: return null
-        val line = if (was?.reason == Reason.MEMORY || was?.reason == Reason.FEED_BLOCKED) settings.memoryResume else holdAt
-        if (worst.memory < line) return null
+        overMemory.retainAll(nodes.filter { it.memory > 0.0 }.mapTo(HashSet()) { it.host })
+        val worst = nodes.filter { it.host in overMemory }.maxByOrNull { it.memory } ?: return null
         return Hold(Reason.MEMORY, "${worst.host} is at memory ${share(worst.memory)} (held from ${share(holdAt)}, resumes under ${share(settings.memoryResume)})", 0)
     }
 
     private fun share(value: Double) = String.format(Locale.ROOT, "%.3f", value)
 
-    /** Suspends until the whole corpus is searchable and settled. */
-    suspend fun awaitCorpus() {
-        states.first { it.corpus == null }
+    /** Suspends until the whole corpus is searchable and settled; [heavy] as in [waitOut]. */
+    suspend fun awaitCorpus(heavy: Boolean = false) = waitOut(heavy) { it.corpus }
+
+    /** Suspends until writes are taken; [heavy] as in [waitOut]. */
+    suspend fun awaitWrites(heavy: Boolean = false) = waitOut(heavy) { it.writes }
+
+    /**
+     * Suspends while [hold] stands. Everything that waited would otherwise resume in the same instant, on a node
+     * whose caches are cold, so each waiter then takes a random share of a tenth of the hold, a minute at most, and
+     * looks again. [heavy] is a job over the whole corpus: it lets the others go first and spreads up to five times
+     * as far.
+     */
+    private suspend fun waitOut(
+        heavy: Boolean,
+        hold: (State) -> Hold?,
+    ) {
+        while (true) {
+            val held = hold(states.value) ?: return
+            states.first { hold(it) == null }
+            val spread = ((nowMillis() - held.sinceMillis) / 10).coerceIn(0, SPREAD_MAX_MILLIS)
+            delay(if (heavy) spread + Random.nextLong(4 * spread + 1) else Random.nextLong(spread + 1))
+        }
     }
 
     /**
@@ -258,10 +331,10 @@ class EngineGate internal constructor(
         val held = hold(states.value) ?: return
         val background = waits || settings.readsWait || currentActivity() in BACKGROUND
         if (background && currentCoroutineContext()[WriterLockHeld.Key] == null) {
-            states.first { hold(it) == null }
+            waitOut(heavy = currentActivity() in HEAVY, ::hold)
             return
         }
-        throw PartialAnswer("not asked: ${held.detail}", PartialAnswer.NOT_READY)
+        throw PartialAnswer("not asked: ${held.reason.words}", PartialAnswer.NOT_READY)
     }
 
     /**
@@ -271,7 +344,7 @@ class EngineGate internal constructor(
     fun admitWrite(freesSpace: Boolean) {
         val now = states.value
         val held = (if (freesSpace) now.corpus else now.writes) ?: return
-        throw EngineRefusesWrites("writes are held: ${held.detail}")
+        throw EngineRefusesWrites("writes are held: ${held.reason.words}")
     }
 
     internal fun close() = scope.cancel()
@@ -287,8 +360,20 @@ class EngineGate internal constructor(
         /** One refused connection may be a pooled one the engine closed. */
         private const val CONNECTIONS_REFUSED = 2
 
+        /** About 25 s of an engine that answers no id lookup in time: a node thrashing, not one slow query. */
+        const val UNANSWERED_LIMIT = 3
+
+        /** Four readings missed. */
+        const val MEMORY_STALE_MILLIS = 60_000L
+
+        private const val SPREAD_MAX_MILLIS = 60_000L
+
+        private const val PROBE_TIMED_OUT = "the probe query timed out"
+
         /** Work nobody is waiting on, so it waits out a hold where a client read fails. */
         private val BACKGROUND = setOf(Activity.Drain, Activity.Reconcile, Activity.Sweep, Activity.GuardRefresh)
+
+        private val HEAVY = setOf(Activity.Reconcile, Activity.Sweep)
     }
 }
 

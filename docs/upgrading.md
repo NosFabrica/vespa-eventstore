@@ -17,17 +17,26 @@ nothing (every 5 s, every 2 s while held) and holds work by the coverage of its 
 - **Every read** under `readFloor` percent of the corpus (50).
 - **Inserts** while a node's memory is at `memoryHold` (0.90, below Vespa's own feed block) until
   every node is under `memoryResume` (0.88), and while the engine reports its feed blocked. Deletes
-  go through, since they free space.
+  go through, since they free space. A node that went over the line and then died still has to come
+  back under `memoryResume`. The background trust writes (drain, reconcile, re-keying) wait too.
+
+`store.gate.value.memoryUnread` is true while no memory reading has arrived for a minute: writes then
+go on with nothing watching the memory. With several query endpoints the probe goes to the next one
+when one does not answer, so a dead query container holds nothing.
 
 A held write throws what a blocked feed throws (`isStoreRefusingWrites()`); a held read throws a
 `PartialAnswer` that `isStoreNotReady()` names, and sends nothing. Drains, reconciles, sweeps and
 document walks wait instead, unless they hold a writer lock; `readsWait = true` makes every read wait,
-for a process with no clients. `store.gate` is the state, `telemetry().gate` carries it, and
-`awaitCorpus()` waits for a whole corpus.
+for a process with no clients. `store.gate` is the state, `telemetry().gate` carries it,
+`awaitCorpus()` waits for a whole corpus and `awaitWritable()` for a store that takes writes.
+Whatever waited resumes spread over a tenth of the hold, up to a minute; reconciles, sweeps and
+callers that say `heavy = true` start after that, over up to five minutes. The errors a held request
+throws name no host and no figure; those are in the state's `detail`, which is for operators.
 
 What it does not do: Vespa's own replay costs what it costs, a write already started runs to its
-end, and a hole shorter than the probe interval is not seen. A probe that times out changes nothing,
-so a slow but whole cluster is not held.
+end, and a hole shorter than the probe interval is not seen. One probe that times out changes nothing;
+three in a row (about 25 s) hold everything until one is answered, since a node that hangs never
+reports itself missing.
 
 ## A dying node no longer closes client reads; a rejoining one no longer counts short (2026-12)
 

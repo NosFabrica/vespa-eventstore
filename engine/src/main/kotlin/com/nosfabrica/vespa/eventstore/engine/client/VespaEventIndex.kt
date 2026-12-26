@@ -359,7 +359,12 @@ class VespaEventIndex(
     private val gateHttp: VespaHttp? = gateSettings?.let { VespaHttp() }
 
     /** Null unless this index was opened with one. */
-    val gate: EngineGate? = gateSettings?.let { EngineGate(it, ::probeEngine, resources::usage, recovery) }
+    val gate: EngineGate? =
+        gateSettings?.let {
+            // Its own readings too, or queries held by a dying node would hide that node's memory.
+            val memory = EngineResources(gateHttp!!, EndpointRotation(queryEndpoints, baseUrl)::next)
+            EngineGate(it, ::probeEngine, memory::usage, recovery, endpoints = searchApi.urls.size)
+        }
 
     private val visits =
         VespaVisits(http, ::documentEndpoint, visitSlices, visitConcurrency, visitStreaming, clusters, authorClusters::verify) {
@@ -477,7 +482,7 @@ class VespaEventIndex(
     }
 
     /** The gate's question, over the serving clusters; asked once, since the gate asks again by itself. */
-    private suspend fun probeEngine(): SearchRoot {
+    private suspend fun probeEngine(endpoint: Int): SearchRoot {
         val scoped = authorClusters.clustersFor(authors = null)?.let { scopedYql(EngineGate.PROBE_YQL, it) }
         val body =
             buildJsonObject {
@@ -486,7 +491,7 @@ class VespaEventIndex(
                 put("hits", 0)
                 put("timeout", EngineGate.PROBE_TIMEOUT)
             }
-        val resp = gateHttp!!.postJsonOnce("${queryEndpoint()}/search/", body.toString())
+        val resp = gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
         // A 503 or 504 can carry the coverage block too, and that is the answer. Without one it is a container
         // shedding load, which says nothing of the content nodes.
         check(resp.statusCode() < 400 || "\"coverage\"" in resp.body()) { "vespa probe ${resp.statusCode()}: ${resp.body().take(200)}" }
