@@ -4037,7 +4037,18 @@ class VespaEventIndex(
     ): SearchRoot {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
         val sent = if (EventYql.P_MATCH_PHASE_MAX_HITS in vq.params && servingNodes.get() != 1) vq.copy(params = vq.params - EventYql.P_MATCH_PHASE_MAX_HITS) else vq
-        val envelope = queryBody(sent, hits).decodeSearch()
+        var envelope = queryBody(sent, hits).decodeSearch()
+        // A HIT REMOVED WHILE IT WAS READ: matched, then deleted or replaced before its summary was
+        // fetched, which Vespa answers as an error beside every other hit ([SearchError.emptySummary]).
+        // Asked again, since the document that is gone no longer matches. Refused outright, about
+        // one read in ten of an author whose articles were being replaced failed.
+        var reasks = 0
+        while (reasks < REMOVED_HIT_REASKS && envelope.root.errors.isNotEmpty() && envelope.root.errors.all { it.emptySummary }) {
+            publish(vq, envelope.root, envelope.timing, currentActivity())
+            IngestStats.tick(REMOVED_HIT_STAGE)
+            delay(REMOVED_HIT_WAIT_MS * reasks++)
+            envelope = queryBody(sent, hits).decodeSearch()
+        }
         val root = envelope.root
         root.coverage.nodes
             .takeIf { it > 0 }
@@ -4433,6 +4444,15 @@ class VespaEventIndex(
          * query; small enough (40 KB an array) to send on every one of them.
          */
         internal const val FIRST_ASK_HITS = 10_000
+
+        /** How many times [searchRootOnce] asks again when a hit was removed between its match and its summary. */
+        private const val REMOVED_HIT_REASKS = 5
+
+        /** The wait before each such ask, times the asks already made: the first goes at once. */
+        private const val REMOVED_HIT_WAIT_MS = 10L
+
+        /** Ticked per such ask. */
+        internal const val REMOVED_HIT_STAGE = "search.removed.reask"
 
         /** How many times [searchSized] asks again when writes outgrew its last count. */
         private const val MAX_SIZED_REASKS = 4

@@ -274,6 +274,12 @@ class MockVespaEngine(
     @Volatile var nodeDying: Boolean = false
 
     /**
+     * How many of the next searches answer as real Vespa does when a document they matched is
+     * removed before its summary is fetched: the other hits, and one [REMOVED_HIT_ERRORS] beside them.
+     */
+    val removedHitAnswers = AtomicInteger()
+
+    /**
      * An operator-capped query profile (`maxHits` below the match set, the
      * multi-node survival move): serve at most this many hits with the
      * coverage complete and `totalCount` still the whole match set — real
@@ -868,11 +874,17 @@ class MockVespaEngine(
     private fun search(params: Map<String, String>): Reply {
         if (contentUnreachable) return Reply(200, CONTENT_UNREACHABLE)
         val reply = searchAnswer(params)
-        if (!nodeDying || reply.status != 200) return reply
-        // The answer as it was, plus the dying node's error beside it.
+        if (reply.status != 200) return reply
+        val errors =
+            when {
+                nodeDying -> NODE_DYING_ERRORS
+                removedHitAnswers.getAndUpdate { maxOf(0, it - 1) } > 0 -> REMOVED_HIT_ERRORS
+                else -> return reply
+            }
+        // The answer as it was, plus the error beside it.
         val root = Json.parseToJsonElement(reply.body).jsonObject
         val inner = root.getValue("root").jsonObject
-        return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(NODE_DYING_ERRORS))))).toString())
+        return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(errors))))).toString())
     }
 
     private fun searchAnswer(params: Map<String, String>): Reply {
@@ -1465,6 +1477,11 @@ class MockVespaEngine(
         const val NODE_DYING_ERRORS =
             """[{"code":10,"summary":"Backend communication error","source":"content",""" +
                 """"message":"Error response from rpc node connection to vespa-container:19121: Connection error"}]"""
+
+        /** [removedHitAnswers]' error, as Vespa 8.763.13 sent it (the hit's description cut). */
+        const val REMOVED_HIT_ERRORS =
+            """[{"code":13,"summary":"Empty document summaries","source":"content",""" +
+                """"message":"Missing hit summary data for summary [presentation] for [hit index:content/0/e607d143d18d5a5d47ab5795]"}]"""
 
         /** Max docs per visit response — small enough that tests always cross a page boundary. */
         const val VISIT_PAGE_CAP = 7

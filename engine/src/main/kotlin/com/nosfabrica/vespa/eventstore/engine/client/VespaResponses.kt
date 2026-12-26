@@ -259,8 +259,16 @@ internal class SearchError(
      */
     val backendCommunication: Boolean get() = code == BACKEND_COMMUNICATION_ERROR
 
+    /**
+     * Vespa's `EMPTY_DOCUMENTS` (13), "Missing hit summary data": the content node answered, but no
+     * longer held a document it had matched. A write that removed it in between, not an outage: a
+     * node that does not answer the summary fetch is [backendCommunication].
+     */
+    val emptySummary: Boolean get() = code == EMPTY_DOCUMENTS
+
     companion object {
         const val BACKEND_COMMUNICATION_ERROR = 10
+        const val EMPTY_DOCUMENTS = 13
     }
 }
 
