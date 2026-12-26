@@ -17,6 +17,10 @@ other writer waited with it. Now such a request ends as an `IOException` ("vespa
 - **A batch of writes sent outside a lock** after 10 minutes, and it is not sent again: it may have been
   applied. Batches under a lock were bounded already.
 
+- **Writes through the feed client** (removes, and what the batch path hands back) stop at the first
+  one an engine leaves unanswered instead of sending the rest a window at a time: 500 removes on a
+  paused Vespa held their caller 210 s before and 60 s now.
+
 A read under an `EngineDeadline` is as it was: its deadline plus 10 s. Relays answering clients
 should still set one.
 
