@@ -203,10 +203,10 @@ internal class VespaBatchFeed(
         // Under a writer lock, the batch names [timeout] and is given up on past [callBoundFor]:
         // unanswered by then is an IOException, so the batch is handed back like any other that
         // failed whole, and under the lock that is one try ([VespaHttp.send]). Unlocked (a write
-        // outside a store commit), neither: the handler's own default and no client bound, as
-        // before the mark was read here. Holding nobody, a slow batch costs no other writer
-        // anything, and a bound would only re-POST a batch the handler may still be applying,
-        // through send()'s unlocked retries, then re-put it through the feed client.
+        // outside a store commit), the handler's own default (30 s + 5 s) and only the client's
+        // far-off [VespaHttp.ANSWER_WAIT]: holding nobody, a slow batch costs no other writer
+        // anything. Past that the request is lost, and it THROWS rather than being handed back:
+        // minutes on, a re-put could undo what a later write has made of the same documents.
         val locked = currentCoroutineContext()[WriterLockHeld.Key] != null
         // Under the lock a CANCELLED caller waits for the answer too, as [VespaFeed.sendAll]: the
         // handler applies a batch it has read whether or not anyone still waits, and one landing
@@ -214,7 +214,7 @@ internal class VespaBatchFeed(
         val resp =
             runCatching {
                 if (locked) withContext(NonCancellable) { http.post(lockedUrl(), body, callTimeout = callBoundFor(body)) } else http.post(endpoint() + PATH, body)
-            }.getOrNull() ?: return unanswered()
+            }.onFailure { if (it is EngineNeverAnswered) throw it }.getOrNull() ?: return unanswered()
         when (resp.statusCode()) {
             200 -> {}
 

@@ -96,6 +96,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.ceil
+import kotlin.time.toJavaDuration
+import kotlin.time.toKotlinDuration
 
 /**
  * The real [EventIndex]: Vespa over HTTP. Writes go through Vespa's official
@@ -313,6 +315,10 @@ class VespaEventIndex(
     recoveryClock: () -> Long = System::nanoTime,
     /** Holds reads and writes off an engine that is not ready ([EngineGate]); null, the default, holds nothing. Last. */
     gateSettings: EngineGateSettings? = null,
+    /** How long a request waits for the engine's answer before it counts as lost ([VespaHttp.ANSWER_WAIT]). Last. */
+    answerWait: Duration = VespaHttp.ANSWER_WAIT.toJavaDuration(),
+    /** [answerWait] under a writer lock ([VespaHttp.LOCKED_ANSWER_WAIT]). Last, beside it. */
+    lockedAnswerWait: Duration = VespaHttp.LOCKED_ANSWER_WAIT.toJavaDuration(),
 ) : EventIndex {
     private val recovery = RecoverySettle(recoverySettleMillis * 1_000_000L, recoveryClock)
 
@@ -339,7 +345,7 @@ class VespaEventIndex(
 
     private val feed = VespaFeed(documentApi.urls, eager = eagerFeed, tuning = tuning)
 
-    private val http = VespaHttp()
+    private val http = VespaHttp(answerWait = answerWait.toKotlinDuration(), lockedAnswerWait = lockedAnswerWait.toKotlinDuration())
 
     /**
      * The headroom probe, on the endpoint this client already uses:

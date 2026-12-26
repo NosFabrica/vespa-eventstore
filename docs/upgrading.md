@@ -4,6 +4,22 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A request the engine loses no longer waits forever (2026-12)
+
+An overloaded Vespa loses some requests outright: no answer ever, on a connection that otherwise
+works. A read with no `EngineDeadline` waited on one until a restart, and under a writer lock every
+other writer waited with it. Now such a request ends as an `IOException` ("vespa gave no answer in
+..."):
+
+- **A read** after 10 minutes, asked once more first, so a caller hears within 20. The slowest single
+  query recorded for this store took about 33 s; one that needs more than 10 minutes now fails.
+- **Under a writer lock** after 2 minutes, asked once, and the lock is released.
+- **A batch of writes sent outside a lock** after 10 minutes, and it is not sent again: it may have been
+  applied. Batches under a lock were bounded already.
+
+A read under an `EngineDeadline` is as it was: its deadline plus 10 s. Relays answering clients
+should still set one.
+
 ## Vespa no longer compacts its lid space, which made reads miss documents: REDEPLOY (2026-12)
 
 After removes free more than 1% of a content node's document slots, Vespa moves live documents
