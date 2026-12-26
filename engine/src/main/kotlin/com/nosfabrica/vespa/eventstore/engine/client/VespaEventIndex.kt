@@ -4850,9 +4850,11 @@ class VespaEventIndex(
          *
          * 500 is under 60% of the slowest healthy rate, so a healthy chunk drains inside its
          * deadline with room, and a full chunk's deadline is 5 + 8.2 = 13.2 s, under the
-         * [FEED_TIMEOUT] it replaces. The lock stays bounded: a re-put that fails throws at its
-         * first failing chunk, so a commit waits at most one chunk's deadline past the work an
-         * engine writing faster than this did.
+         * [FEED_TIMEOUT] it replaces. The lock stays bounded: a re-put throws at its first failing
+         * chunk, and a chunk stops being handed over at the first put the engine leaves unanswered
+         * ([VespaFeed.sendAll]), so a commit waits one deadline, at most about two, past the work
+         * an engine writing faster than this did. Before that stop it was a deadline for every
+         * window (64 puts by default) of the chunk.
          */
         const val LOCKED_FALLBACK_PUTS_PER_SECOND = 500L
 

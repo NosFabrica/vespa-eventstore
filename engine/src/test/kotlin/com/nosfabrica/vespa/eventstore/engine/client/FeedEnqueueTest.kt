@@ -20,6 +20,9 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import ai.vespa.feed.client.DocumentId
+import ai.vespa.feed.client.FeedException
+import ai.vespa.feed.client.OperationParameters
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationCells
@@ -31,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import kotlin.test.AfterTest
@@ -130,8 +134,54 @@ class FeedEnqueueTest {
         }
     }
 
+    /**
+     * A frozen engine costs a write about one deadline, not one per window: [OPS] operations through a
+     * window of [WINDOW] took ten before the hand-over stopped at the first one left unanswered.
+     */
+    @Test
+    fun aWriteTheEngineStopsAnsweringStopsHandingOperationsOver() {
+        withFeed { feed ->
+            val started = System.nanoTime()
+            val failure = runBlocking { runCatching { feed.sendAll(ids) { feed.client.remove(docId(it), DEADLINE) } }.exceptionOrNull() }
+            val ms = (System.nanoTime() - started) / 1_000_000
+            println("[FeedEnqueueTest] $OPS removes on a frozen engine, deadline 1000 ms, window $WINDOW: $ms ms, ${mock.heldWrites} reached it")
+
+            assertTrue(failure is FeedException, "the failure is thrown, never a list shorter than the items: $failure")
+            assertTrue(ms < 5_000, "a write held its caller $ms ms over a 1,000 ms deadline")
+            assertTrue(feed.idle(), "and nothing it sent is still in flight")
+        }
+    }
+
+    /** An unknown column and an absent document are answers a caller reads one by one, and recovers from. */
+    @Test
+    fun aRefusedOperationDoesNotStopTheRest() {
+        gate.countDown()
+        withFeed { feed ->
+            for (status in listOf(400, 404)) {
+                mock.answerWhere = { method, _, _ -> if (method == "DELETE") status else null }
+                val sent = runBlocking { feed.sendAll(ids) { feed.client.remove(docId(it), DEADLINE) } }
+                assertEquals(OPS, sent.size, "every operation was handed over past a $status")
+                assertTrue(sent.all { it.isCompletedExceptionally }, "fixture: each was refused with $status")
+            }
+        }
+    }
+
+    private fun withFeed(block: (VespaFeed) -> Unit) {
+        val feed = VespaFeed(listOf(mock.url), tuning = tuning)
+        try {
+            block(feed)
+        } finally {
+            gate.countDown()
+            feed.close()
+        }
+    }
+
+    private fun docId(id: String) = DocumentId.of("event", "event", id)
+
     private companion object {
         const val OPS = 20
+
+        val DEADLINE: OperationParameters = OperationParameters.empty().timeout(Duration.ofSeconds(1))
 
         /** The throttle window at one connection: `StaticThrottler.minInflight`, 2 x 1 x 1. */
         const val WINDOW = 2
