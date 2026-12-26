@@ -27,9 +27,10 @@ import com.nosfabrica.vespa.eventstore.engine.client.EngineRefusesWrites
  * now: Vespa blocks external feed for the whole content cluster once a node passes its disk or
  * memory limit, until an operator frees space. A failure of the engine, not of any event in the
  * write, so a caller isolating a bad event by retrying smaller parts of a batch gains nothing, and
- * its publishers should hear "try again later", not "your event was refused".
+ * its publishers should hear "try again later", not "your event was refused". A write the store's
+ * own gate holds ([StoreGateSettings]), or one whose reads it holds, is the same fact.
  *
  * The facade's name for it, so a consumer need not reach into the engine. Up to eight causes
  * deep: a write path may wrap the engine's failure in its own.
  */
-fun Throwable.isStoreRefusingWrites(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is EngineRefusesWrites }
+fun Throwable.isStoreRefusingWrites(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is EngineRefusesWrites } || isStoreNotReady()

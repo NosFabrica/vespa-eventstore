@@ -216,6 +216,9 @@ class PartialAnswer(
         /** The label of an answer the engine reported errors beside ([refuseErrors]). */
         const val ERRORS = "errors"
 
+        /** The label of a read never sent, because [EngineGate] knew the engine could not answer it. */
+        const val NOT_READY = "not-ready"
+
         /** The label of a read refused because its observer's lens could not be resolved from a degraded cluster. */
         const val LENS = "lens"
 

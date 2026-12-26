@@ -40,5 +40,14 @@ internal fun interface WriteGate {
     companion object {
         /** For a caller already inside the writer lock: no second acquisition. */
         val DIRECT = WriteGate { it() }
+
+        /** [lock], taken once [ready] returns: a store holding its writes is waited out with nobody queued behind the wait. */
+        fun after(
+            ready: suspend () -> Unit,
+            lock: WriteGate,
+        ) = WriteGate {
+            ready()
+            lock.holding(it)
+        }
     }
 }

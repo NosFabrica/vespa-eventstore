@@ -4,6 +4,46 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A store can hold its work off a cluster that is reloading (2026-12)
+
+`VespaEventStore.open(gate = StoreGateSettings(...))`, off by default. A content node that dies of an
+OOM replays its transaction log for many minutes, and until now everything kept asking: every REQ,
+every insert's probes, every background walk. An opened gate asks one id lookup that matches
+nothing (every 5 s, every 2 s while held) and holds work by the coverage of its answer:
+
+- **Strict reads, walks and writes** until the whole corpus is searchable, and through the
+  `VESPA_RECOVERY_SETTLE_SECS` window after a node rejoins (so a hold ends about two minutes after
+  the node is back). A process that starts on a healthy cluster is held only until its first answer.
+- **Every read** under `readFloor` percent of the corpus (50).
+- **Inserts** while a node's memory is at `memoryHold` (0.90, below Vespa's own feed block) until
+  every node is under `memoryResume` (0.88), and while the engine reports its feed blocked. Deletes
+  go through, since they free space. A node that went over the line and then died still has to come
+  back under `memoryResume`. The background trust writes (drain, reconcile, re-keying) wait too.
+
+`store.gate.value.memoryUnread` is true while no memory reading has arrived for a minute: writes then
+go on with nothing watching the memory. With several query endpoints the probe goes to the next one
+when one does not answer, so a dead query container holds nothing.
+
+A held write throws what a blocked feed throws (`isStoreRefusingWrites()`); a held read throws a
+`PartialAnswer` that `isStoreNotReady()` names, and sends nothing. Drains, reconciles, sweeps and
+document walks wait instead, unless they hold a writer lock; `readsWait = true` makes every read wait,
+for a process with no clients. `store.gate` is the state, `telemetry().gate` carries it,
+`awaitCorpus()` waits for a whole corpus and `awaitWritable()` for a store that takes writes.
+Whatever waited resumes spread over a tenth of the hold, up to a minute; reconciles, sweeps and
+callers that say `heavy = true` start after that, over up to five minutes. The errors a held request
+throws name no host and no figure; those are in the state's `detail`, which is for operators.
+
+A search says when a node is missing; a document walk does not. Measured on a three-node Vespa
+8.763.13: with one node dead, and for up to 20 s after it rejoined, a visit answered 200 with that
+node's documents left out and nothing said. So each page of a walk (a streamed slice: about 1,024
+documents, or 5 s) counts only once a probe begun after it finds nothing held; otherwise it is
+dropped and read again from the same place after the hold. Without a gate a walk is as it was.
+
+What it does not do: Vespa's own replay costs what it costs, a write already started runs to its
+end, and a hole shorter than the probe interval is not seen. One probe that times out changes nothing;
+three in a row (about 25 s) hold everything until one is answered, since a node that hangs never
+reports itself missing.
+
 ## A dying node no longer closes client reads; a rejoining one no longer counts short (2026-12)
 
 Measured on a two-node Vespa 8.763.13 by stopping and killing one content node.

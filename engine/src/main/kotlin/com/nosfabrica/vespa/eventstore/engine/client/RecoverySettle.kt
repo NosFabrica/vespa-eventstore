@@ -90,8 +90,8 @@ internal class RecoverySettle(
         return nanoTime() - at < settleNanos
     }
 
-    private companion object {
-        const val NO_HOLE = -1
+    internal companion object {
+        private const val NO_HOLE = -1
 
         /** Degradations that are the query running out of time, not a node going: a slow query is not an outage. */
         val TIMEOUTS = setOf("timeout", "adaptive-timeout")
