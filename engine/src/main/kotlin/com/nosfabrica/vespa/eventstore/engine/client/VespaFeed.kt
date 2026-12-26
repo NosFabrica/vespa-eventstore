@@ -26,7 +26,10 @@ import ai.vespa.feed.client.FeedClientBuilder
 import ai.vespa.feed.client.OperationParameters
 import ai.vespa.feed.client.Result
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.future.await
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.util.concurrent.CompletableFuture
@@ -127,19 +130,24 @@ internal class VespaFeed(
 
     /**
      * The tuned client. Only construction and health live here; operations go through it, but
-     * HANDED to it by [enqueue] / [enqueueAll], never from a caller's own dispatcher.
+     * HANDED to it by [send] / [sendAll], never from a caller's own dispatcher.
      */
     val client: FeedClient get() = built.value
 
-    /**
-     * [op] run on [Dispatchers.IO]: one operation handed to [client]. See [enqueueAll].
-     */
-    suspend fun <R> enqueue(op: () -> R): R = withContext(Dispatchers.IO) { op() }
+    /** One operation handed to [client] and answered: [sendAll] of one. */
+    suspend fun send(op: () -> CompletableFuture<Result>): CompletableFuture<Result> = sendAll(listOf(Unit)) { op() }.single()
 
     /**
      * [op] applied to each of [items] in order on [Dispatchers.IO], cancellation checked before
-     * each: the futures (or whatever [op] returns) of operations handed to [client], in [items]'
-     * order.
+     * each: the futures of the operations handed to [client], in [items]' order, every one of
+     * them ANSWERED (stored, refused or timed out) by the time this returns or throws.
+     *
+     * WHATEVER WAS HANDED OVER IS WAITED OUT, for a cancelled caller too, and before one failed
+     * operation is reported. The store's rules are query-then-write under its lock, so a write
+     * still in flight when the lock is released is one the next holder's reads cannot see: a kind 5
+     * found none of a cancelled batch's events stored, removed nothing, and the batch then landed
+     * behind the tombstone. The client orders operations on one document, which does not help a
+     * remove that is never sent. Bounded by each operation's own deadline.
      *
      * Handing an operation to the client is NOT asynchronous once its throttle window is full.
      * `HttpRequestStrategy.acquireSlot` (vespa-feed-client 8.781.11) spins
@@ -163,20 +171,27 @@ internal class VespaFeed(
      * in-flight one BEFORE `acquireSlot`, and an interrupt there leaves that record standing, so
      * every later operation on the document would wait on a future that never completes. A
      * cancelled call therefore enqueues at most the one operation whose slot it is waiting for,
-     * then stops; what it already enqueued is in flight and lands (or fails) unawaited, as it
-     * does when a call is cancelled while awaiting. Order within [items] is enqueue order, which
+     * then stops handing over and waits for what it did. Order within [items] is enqueue order, which
      * is what the client's per-document ordering keys on.
      */
-    suspend fun <T, R> enqueueAll(
+    suspend fun <T> sendAll(
         items: List<T>,
-        op: (T) -> R,
-    ): List<R> =
-        withContext(Dispatchers.IO) {
-            items.map {
-                ensureActive()
-                op(it)
+        op: (T) -> CompletableFuture<Result>,
+    ): List<CompletableFuture<Result>> {
+        val sent = ArrayList<CompletableFuture<Result>>(items.size)
+        try {
+            withContext(Dispatchers.IO) {
+                for (item in items) {
+                    ensureActive()
+                    sent += op(item)
+                }
             }
+        } finally {
+            withContext(NonCancellable) { sent.forEach { val _ = runCatching { it.await() } } }
         }
+        currentCoroutineContext().ensureActive()
+        return sent
+    }
 
     init {
         if (eager) {

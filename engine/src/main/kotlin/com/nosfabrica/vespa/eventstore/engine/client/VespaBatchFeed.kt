@@ -22,12 +22,14 @@ package com.nosfabrica.vespa.eventstore.engine.client
 
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -206,9 +208,12 @@ internal class VespaBatchFeed(
         // anything, and a bound would only re-POST a batch the handler may still be applying,
         // through send()'s unlocked retries, then re-put it through the feed client.
         val locked = currentCoroutineContext()[WriterLockHeld.Key] != null
+        // Under the lock a CANCELLED caller waits for the answer too, as [VespaFeed.sendAll]: the
+        // handler applies a batch it has read whether or not anyone still waits, and one landing
+        // after the lock's release undid the deletion the next holder had just made.
         val resp =
             runCatching {
-                if (locked) http.post(lockedUrl(), body, callTimeout = callBoundFor(body)) else http.post(endpoint() + PATH, body)
+                if (locked) withContext(NonCancellable) { http.post(lockedUrl(), body, callTimeout = callBoundFor(body)) } else http.post(endpoint() + PATH, body)
             }.getOrNull() ?: return unanswered()
         when (resp.statusCode()) {
             200 -> {}

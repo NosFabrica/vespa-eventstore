@@ -573,8 +573,8 @@ class VespaEventIndex(
     private fun feedsEdge(): Boolean = bodyEdgeFeed && fallbacks.bodyEdgeAvailable
 
     /**
-     * The write-side twin of [SchemaFallbacks.withNearFallback]: await [ops],
-     * and if the engine refused a document for naming a near column it does not
+     * The write-side twin of [SchemaFallbacks.withNearFallback]: read the answers of
+     * [ops] (all in by now, [VespaFeed.sendAll]), and if the engine refused a document for naming a near column it does not
      * have, drop those columns and feed again.
      *
      * Without this net, upgrading the library against an already-serving cluster
@@ -602,9 +602,6 @@ class VespaEventIndex(
             try {
                 op.await()
             } catch (e: Throwable) {
-                // Await the rest before reacting: they are already in flight,
-                // and leaving futures unawaited would surface later as
-                // unhandled completions on an unrelated call.
                 if (!fallbacks.isMissingFedColumn(e.message)) throw refusalOf(e)
                 refused = e
             }
@@ -615,13 +612,12 @@ class VespaEventIndex(
         // one flag for good.
         var attempt = 0
         while (true) {
-            val retry = feed.enqueueAll(docs) { putOp(it, params) }
+            val retry = feed.sendAll(docs) { putOp(it, params) }
             try {
                 retry.forEach { it.await() }
                 return
             } catch (e: Throwable) {
                 if (++attempt > FED_COLUMN_GENERATIONS || !fallbacks.isMissingFedColumn(e.message)) throw refusalOf(e)
-                retry.forEach { val _ = runCatching { it.await() } }
             }
         }
     }
@@ -630,7 +626,7 @@ class VespaEventIndex(
 
     override suspend fun put(doc: EventDoc) {
         if (putDirect(doc)) return
-        awaitPuts(listOf(doc), listOf(feed.enqueue { putOp(doc) }))
+        awaitPuts(listOf(doc), listOf(feed.send { putOp(doc) }))
     }
 
     /**
@@ -727,7 +723,7 @@ class VespaEventIndex(
      * still threw. What the client keeps in flight is its throttler's window
      * (`targetInflight`), not `connections x streams`: see [FEED_CHUNK]. Past
      * that window an enqueue WAITS for a slot, on the enqueuing thread, which
-     * is why every operation here is handed over through [VespaFeed.enqueueAll].
+     * is why every operation here is handed over through [VespaFeed.sendAll].
      */
     override suspend fun putAll(docs: List<EventDoc>) {
         // Batched first when it is on: whatever it does not confirm stored goes the feed client's
@@ -753,7 +749,7 @@ class VespaEventIndex(
         val handedBack = batchFeed?.available == true
         rest.chunked(FEED_CHUNK).forEach { chunk ->
             val params = if (handedBack) fallbackParams(chunk.size) else feedParams()
-            awaitPuts(chunk, feed.enqueueAll(chunk) { putOp(it, params) }, params)
+            awaitPuts(chunk, feed.sendAll(chunk) { putOp(it, params) }, params)
         }
     }
 
@@ -781,7 +777,7 @@ class VespaEventIndex(
         // own operation (the test-and-set condition), so it carries its own.
         suspend fun attempt(): Result =
             feed
-                .enqueue {
+                .send {
                     feed.client.put(
                         DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, address),
                         doc.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable),
@@ -859,9 +855,9 @@ class VespaEventIndex(
             var refusals = 0
             while (pending.isNotEmpty()) {
                 val params = if (handedBack) fallbackParams(pending.size) else feedParams()
-                // Handed over through enqueueAll like every feed operation: past the client's
+                // Handed over through sendAll like every feed operation: past the client's
                 // throttle window a hand-over sleeps on its thread, which was the caller's here.
-                val ops = feed.enqueueAll(pending) { ifStoredOp(it, params) }
+                val ops = feed.sendAll(pending) { ifStoredOp(it, params) }
                 val refused = ArrayList<EventDoc>()
                 var failure: Throwable? = null
                 // Every op is awaited before anything is thrown: they are in
@@ -904,7 +900,7 @@ class VespaEventIndex(
         // Under address-keying the doc may live at an address docid, so resolve
         // it before removing.
         val docId = if (addressKeyed) get(id)?.let { docIdOf(it) } ?: id else id
-        feed.enqueue { removeOp(docId) }.await()
+        feed.send { removeOp(docId) }.await()
     }
 
     /** All removes in flight together over HTTP/2, like [putAll]. */
@@ -925,13 +921,13 @@ class VespaEventIndex(
             if (docs.isNotEmpty()) removeDocs(docs)
             return
         }
-        ids.chunked(FEED_CHUNK).forEach { chunk -> feed.enqueueAll(chunk, ::removeOp).forEach { it.await() } }
+        ids.chunked(FEED_CHUNK).forEach { chunk -> feed.sendAll(chunk, ::removeOp).forEach { it.await() } }
     }
 
     /** Bulk remove with the docs in hand: the docid comes straight from each doc, so no address-keyed resolve-by-get per id. Chunked like [putAll]. */
     override suspend fun removeDocs(docs: List<EventDoc>) {
         docs.chunked(FEED_CHUNK).forEach { chunk ->
-            feed.enqueueAll(chunk) { removeOp(docIdOf(it)) }.forEach { it.await() }
+            feed.sendAll(chunk) { removeOp(docIdOf(it)) }.forEach { it.await() }
         }
     }
 
@@ -4788,7 +4784,7 @@ class VespaEventIndex(
          * of [LOCKED_FALLBACK_TIMEOUT]: 500 puts a second.
          *
          * Why it needs one: the feed client starts an operation's deadline when it is HANDED the
-         * operation, which [VespaFeed.enqueueAll] does just before the operation waits for a slot
+         * operation, which [VespaFeed.sendAll] does just before the operation waits for a slot
          * in the throttle window (vespa-feed-client 8.781.11: the `HttpRequest`, and its
          * deadline, are built before `HttpRequestStrategy.acquireSlot`). So a put waits out every
          * put of its chunk the window let ahead of it, up to the whole chunk once the window
@@ -4832,7 +4828,7 @@ class VespaEventIndex(
          * endpoints (64 with the default 32 connections), is held there by
          * pushback, and may climb to 256x that (vespa-feed-client 8.781.11,
          * `StaticThrottler` / `DynamicThrottler`). An enqueue past it waits on
-         * the enqueuing thread for a slot ([VespaFeed.enqueueAll]). What the
+         * the enqueuing thread for a slot ([VespaFeed.sendAll]). What the
          * transport can carry at once is connections x streams (32 x 128 =
          * 4096 by default), which is this chunk: a window that has climbed
          * past it would leave the excess queued inside Jetty with its deadline
