@@ -43,9 +43,15 @@ wrong read and no wrong write.
   restart. A `services.xml` of your own needs the same lines (`docs/services-multinode-example.xml`).
 - **What it costs:** slots freed by removes are reused by the next puts but never handed back, so
   attribute memory stays at the peak document count after a mass delete until the store grows into
-  it again. Nothing changes for a store that only grows. To get the memory back after a very large
-  erase, remove the setting while nothing reads or writes, wait for
-  `lidspace.compaction.complete` in `vespa.log`, and put it back.
+  it again. Nothing changes for a store that only grows.
+  To hand the slots back after a very large erase: stop everything that reads or writes, redeploy
+  with the setting removed, wait for `lidspace.compaction.complete` in `vespa.log` (36 to 55 s here),
+  put the setting back, then run `vespa-proton-cmd --local triggerFlush` on the content node: until a
+  flush nothing is freed, and memory is HIGHER than before the compaction, so do not start one on a
+  node close to its memory limit.
+- **It is rarely worth it.** Measured on one node, 659,443 documents cut to 490,527 and already
+  flushed: 387 MB allocated before, 640 MB once compacted, 375 MB after the flush, about 70 bytes a
+  freed slot (the process itself went from 1.94 to 1.63 GB). After a big erase try the flush alone.
 - What earlier runs stored wrongly is not repaired by this.
 
 ## A node that dies or hangs no longer makes reads silently short (2026-12)
