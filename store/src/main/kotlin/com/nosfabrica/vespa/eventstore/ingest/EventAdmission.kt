@@ -97,6 +97,8 @@ internal class EventAdmission(
 
             event.isExpirationBefore(nowSecs()) -> IEventStore.InsertOutcome.Rejected(Rejections.EXPIRED)
 
+            VespaText.hasUnsetNumber(event) -> IEventStore.InsertOutcome.Rejected(Rejections.UNSTORABLE_NUMBER)
+
             // Text the engine refuses is a property of the event, so it is
             // settled with the other no-I/O checks rather than surfacing as a
             // feed exception three round trips later. See [VespaText].

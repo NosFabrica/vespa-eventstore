@@ -51,6 +51,13 @@ import com.vitorpamplona.quartz.nip01Core.core.Event
  */
 internal object VespaText {
     /**
+     * Whether [event] carries the one long or int Vespa cannot hold: an attribute's lowest value
+     * IS its "unset", so such a `created_at` or `kind` is stored and then served as another value,
+     * under a signature it no longer matches.
+     */
+    fun hasUnsetNumber(event: Event): Boolean = event.createdAt == Long.MIN_VALUE || event.kind == Int.MIN_VALUE
+
+    /**
      * [s] with every unstorable code point dropped — for derived search fields
      * only (they are lossy projections already). Returns [s] itself when there
      * is nothing to strip: the common case by far, kept allocation-free since
