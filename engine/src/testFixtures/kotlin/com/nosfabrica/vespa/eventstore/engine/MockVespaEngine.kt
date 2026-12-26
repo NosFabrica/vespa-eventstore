@@ -199,6 +199,8 @@ class MockVespaEngine(
     private val idLookupsPeak = AtomicInteger()
     private val idLookupsInFlight = AtomicInteger()
 
+    @Volatile private var nodeGoneFromVisits = false
+
     /** The exchanges [stallBodiesMidStream] is holding open. */
     private val stalled = Collections.synchronizedList(ArrayList<Callback>())
 
@@ -266,6 +268,12 @@ class MockVespaEngine(
      * shape this way here covers both of the client's funnels.
      */
     @Volatile var contentUnreachable: Boolean = false
+
+    /**
+     * The next visit finds a content node gone: from then on [contentUnreachable] stands, and until it is
+     * cleared every visit leaves out half its documents and says nothing of it, as Vespa 8.763 does.
+     */
+    @Volatile var nodeDiesOnNextVisit: Boolean = false
 
     /**
      * Answer every search as real Vespa does in the instant one of several content nodes dies: the
@@ -1287,6 +1295,13 @@ class MockVespaEngine(
         val withTagIndex = "tag_index" in projected
         val withTags = "tags" in projected
         val query = MockSelection.parse(selection)
+        if (nodeDiesOnNextVisit) {
+            nodeDiesOnNextVisit = false
+            nodeGoneFromVisits = true
+            contentUnreachable = true
+        }
+        if (!contentUnreachable) nodeGoneFromVisits = false
+        val nodeGone = nodeGoneFromVisits
         // Sliced visiting (`slices`/`sliceId`): each slice sees a disjoint
         // partition of the match set, so the union across all slices is exactly
         // the whole set — the property the parallel client walk depends on.
@@ -1299,6 +1314,7 @@ class MockVespaEngine(
         val all =
             runBlocking { inner.search(query) }
                 .filter { Math.floorMod(it.id.hashCode(), slices) == sliceId }
+                .let { found -> if (nodeGone) found.filterIndexed { i, _ -> i % 2 == 0 } else found }
         val offset = params["continuation"]?.toIntOrNull() ?: 0
         if (params["stream"] == "true" && !ignoreStreamedVisits) {
             return streamedVisit(all, offset, withTagIndex, withTags)

@@ -22,6 +22,7 @@ package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
+import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
@@ -56,6 +57,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import java.net.URI
 import java.time.Duration
@@ -110,6 +112,22 @@ class VespaEventStore internal constructor(
      */
     val engine: EngineReads = EngineReads(eventIndex, meteredIndex, store.metrics)
 
+    /** What is held off the engine right now, and why; null for a store opened without a gate. */
+    val gate: StateFlow<StoreGateState>? get() = eventIndex.gate?.state
+
+    /**
+     * Suspends until the whole corpus is searchable; at once for a store opened without a gate. After a hold the
+     * waiters resume spread over up to a minute, and [heavy] ones, jobs over the whole corpus, over the minutes after.
+     */
+    suspend fun awaitCorpus(heavy: Boolean = false) {
+        eventIndex.gate?.awaitCorpus(heavy)
+    }
+
+    /** [awaitCorpus], for a store that takes writes. */
+    suspend fun awaitWritable(heavy: Boolean = false) {
+        eventIndex.gate?.awaitWrites(heavy)
+    }
+
     /** The engine's feed-health status line (bulk-ingest backpressure), for progress/status output. */
     fun feedStatus(): String = eventIndex.feedStatus()
 
@@ -160,6 +178,7 @@ class VespaEventStore internal constructor(
             feed = runCatching { feedStatus() }.getOrDefault(""),
             background = backgroundStatus(),
             headroom = headroom,
+            gate = gate?.value,
         )
     }
 
@@ -474,6 +493,11 @@ class VespaEventStore internal constructor(
             schema: SchemaDeploy = if (autoDeploy) SchemaDeploy.IF_ABSENT else SchemaDeploy.NEVER,
             /** Other urls that reach this relay besides [relay]; NIP-62 honours a vanish naming any of them. */
             relayAliases: Set<NormalizedRelayUrl> = emptySet(),
+            /**
+             * Holds reads and writes off a cluster that is reloading or short of memory; see
+             * [EngineGate]. Null, the default, holds nothing and probes nothing.
+             */
+            gate: StoreGateSettings? = null,
         ): VespaEventStore {
             require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
                 "readOnly with writers = SINGLE_WRITER: a store that writes nothing cannot be the only writer of its index"
@@ -489,8 +513,8 @@ class VespaEventStore internal constructor(
             // The events' feed client is built here, unless nothing will write: a feed setting it
             // refuses stops the store from opening. The reputations' reads the same settings, so it
             // is left to its first write, and the open pays one client's handshake instead of two.
-            val eventIndex = VespaEventIndex(url, feedEndpoints = feedEndpoints, queryEndpoints = queryEndpoints, tuning = client, ledger = ledger, eagerFeed = !readOnly)
-            val reputations = VespaReputationIndex(url, endpoints = feedEndpoints, eagerFeed = false, tuning = client)
+            val eventIndex = VespaEventIndex(url, feedEndpoints = feedEndpoints, queryEndpoints = queryEndpoints, tuning = client, ledger = ledger, eagerFeed = !readOnly, gateSettings = gate)
+            val reputations = VespaReputationIndex(url, endpoints = feedEndpoints, eagerFeed = false, tuning = client, gate = eventIndex.gate)
             // METERED AT THE ENGINE SEAM: everything below this line is what
             // actually reached Vespa, whichever route asked for it — the
             // store's own reads, the projection's, a sweep's. Nothing above
@@ -517,6 +541,7 @@ class VespaEventStore internal constructor(
                     readOnly = readOnly,
                     guardOwnersDisabled = tuning.guardOwnersDisabled,
                     intentProbe = tuning.intentProbe ?: EngineTuning.intentProbeFromEnv(System.getenv()),
+                    admitWrite = { freesSpace -> eventIndex.gate?.admitWrite(freesSpace) },
                 )
             // GAUGES: instantaneous, pulled at snapshot time, and read from
             // their owners rather than mirrored — a queue depth has no
@@ -549,7 +574,7 @@ class VespaEventStore internal constructor(
             // The reconciler's and drainer's mutating batches take the store's
             // writer lock (the gate): repairs must not race live inserts'
             // recomputes.
-            val gate = WriteGate { store.withWriteLock(it) }
+            val gate = WriteGate.after({ eventIndex.gate?.awaitWrites() }) { store.withWriteLock(it) }
             // THE METERED INDEX, like everything else that reads through the
             // port. The reconciler was handed the raw one, so its corpus walks
             // — the heaviest read this store makes, hundreds of thousands of

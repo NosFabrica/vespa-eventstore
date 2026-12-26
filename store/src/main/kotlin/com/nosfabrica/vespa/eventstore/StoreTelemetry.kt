@@ -62,4 +62,6 @@ class StoreTelemetry internal constructor(
     val background: String,
     /** The content nodes' memory and disk against the feed-block limits; null when the probe has never answered. */
     val headroom: EngineResources.Usage?,
+    /** What is held off the engine, and why; null for a store opened without a gate. */
+    val gate: StoreGateState?,
 )
