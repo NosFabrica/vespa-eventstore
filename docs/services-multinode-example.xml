@@ -126,6 +126,12 @@
           <maxtlssize>4294967296</maxtlssize>
         </memory>
       </flush>
+      <!-- KEEP: while Vespa compacts its lid space, queries silently miss the documents
+           being moved, and writes decided from them are wrong for good (see the bundled
+           services.xml comment). 1.0 = never while there is a document to move. -->
+      <lidspacecompaction>
+        <allowedlidbloatfactor>1.0</allowedlidbloatfactor>
+      </lidspacecompaction>
     </config>
   </content>
 
