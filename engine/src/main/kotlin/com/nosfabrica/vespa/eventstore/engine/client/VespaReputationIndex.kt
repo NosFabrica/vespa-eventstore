@@ -300,8 +300,8 @@ class VespaReputationIndex(
                 clusterParam(cluster)
         var continuation: String? = null
         while (true) {
-            gate?.admitRead(whole = true, waits = true)
-            val resp = http.getVisit(continuation?.let { "$base&continuation=$it" } ?: base)
+            val url = continuation?.let { "$base&continuation=$it" } ?: base
+            val resp = gate?.wholePage { http.getVisit(url) } ?: http.getVisit(url)
             require(resp.statusCode() < 400) { "vespa reputation visit ${resp.statusCode()}: ${resp.body().take(300)}" }
             val env = resp.decode(Json, JsonObject.serializer())
             val pubkeys =
@@ -337,8 +337,8 @@ class VespaReputationIndex(
                 clusterParam(cluster)
         var continuation: String? = null
         while (true) {
-            gate?.admitRead(whole = true, waits = true)
-            val resp = http.getVisit(continuation?.let { "$base&continuation=$it" } ?: base)
+            val url = continuation?.let { "$base&continuation=$it" } ?: base
+            val resp = gate?.wholePage { http.getVisit(url) } ?: http.getVisit(url)
             require(resp.statusCode() < 400) { "vespa reputation visit ${resp.statusCode()}: ${resp.body().take(300)}" }
             val env = resp.decode(Json, JsonObject.serializer())
             val docs = env["documents"]?.jsonArray.orEmpty().mapNotNull { it.jsonObject["fields"]?.jsonObject?.let(ReputationDoc::fromSummary) }

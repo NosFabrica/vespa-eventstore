@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.Locale
@@ -110,7 +112,16 @@ class EngineGate internal constructor(
     /** Nodes seen over the upper line and not yet under the lower one; a node that goes away keeps its place until the corpus is back. */
     private val overMemory = HashSet<String>()
 
-    /** The endpoint that answered last, asked first; read and written by the probe loop alone. */
+    /** One probe at a time: the loop's, or one a walk asked for. */
+    private val asking = Mutex()
+
+    /** Probes begun, so that a walk's question is answered by any probe begun after it. */
+    @Volatile private var begun = 0L
+
+    /** Whether the last probe had a usable answer; under [asking]. */
+    private var lastUsable = false
+
+    /** The endpoint that answered last, asked first; under [asking]. */
     private var endpoint = 0
 
     private class Seen(
@@ -132,7 +143,9 @@ class EngineGate internal constructor(
         scope.launch {
             while (true) {
                 ask()
-                delay(if (states.value.corpus == null) settings.openProbeMillis else settings.heldProbeMillis)
+                // A walk may find a hold first; from then on the pace is the held one.
+                if (states.value.corpus == null) withTimeoutOrNull(settings.openProbeMillis) { states.first { it.corpus != null } }
+                if (states.value.corpus != null) delay(settings.heldProbeMillis)
             }
         }
         // Its own loop: a metrics endpoint that hangs must not delay the coverage probe.
@@ -145,6 +158,13 @@ class EngineGate internal constructor(
     }
 
     internal suspend fun ask() {
+        asking.withLock { askOnce() }
+    }
+
+    /** One probe; false when it had no usable answer, which counts towards [UNANSWERED_LIMIT] only when [counted]. */
+    private suspend fun askOnce(counted: Boolean = true): Boolean {
+        begun++
+        lastUsable = false
         var refused = 0
         var failure = PROBE_TIMED_OUT
         repeat(endpoints) { i ->
@@ -153,8 +173,8 @@ class EngineGate internal constructor(
                 val root = withTimeoutOrNull(PROBE_DEADLINE_MILLIS) { probe(at) }
                 if (root != null) {
                     endpoint = at
-                    answered(root)
-                    return
+                    lastUsable = answered(root, counted)
+                    return lastUsable
                 }
                 failure = PROBE_TIMED_OUT
             } catch (e: CancellationException) {
@@ -166,6 +186,7 @@ class EngineGate internal constructor(
                 failure = "${e.javaClass.simpleName}: ${e.message?.take(200)}"
             }
         }
+        if (!counted) return false
         note {
             lastFailure = failure
             if (refused < endpoints) {
@@ -174,6 +195,32 @@ class EngineGate internal constructor(
                 seen = Seen(0, 0)
             }
         }
+        return false
+    }
+
+    /**
+     * One response of a document walk, read again from the same place until it was whole. A search says when a
+     * node is missing; a walk answers 200 with that node's documents left out (measured on Vespa 8.763.13), and
+     * so it does until a rejoined node's documents are active. So a response counts only when a probe begun
+     * after it arrived finds nothing held; a node that died and came back between two probes is not seen.
+     */
+    internal suspend fun <T> wholePage(read: suspend () -> T): T {
+        while (true) {
+            admitRead(whole = true, waits = true)
+            val page = read()
+            if (stillWhole()) return page
+        }
+    }
+
+    /** Whether a probe begun after this call finds the whole corpus searchable and settled. Concurrent callers share one. */
+    internal suspend fun stillWhole(): Boolean {
+        while (states.value.corpus == null) {
+            val before = begun
+            val usable = asking.withLock { if (begun > before) lastUsable else askOnce(counted = false) }
+            if (usable) return states.value.corpus == null
+            delay(settings.heldProbeMillis)
+        }
+        return false
     }
 
     internal suspend fun readUsage() {
@@ -207,14 +254,18 @@ class EngineGate internal constructor(
         }
     }
 
-    private fun answered(root: SearchRoot) {
+    /** Takes in one answer; false when it says nothing of the content nodes. */
+    private fun answered(
+        root: SearchRoot,
+        counted: Boolean,
+    ): Boolean {
         recovery.observe(root.coverage, root.errors)
         val coverage = root.coverage
         val lost = root.errors.any { it.backendCommunication }
         val timedOut = coverage.setFlags.any { it in RecoverySettle.TIMEOUTS }
+        var usable = true
         note {
             refusedConnections = 0
-            var usable = true
             when {
                 // Vespa reports coverage 100 over no nodes when none answered.
                 coverage.nodes == 0 && (lost || !timedOut) -> {
@@ -238,8 +289,13 @@ class EngineGate internal constructor(
                     lastFailure = null
                 }
             }
-            unanswered = if (usable) 0 else unanswered + 1
+            if (usable) {
+                unanswered = 0
+            } else if (counted) {
+                unanswered++
+            }
         }
+        return usable
     }
 
     private inline fun note(change: () -> Unit) =

@@ -367,9 +367,7 @@ class VespaEventIndex(
         }
 
     private val visits =
-        VespaVisits(http, ::documentEndpoint, visitSlices, visitConcurrency, visitStreaming, clusters, authorClusters::verify) {
-            gate?.admitRead(whole = true, waits = true)
-        }
+        VespaVisits(http, ::documentEndpoint, visitSlices, visitConcurrency, visitStreaming, clusters, authorClusters::verify, gate)
 
     private val fallbacks = SchemaFallbacks()
 

@@ -33,6 +33,12 @@ Whatever waited resumes spread over a tenth of the hold, up to a minute; reconci
 callers that say `heavy = true` start after that, over up to five minutes. The errors a held request
 throws name no host and no figure; those are in the state's `detail`, which is for operators.
 
+A search says when a node is missing; a document walk does not. Measured on a three-node Vespa
+8.763.13: with one node dead, and for up to 20 s after it rejoined, a visit answered 200 with that
+node's documents left out and nothing said. So each page of a walk (a streamed slice: about 1,024
+documents, or 5 s) counts only once a probe begun after it finds nothing held; otherwise it is
+dropped and read again from the same place after the hold. Without a gate a walk is as it was.
+
 What it does not do: Vespa's own replay costs what it costs, a write already started runs to its
 end, and a hole shorter than the probe interval is not seen. One probe that times out changes nothing;
 three in a row (about 25 s) hold everything until one is answered, since a node that hangs never

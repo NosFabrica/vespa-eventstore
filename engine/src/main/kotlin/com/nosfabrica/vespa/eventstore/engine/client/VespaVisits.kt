@@ -70,8 +70,8 @@ internal class VespaVisits(
     private val clusters: List<String?> = listOf(null),
     /** Run before every walk: the check that [clusters] are the deployment's ([AuthorClusters.verify]). */
     private val verify: suspend () -> Unit = {},
-    /** Run before every request, so a walk pauses while the engine is held off ([EngineGate]). */
-    private val admit: suspend () -> Unit = {},
+    /** Pauses a walk while the engine is held off, and has a response a node was missing from read again ([EngineGate.wholePage]). */
+    private val gate: EngineGate? = null,
 ) {
     init {
         require(clusters.isNotEmpty()) { "a visit covers at least one cluster" }
@@ -89,7 +89,7 @@ internal class VespaVisits(
         fieldSet: String,
         onDocuments: suspend (List<VisitedDoc>) -> Boolean,
     ) {
-        admit()
+        gate?.admitRead(whole = true, waits = true)
         verify()
         // Every cluster AT ONCE, into the one serial consumer: under author sharding the clusters
         // are separate nodes, and walking them one after another made a full walk K times its
@@ -157,7 +157,7 @@ internal class VespaVisits(
         maxDocs: Int,
     ): DocsPage {
         if (clusters.size == 1) return clusterDocsPage(clusters[0], selection, resumeFrom, maxDocs)
-        admit()
+        gate?.admitRead(whole = true, waits = true)
         verify()
         // Several clusters: the token is `<cluster count>/<cluster index>:<that cluster's token>`
         // ([ClusterToken]), and a cluster walked to its end hands over to the next one within the
@@ -207,6 +207,8 @@ internal class VespaVisits(
         }
     }
 
+    private suspend fun page(url: String) = gate?.wholePage { http.getVisit(url) } ?: http.getVisit(url)
+
     private suspend fun clusterDocsPage(
         cluster: String?,
         selection: String,
@@ -217,8 +219,7 @@ internal class VespaVisits(
             visitUrl(endpoint(), selection, "[document]", cluster) +
                 "&wantedDocumentCount=${maxDocs.coerceIn(1, VISIT_PAGE)}" +
                 "&concurrency=$bucketConcurrency"
-        admit()
-        val resp = http.getVisit(resumeFrom?.let { "$base&continuation=$it" } ?: base)
+        val resp = page(resumeFrom?.let { "$base&continuation=$it" } ?: base)
         require(resp.statusCode() < 400) { "vespa visit ${resp.statusCode()}: ${resp.body().take(300)}" }
         val env = resp.decode(VESPA_JSON, DocVisitEnvelope.serializer())
         return DocsPage(env.documents.mapNotNull { it.fields?.toDoc(withNearState = true) }, env.continuation)
@@ -241,14 +242,16 @@ internal class VespaVisits(
                 "&concurrency=$bucketConcurrency"
         var continuation: String? = null
         while (true) {
-            admit()
-            val resp = http.getVisit(continuation?.let { "$base&continuation=$it" } ?: base)
+            val resp = page(continuation?.let { "$base&continuation=$it" } ?: base)
             require(resp.statusCode() < 400) { "vespa visit ${resp.statusCode()}: ${resp.body().take(300)}" }
             val env = resp.decode(VESPA_JSON, PagedVisitEnvelope.serializer())
             if (env.documents.isNotEmpty()) emit(env.documents.map { VisitedDoc(it.id, it.fields) })
             continuation = env.continuation ?: return
         }
     }
+
+    /** A streamed slice's documents since the last proven token may lack a node's: read them again. */
+    private class NodeWasMissing : RuntimeException("a content node was missing from a visit")
 
     /** How one streamed response ended — see [streamedSlice] for what each means to the resume loop. */
     private enum class StreamEnd { COMPLETE, INTERRUPTED, NOT_JSONL }
@@ -287,27 +290,46 @@ internal class VespaVisits(
         // Docs since the last continuation line: certain to be exactly the one
         // in-flight bucket (concurrency=1), so at most a few hundred docs.
         val uncertified = ArrayList<VisitedDoc>()
+        // Under a gate: docs of finished buckets, and the token before them, until a probe says no node was missing.
+        val unproven = ArrayList<VisitedDoc>()
+        var provenToken: String? = null
+        var provenAt = System.nanoTime()
+
+        suspend fun deliver(docs: MutableList<VisitedDoc>) {
+            if (docs.isEmpty()) return
+            docs.chunked(VISIT_PAGE).forEach { emit(it) }
+            docs.clear()
+            delivered = true
+        }
 
         suspend fun certify(upToToken: String?) {
-            if (uncertified.isNotEmpty()) {
-                uncertified.chunked(VISIT_PAGE).forEach { emit(it) }
-                uncertified.clear()
-                delivered = true
-            }
             if (upToToken != null) {
                 token = upToToken
                 failures = 0
             }
+            if (gate == null) return deliver(uncertified)
+            unproven += uncertified
+            uncertified.clear()
+            // A page's worth at a time, not a probe per bucket; by the clock too, for a selection that matches little.
+            if (upToToken != null && unproven.size < VISIT_PAGE && System.nanoTime() - provenAt < PROVE_EVERY_NANOS) return
+            if (!gate.stillWhole()) throw NodeWasMissing()
+            deliver(unproven)
+            provenToken = token
+            provenAt = System.nanoTime()
         }
 
         while (true) {
             val url = token?.let { "$base&continuation=$it" } ?: base
             uncertified.clear()
-            admit()
+            gate?.admitRead(whole = true, waits = true)
             var thrown: IOException? = null
             val end =
                 try {
                     streamOnce(url, into = uncertified, onContinuation = { certify(it) })
+                } catch (_: NodeWasMissing) {
+                    unproven.clear()
+                    token = provenToken
+                    continue
                 } catch (e: IOException) {
                     currentCoroutineContext().ensureActive()
                     thrown = e
@@ -318,7 +340,7 @@ internal class VespaVisits(
                     // A conforming stream has nothing uncertified after its
                     // final marker; if put lines ever trail it, deliver them
                     // rather than silently dropping real docs.
-                    certify(null)
+                    if (uncertified.isNotEmpty()) certify(null)
                     return true
                 }
 
@@ -427,6 +449,9 @@ internal class VespaVisits(
     companion object {
         /** Docs asked for per visit response (Vespa's per-request ceiling is 1024). */
         const val VISIT_PAGE = 1024
+
+        /** The longest a streamed slice goes on under a gate without asking whether a node is missing. */
+        private const val PROVE_EVERY_NANOS = 5_000_000_000L
 
         /**
          * Bounds on the derived streamed-slice default (2 x host cores). The

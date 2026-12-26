@@ -389,6 +389,92 @@ class EngineGateTest {
         mock.stop()
     }
 
+    /**
+     * A visit answers 200 with a dead node's documents left out. The loop's own probe is a minute away here, so
+     * only the walk's can tell. Verified to fail with [EngineGate.wholePage] and the slice's proof returning at once.
+     */
+    @Test
+    fun `a walk reads again what a dying node was missing from, streamed and paged`() {
+        for (streamed in listOf(true, false)) {
+            val mock = MockVespaEngine().also { it.contentNodes = 6 }
+            VespaEventIndex(mock.url, visitStreaming = streamed, recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+                runBlocking {
+                    assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitCorpus() })
+                    repeat(40) { i -> index.put(EventDoc("%064x".format(i + 1), "a1".repeat(32), 1_700_000_000L + i, 1, listOf(listOf("t", "$i")), "hello", "b2".repeat(32))) }
+                    val seen = ArrayList<String>()
+                    val pages = ArrayList<String>()
+
+                    mock.nodeDiesOnNextVisit = true
+                    val walk = async { index.visitTags(EventQuery(kinds = listOf(1))) { page -> seen.addAll(page.map { "$it" }) } }
+                    withTimeout(20_000) { index.gate!!.state.first { it.corpus != null } }
+                    delay(200)
+                    assertEquals(emptyList(), seen, "nothing of a short answer is handed on")
+                    mock.contentUnreachable = false
+                    withTimeout(20_000) { walk.await() }
+                    assertEquals(40, seen.size, "streamed=$streamed")
+                    assertEquals(40, seen.toSet().size)
+
+                    withTimeout(20_000) { index.gate!!.awaitCorpus() }
+                    mock.nodeDiesOnNextVisit = true
+                    val reindex =
+                        async {
+                            var at: String? = null
+                            do {
+                                val page = index.visitDocsPage(EventQuery(kinds = listOf(1)), at, 7)
+                                pages += page.docs.map { it.id }
+                                at = page.continuation
+                            } while (at != null)
+                        }
+                    withTimeout(20_000) { index.gate!!.state.first { it.corpus != null } }
+                    mock.contentUnreachable = false
+                    withTimeout(20_000) { reindex.await() }
+                    assertEquals(40, pages.size)
+                    assertEquals(40, pages.toSet().size)
+                }
+            }
+            mock.stop()
+        }
+    }
+
+    @Test
+    fun `a page is asked about after it arrived, and callers at once share a probe`() =
+        runBlocking {
+            open()
+            var reads = 0
+            answer = { if (reads == 1) partial(83, 5) else whole() }
+            val page =
+                async {
+                    gate.wholePage {
+                        reads++
+                        reads
+                    }
+                }
+            withTimeout(5_000) { while (state.corpus == null) yield() }
+            reads = 5
+            heard(whole())
+            nanos += SETTLE_NANOS + 1
+            heard(whole())
+            assertEquals(6, withTimeout(5_000) { page.await() })
+            var asked = 0
+            answer = {
+                asked++
+                yield()
+                whole()
+            }
+            val all = List(20) { async { gate.stillWhole() } }
+            assertTrue(all.all { it.await() })
+            assertTrue(asked < 20, "$asked probes for 20 callers")
+        }
+
+    @Test
+    fun `a probe a walk asked for does not count towards an engine too slow to answer`() =
+        runBlocking {
+            open()
+            answer = { throw IllegalStateException("vespa probe 504") }
+            assertNull(withTimeoutOrNull(300) { gate.stillWhole() }, "it asks until it knows")
+            assertNull(state.corpus)
+        }
+
     private companion object {
         const val SETTLE_NANOS = 1_000L
     }
