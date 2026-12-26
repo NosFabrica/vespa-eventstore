@@ -59,8 +59,8 @@ no `partial:` notice.
 
 An answer over fewer `coverage.nodes` than the last whole one is now refused to strict reads and
 served marked partial to client reads, booked `settling`, and an opened gate holds writes on it as
-`NODES_MISSING`. It ends when the nodes that are left search as many documents as before, 10 s after
-the hole Vespa reported ended, or after `VESPA_RECOVERY_SETTLE_SECS` when it never reported one. So
+`NODES_MISSING`. It ends 10 s after the hole Vespa reported ended. When it never reported one, it ends when the
+nodes that are left search as many documents as before, or after `VESPA_RECOVERY_SETTLE_SECS`. So
 **making a cluster smaller on purpose, with documents lost, refuses strict reads for up to that long.**
 A node joining, or returning after the others had taken over, now opens the window too.
 

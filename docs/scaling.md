@@ -90,9 +90,9 @@ deployment, that invariant must survive:
     nodes that are left (half of 6,000 documents, for 5 to 10 s after a
     SIGKILL, and for as long as a hung node stayed hung, 20 s measured).
     Only `coverage.nodes` is lower, so an answer over fewer nodes than the
-    last whole one is treated as inside the window until it searched as many
-    documents as that one, 10 s passed since the hole Vespa did report, or
-    the whole window passed. A process that never saw the cluster whole has
+    last whole one is treated as inside the window: until 10 s past the last
+    hole Vespa did report, and with none reported until it searched as many
+    documents as that one or the whole window passed. A process that never saw the cluster whole has
     nothing to compare with.
     If you would rather search keep 100% through a node loss, run
     `redundancy` 2 or more with `searchable-copies` equal to it, so a ready

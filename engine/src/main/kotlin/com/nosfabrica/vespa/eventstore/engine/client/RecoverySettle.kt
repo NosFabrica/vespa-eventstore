@@ -58,10 +58,10 @@ package com.nosfabrica.vespa.eventstore.engine.client
  * coverage 100, `full: true`, no `degraded` block, half the documents. Measured on two content nodes
  * at redundancy 2 (2026-12-26): 5 to 10 s after a SIGKILL of the node's whole container, 0.2 s as a
  * killed `proton` came back, and all 20 s of a paused one. Only `coverage.nodes` is lower. So a
- * whole-looking answer over fewer nodes than the last whole one is [lost], until it searched as many
- * documents as that one did (the replicas took over), or [REPORTED_SETTLE_NANOS] passed since the
- * hole Vespa itself reported ended (for 0.1 s the first such answers were 30 of 6,000 short), or, for
- * a node it never reports, [settleNanos] since it went (the cluster was made smaller).
+ * whole-looking answer over fewer nodes than the last whole one is [lost]: for [REPORTED_SETTLE_NANOS]
+ * past the last hole Vespa itself reported (the first whole-looking answers were still 21 of 6,000
+ * short, for up to 3 s), and with none reported until it searched as many documents as that one did
+ * (the replicas took over) or [settleNanos] passed since it went (the cluster was made smaller).
  */
 internal class RecoverySettle(
     private val settleNanos: Long,
@@ -159,7 +159,8 @@ internal class RecoverySettle(
         if (coverage.nodes < last.nodes || emptied(coverage, last)) {
             val since = last.lostAt ?: nanoTime().also { last.lostAt = it }
             val wait = if (last.reported || coverage.nodes >= last.nodes) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
-            if ((!counted || coverage.documents < last.documents) && nanoTime() - since < wait) return true
+            // Past a reported hole the count proves nothing: writes landed since the last whole answer, and hid 21 missing of 6,000.
+            if ((last.reported || !counted || coverage.documents < last.documents) && nanoTime() - since < wait) return true
         }
         // A smaller group of a grouped cluster is whole at once; only a node that went takes time to replace.
         if (coverage.nodes < last.nodes) last.shrunk = last.shrunk || last.lostAt?.let { nanoTime() - it >= SHRUNK_NANOS } == true

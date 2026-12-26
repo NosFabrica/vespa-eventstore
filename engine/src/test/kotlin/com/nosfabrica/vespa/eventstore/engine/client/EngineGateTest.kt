@@ -131,7 +131,7 @@ class EngineGateTest {
 
     /** Coverage 100 over 5 of 6: Vespa for the seconds between a node dying and its being marked down. */
     @Test
-    fun `a node gone that Vespa has not reported holds writes and strict reads until its replicas answer`() =
+    fun `a node gone that Vespa has not reported holds writes and strict reads until its replicas took over`() =
         runBlocking {
             open()
             heard(whole(nodes = 5, documents = 83))
@@ -140,7 +140,10 @@ class EngineGateTest {
             assertNull(state.reads)
             assertFailsWith<PartialAnswer> { gate.admitRead(whole = true) }
             heard(partial(83, 5))
-            heard(whole(nodes = 5))
+            heard(whole(nodes = 5, documents = 120))
+            assertNotNull(state.writes, "the hole was reported a moment ago, whatever was written since")
+            nanos += 11_000_000_000L
+            heard(whole(nodes = 5, documents = 120))
             assertNull(state.writes, "the other nodes hold everything")
         }
 
