@@ -20,6 +20,7 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import com.nosfabrica.vespa.eventstore.engine.EngineDeadline
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.sun.management.HotSpotDiagnosticMXBean
 import kotlinx.coroutines.currentCoroutineContext
@@ -317,6 +318,7 @@ internal class VespaHttp(
         callTimeout: Duration? = null,
     ): HttpResp {
         val locked = currentCoroutineContext()[WriterLockHeld.Key] != null
+        val deadlined = currentCoroutineContext()[EngineDeadline] != null
         var attempt = 0
         while (true) {
             val resp =
@@ -347,6 +349,9 @@ internal class VespaHttp(
                 }
                 return resp
             }
+            // Under an [EngineDeadline] a 504 is that deadline passing ("Timed out", or a request
+            // that spent it in the queue): asking again would spend the whole of it again.
+            if (code == 504 && deadlined) return resp
             if ((code in 500..599 || code == 429) && attempt++ < QUERY_RETRIES) {
                 delay(500L * attempt)
                 continue
