@@ -4081,6 +4081,7 @@ class VespaEventIndex(
     ): SearchRoot {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
         val sent = if (EventYql.P_MATCH_PHASE_MAX_HITS in vq.params && servingNodes.get() != 1) vq.copy(params = vq.params - EventYql.P_MATCH_PHASE_MAX_HITS) else vq
+        val askedAt = recovery.now()
         var envelope = queryBody(sent, hits).decodeSearch()
         // A HIT REMOVED WHILE IT WAS READ: matched, then deleted or replaced before its summary was
         // fetched, which Vespa answers as an error beside every other hit ([SearchError.emptySummary]).
@@ -4118,7 +4119,8 @@ class VespaEventIndex(
         // whole verdict, decided once so the tally books what is thrown.
         val refusal = root.coverage.refusal(allowMatchPhase = allowMatchPhase, acceptsPartial = vq.acceptsPartial)
         // Every answer, before anything refuses it: a hole and the node that ends it are both seen here.
-        recovery.observe(root.coverage, root.errors)
+        val scope = authorClusters.clustersFor(vq.authorFilter)
+        recovery.observe(root.coverage, root.errors, scope, askedAt)
         // Before the coverage check, which counts only the nodes that answered and so cannot see one that did not.
         // A node dying under the query is the one exception, for a read that may be served partial
         // ([nodeDyingOnly]) and whose coverage the check below then serves: its block already names the hole.
@@ -4151,7 +4153,7 @@ class VespaEventIndex(
         }
         refusal?.let { throw it }
         // A match-phase cut is as whole as an undegraded answer here: both say no node is missing, so both may be settling.
-        if (root.coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, root.coverage)
+        if (root.coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, root.coverage, scope)
         if (vq.complete && servedWhole) {
             root.requireEverything()
         } else if (vq.complete || vq.completeCoverage) {
@@ -4219,6 +4221,7 @@ class VespaEventIndex(
         hits: Int,
     ): JsonObject? {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
+        val askedAt = recovery.now()
         val envelope = queryBody(vq, hits).decode(Json, JsonObject.serializer())
         // Published here too, not just in [searchRoot]. COUNT and the
         // distinct-author grouping come through this path, so without it a
@@ -4249,7 +4252,8 @@ class VespaEventIndex(
                 // Before the coverage check, as in [searchRoot]: a node that did not answer is outside what coverage counts.
                 val errors = root["errors"]?.let { VESPA_JSON.decodeFromJsonElement(ListSerializer(SearchError.serializer()), it) }.orEmpty()
                 val coverage = root["coverage"]?.let { VESPA_JSON.decodeFromJsonElement(SearchCoverage.serializer(), it) }
-                coverage?.let { recovery.observe(it, errors) }
+                val scope = authorClusters.clustersFor(vq.authorFilter)
+                coverage?.let { recovery.observe(it, errors, scope, askedAt) }
                 if (errors.isNotEmpty()) {
                     // Served past its errors only as [searchRootOnce] serves one: a dying node, beside a hole the read may take.
                     val dying = coverage != null && coverage.refusal(acceptsPartial = vq.acceptsPartial) == null && nodeDyingOnly(errors, coverage, vq.acceptsPartial)
@@ -4263,21 +4267,23 @@ class VespaEventIndex(
                     )
                     if (!dying) refuseErrors(errors)
                 }
-                coverage?.let { checkGrouping(vq, it) }
+                coverage?.let { checkGrouping(vq, it, scope) }
             }
     }
 
     /**
      * An answer with no node missing (undegraded, or cut by match-phase alone) while a rejoined node
-     * may still be settling ([RecoverySettle]): booked, then served marked partial to a read that
-     * accepts it, and refused to every other, as the missing node it may be hiding would have been.
+     * may still be settling, or while one is gone unreported ([RecoverySettle]): booked, then
+     * served marked partial to a read that accepts it, and refused to every other, as the missing node it may be hiding would have been.
      * A no-op outside the window.
      */
     private suspend fun settled(
         vq: VespaQuery,
         coverage: SearchCoverage,
+        scope: List<String>?,
     ) {
-        if (!recovery.settling()) return
+        val lost = recovery.lost(coverage, scope)
+        if (!lost && !recovery.settling()) return
         DegradedReads.record(
             profile = vq.ranking,
             flags = setOf(PartialAnswer.SETTLING),
@@ -4290,8 +4296,9 @@ class VespaEventIndex(
             throw PartialAnswer(
                 degradation = PartialAnswer.SETTLING,
                 message =
-                    "vespa answered with no node missing over ${coverage.documents} document(s), but a content node rejoined moments ago, " +
-                        "and a rejoining node's documents can stay unsearchable while every search calls itself complete " +
+                    "vespa answered with no node missing over ${coverage.documents} document(s), but " +
+                        (if (lost) "only ${coverage.nodes} content node(s) answered, fewer than before, " else "a content node rejoined moments ago, ") +
+                        "and a node's documents can stay unsearchable while every search calls itself complete " +
                         "(VESPA_RECOVERY_SETTLE_SECS); refused rather than derived from until the cluster has settled.",
             )
         }
@@ -4305,8 +4312,9 @@ class VespaEventIndex(
     private suspend fun checkGrouping(
         vq: VespaQuery,
         coverage: SearchCoverage,
+        scope: List<String>?,
     ) {
-        if (coverage.undegraded) return settled(vq, coverage)
+        if (coverage.undegraded) return settled(vq, coverage, scope)
         val refusal = coverage.refusal(acceptsPartial = vq.acceptsPartial)
         DegradedReads.record(
             profile = vq.ranking,
@@ -4317,7 +4325,7 @@ class VespaEventIndex(
             documents = coverage.documents,
         )
         refusal?.let { throw it }
-        if (coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, coverage)
+        if (coverage.missingDocuments) ServedDegraded.markCurrent() else settled(vq, coverage, scope)
     }
 
     /** [publish] for the grouping/count shape, whose tree is walked generically rather than decoded into [SearchRoot]. */

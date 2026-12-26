@@ -85,6 +85,15 @@ deployment, that invariant must survive:
     blip while buckets move, a timeout) opens nothing. The window is a time
     bound, not a proof: a rejoin slower than it can still count short, and a
     process started after the node was back has nothing to time it from.
+    A node GOING is silent as well: between the container dropping it and the
+    cluster controller marking it down, answers say coverage 100 over the
+    nodes that are left (half of 6,000 documents, for 5 to 10 s after a
+    SIGKILL, and for as long as a hung node stayed hung, 20 s measured).
+    Only `coverage.nodes` is lower, so an answer over fewer nodes than the
+    last whole one is treated as inside the window until it searched as many
+    documents as that one, 10 s passed since the hole Vespa did report, or
+    the whole window passed. A process that never saw the cluster whole has
+    nothing to compare with.
     If you would rather search keep 100% through a node loss, run
     `redundancy` 2 or more with `searchable-copies` equal to it, so a ready
     replica takes over at once; the window still holds strict reads off

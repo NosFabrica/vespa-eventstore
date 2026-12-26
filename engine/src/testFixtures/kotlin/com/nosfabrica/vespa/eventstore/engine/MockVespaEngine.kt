@@ -498,6 +498,9 @@ class MockVespaEngine(
      */
     @Volatile var answeringNodes: Int? = null
 
+    /** Documents an undegraded answer leaves out of the count it says it searched: those of a node gone unreported. */
+    @Volatile var hiddenDocuments: Int = 0
+
     /** Whether the last [matchPhaseCutAboveUntil] match dropped a candidate; read and cleared by the same search. */
     private var cutAboveUntilFired = false
 
@@ -1147,7 +1150,7 @@ class MockVespaEngine(
                     },
                 ),
             )
-            put("documents", JsonPrimitive(documents))
+            put("documents", JsonPrimitive(documents - hiddenDocuments))
             put("full", JsonPrimitive(full))
             put("nodes", JsonPrimitive(answeringNodes ?: contentNodes))
             put("results", JsonPrimitive(1))

@@ -48,6 +48,24 @@ wrong read and no wrong write.
   `lidspace.compaction.complete` in `vespa.log`, and put it back.
 - What earlier runs stored wrongly is not repaired by this.
 
+## A node that dies or hangs no longer makes reads silently short (2026-12)
+
+Only a cluster of two or more content nodes is concerned. Between Vespa's container dropping a dead
+or hung node and its cluster controller marking it down, a search answered coverage 100, `full: true`,
+no degraded block, over the nodes that were left. Measured on two nodes at redundancy 2 (8.763.13):
+about 2,960 of 6,000 documents for 5 to 10 s after a `docker kill`, and for all 20 s a node was
+paused. Strict reads, counts and the write guards took it for the truth, and a client's page carried
+no `partial:` notice.
+
+An answer over fewer `coverage.nodes` than the last whole one is now refused to strict reads and
+served marked partial to client reads, booked `settling`, and an opened gate holds writes on it as
+`NODES_MISSING`. It ends when the nodes that are left search as many documents as before, 10 s after
+the hole Vespa reported ended, or after `VESPA_RECOVERY_SETTLE_SECS` when it never reported one. So
+**making a cluster smaller on purpose, with documents lost, refuses strict reads for up to that long.**
+A node joining, or returning after the others had taken over, now opens the window too.
+
+The multi-node example package now carries the `<admin>` Vespa requires; without it, it did not deploy.
+
 ## A store can hold its work off a cluster that is reloading (2026-12)
 
 `VespaEventStore.open(gate = StoreGateSettings(...))`, off by default. A content node that dies of an
