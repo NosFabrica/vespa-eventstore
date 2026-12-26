@@ -4,6 +4,15 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A read whose caller leaves can be left to finish (2026-12)
+
+`AbandonedReads`, opt-in, a coroutine context element. A cancelled read resets its HTTP/2 stream, and Vespa neither
+stops the search nor gets past the reset cheaply: it takes a connection's frames in order, so a few hundred resets a
+second held every other request on the store's one connection for 3 to 25 s while a second client on its own
+connection was answered in 0.2 s. Under the element the caller still returns at once, the request is left to be
+answered and dropped (reset only after 10 s), and `whenSettled` says when. A caller that uses it must bound its reads
+itself and hold the place until then, or abandoned reads pile up at Vespa. Unset, nothing changes.
+
 ## A store can hold its work off a cluster that is reloading (2026-12)
 
 `VespaEventStore.open(gate = StoreGateSettings(...))`, off by default. A content node that dies of an

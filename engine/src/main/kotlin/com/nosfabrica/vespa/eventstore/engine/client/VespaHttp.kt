@@ -20,11 +20,20 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import com.nosfabrica.vespa.eventstore.engine.AbandonedReads
 import com.nosfabrica.vespa.eventstore.engine.EngineDeadline
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.sun.management.HotSpotDiagnosticMXBean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.DeserializationStrategy
@@ -75,7 +84,12 @@ internal class VespaHttp(
     private val bodyIdleTimeout: Duration = Duration.ofSeconds(BODY_IDLE_TIMEOUT_SECONDS),
     /** How far past an [EngineDeadline] an answer is still waited for; see [DEADLINE_GRACE]. */
     private val deadlineGrace: kotlin.time.Duration = DEADLINE_GRACE,
+    /** See [ABANDONED_WAIT]. */
+    private val abandonedWait: kotlin.time.Duration = ABANDONED_WAIT,
 ) {
+    /** The waits for answers whose callers left. */
+    private val leftovers = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     // Prior-knowledge h2c: Vespa serves h2c only that way, not via the
     // `Upgrade` handshake — a negotiating client (e.g. the JDK HttpClient)
     // silently falls back to HTTP/1.1, one TCP connection per in-flight read.
@@ -183,6 +197,7 @@ internal class VespaHttp(
      * idle eviction. The index owning this client closes it last, after its feed has drained.
      */
     fun close() {
+        leftovers.cancel()
         http.dispatcher.executorService.shutdown()
         http.connectionPool.evictAll()
         visitHttp.connectionPool.evictAll()
@@ -325,12 +340,19 @@ internal class VespaHttp(
         val deadline = currentCoroutineContext()[EngineDeadline]?.timeout
         // A visit and a bounded call end a silence themselves.
         val patience = deadline?.takeIf { client === http && callTimeout == null }?.plus(deadlineGrace)
+        val abandoned = currentCoroutineContext()[AbandonedReads]?.takeIf { client === http }
         var attempt = 0
         while (true) {
             val resp =
                 try {
                     val call = client.newCall(req).apply { callTimeout?.let { timeout().timeout(it.toMillis(), TimeUnit.MILLISECONDS) } }
-                    if (patience == null) call.await() else withTimeoutOrNull(patience) { call.await() }
+                    if (abandoned != null) {
+                        call.await(patience, abandoned)
+                    } else if (patience == null) {
+                        call.await()
+                    } else {
+                        withTimeoutOrNull(patience) { call.await() }
+                    }
                 } catch (e: IOException) {
                     if (locked || attempt++ >= QUERY_RETRIES) throw e
                     delay(500L * attempt)
@@ -440,16 +462,7 @@ internal class VespaHttp(
                         call: Call,
                         response: Response,
                     ) {
-                        val result =
-                            runCatching {
-                                response.use {
-                                    val body = it.body.source()
-                                    // Set here, after the headers: the stream's read timeout
-                                    // also governs the wait for them, which stays unbounded.
-                                    body.timeout().timeout(bodyIdleTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                                    HttpResp(it.code, Buffer().apply { writeAll(body) })
-                                }
-                            }
+                        val result = runCatching { response.read() }
                         if (cont.isCancelled) return
                         result
                             .onSuccess { cont.resume(it) }
@@ -457,6 +470,54 @@ internal class VespaHttp(
                     }
                 },
             )
+        }
+
+    /**
+     * [await] for a caller under [AbandonedReads]: one that leaves does not reset the stream, and [abandoned] is
+     * told of the answer still to come, which is dropped, or reset after [abandonedWait]. Null, with the call
+     * cancelled, past [patience].
+     */
+    private suspend fun Call.await(
+        patience: kotlin.time.Duration?,
+        abandoned: AbandonedReads,
+    ): HttpResp? {
+        val answer = CompletableDeferred<HttpResp>()
+        currentCoroutineContext().ensureActive()
+        enqueue(
+            object : Callback {
+                override fun onFailure(
+                    call: Call,
+                    e: IOException,
+                ) {
+                    answer.completeExceptionally(e)
+                }
+
+                override fun onResponse(
+                    call: Call,
+                    response: Response,
+                ) {
+                    runCatching { response.read() }.onSuccess { answer.complete(it) }.onFailure { answer.completeExceptionally(it) }
+                }
+            },
+        )
+        try {
+            val heard = if (patience == null) answer.await() else withTimeoutOrNull(patience) { answer.await() }
+            if (heard == null) cancel()
+            return heard
+        } catch (e: CancellationException) {
+            val call = this
+            abandoned.add(leftovers.launch { withTimeoutOrNull(abandonedWait) { answer.join() } ?: call.cancel() })
+            throw e
+        }
+    }
+
+    private fun Response.read(): HttpResp =
+        use {
+            val body = it.body.source()
+            // Set here, after the headers: the stream's read timeout
+            // also governs the wait for them, which stays unbounded.
+            body.timeout().timeout(bodyIdleTimeout.toMillis(), TimeUnit.MILLISECONDS)
+            HttpResp(it.code, Buffer().apply { writeAll(body) })
         }
 
     /** Plain sockets with `tcpNoDelay = true` — see the builder comment. OkHttp calls the no-arg variant and connects the socket itself. */
@@ -525,6 +586,9 @@ internal class VespaHttp(
 
         /** Concurrent engine requests, total and per host: equal, so the total binds however many endpoints there are. */
         const val MAX_CONCURRENT_REQUESTS = 1024
+
+        /** How long a read whose caller left waits for its answer under [AbandonedReads] before its stream is reset. */
+        val ABANDONED_WAIT = 10.seconds
 
         /** Brief 5xx retries per query (transient engine load-shedding, not correctness); none under a writer lock ([send]). */
         const val QUERY_RETRIES = 3
