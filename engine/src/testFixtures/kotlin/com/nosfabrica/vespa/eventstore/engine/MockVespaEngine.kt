@@ -1152,7 +1152,8 @@ class MockVespaEngine(
             )
             put("documents", JsonPrimitive(documents - hiddenDocuments))
             put("full", JsonPrimitive(full))
-            put("nodes", JsonPrimitive(answeringNodes ?: contentNodes))
+            // A cluster whose cut pages come from two nodes has two: one that said otherwise would read as a node joining.
+            put("nodes", JsonPrimitive(answeringNodes ?: maxOf(contentNodes, matchPhaseNodes)))
             put("results", JsonPrimitive(1))
             put("resultsFull", JsonPrimitive(if (full) 1 else 0))
             reason?.let { put("degraded", buildJsonObject { put(it, JsonPrimitive(true)) }) }
