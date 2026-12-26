@@ -25,15 +25,20 @@ import ai.vespa.feed.client.FeedClient
 import ai.vespa.feed.client.FeedClientBuilder
 import ai.vespa.feed.client.OperationParameters
 import ai.vespa.feed.client.Result
+import ai.vespa.feed.client.ResultParseException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.net.URI
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -147,7 +152,17 @@ internal class VespaFeed(
      * still in flight when the lock is released is one the next holder's reads cannot see: a kind 5
      * found none of a cancelled batch's events stored, removed nothing, and the batch then landed
      * behind the tombstone. The client orders operations on one document, which does not help a
-     * remove that is never sent. Bounded by each operation's own deadline.
+     * remove that is never sent.
+     *
+     * AN ENGINE THAT STOPS ANSWERING ENDS THE HAND-OVER: at the first operation that timed out or
+     * lost its connection ([isSilence]) nothing more is handed over, what was is waited out, and
+     * that failure is THROWN, so a caller never holds fewer futures than [items]. An operation's
+     * deadline starts when it is handed over and only a window's worth (64 by default) is at once,
+     * so without this a frozen engine cost ceil(items / window) deadlines, all of them under the
+     * writer lock: 1,000 removes at [VespaEventIndex.FEED_TIMEOUT] were about 8 minutes. Now it is
+     * about one deadline, two for an operation handed over just as the first ones failed. A
+     * REFUSAL (an unknown column, an absent document, a feed block) is an answer and stops
+     * nothing: callers read each one.
      *
      * Handing an operation to the client is NOT asynchronous once its throttle window is full.
      * `HttpRequestStrategy.acquireSlot` (vespa-feed-client 8.781.11) spins
@@ -179,18 +194,31 @@ internal class VespaFeed(
         op: (T) -> CompletableFuture<Result>,
     ): List<CompletableFuture<Result>> {
         val sent = ArrayList<CompletableFuture<Result>>(items.size)
+        val silence = AtomicReference<Throwable?>()
         try {
             withContext(Dispatchers.IO) {
                 for (item in items) {
                     ensureActive()
-                    sent += op(item)
+                    if (silence.get() != null) break
+                    sent += op(item).also { it.whenComplete { _, e -> if (e != null && e.isSilence()) silence.compareAndSet(null, e) } }
                 }
             }
         } finally {
             withContext(NonCancellable) { sent.forEach { val _ = runCatching { it.await() } } }
         }
         currentCoroutineContext().ensureActive()
+        if (sent.size < items.size) silence.get()?.let { throw (it as? CompletionException)?.cause ?: it }
         return sent
+    }
+
+    /**
+     * Whether an operation failed for want of an answer: its deadline passed, or its connection
+     * failed past the client's retries. An answer the client could not parse is an [IOException]
+     * underneath too, but it is an answer.
+     */
+    private fun Throwable.isSilence(): Boolean {
+        val chain = generateSequence(this) { it.cause }.take(MAX_CAUSES).toList()
+        return chain.none { it is ResultParseException } && chain.any { it is TimeoutException || it is IOException }
     }
 
     init {
@@ -269,6 +297,9 @@ internal class VespaFeed(
     }
 
     private companion object {
+        /** How deep [isSilence] looks: a failure's chain is three or four long, and one can be a cycle. */
+        const val MAX_CAUSES = 8
+
         /**
          * Trusts no certificate and presents none: for a client whose endpoints are all
          * `http://`, where no handshake ever happens. Empty arrays, not nulls, which would load

@@ -98,6 +98,9 @@ deployment, that invariant must survive:
     availability config, not tuning — see
     [the query container's direct memory](#the-query-containers-direct-memory).
     Raise them; do not drop them.
+  - In `services.xml`: proton's **`lidspacecompaction`** at 1.0. This is
+    correctness config: while Vespa compacts, searches miss the documents being
+    moved and say nothing, and writes decided from them stay wrong.
 - **Change freely**: node lists, redundancy, groups, resource limits,
   `numthreadspersearch` (1 = concurrent-serving throughput; raise it for a
   latency-critical few-big-queries deployment), flush tuning.

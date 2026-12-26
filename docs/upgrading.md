@@ -4,6 +4,50 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A request the engine loses no longer waits forever (2026-12)
+
+An overloaded Vespa loses some requests outright: no answer ever, on a connection that otherwise
+works. A read with no `EngineDeadline` waited on one until a restart, and under a writer lock every
+other writer waited with it. Now such a request ends as an `IOException` ("vespa gave no answer in
+..."):
+
+- **A read** after 10 minutes, asked once more first, so a caller hears within 20. The slowest single
+  query recorded for this store took about 33 s; one that needs more than 10 minutes now fails.
+- **Under a writer lock** after 2 minutes, asked once, and the lock is released.
+- **A batch of writes sent outside a lock** after 10 minutes, and it is not sent again: it may have been
+  applied. Batches under a lock were bounded already.
+
+- **Writes through the feed client** (removes, and what the batch path hands back) stop at the first
+  one an engine leaves unanswered instead of sending the rest a window at a time: 500 removes on a
+  paused Vespa held their caller 210 s before and 60 s now.
+
+A read under an `EngineDeadline` is as it was: its deadline plus 10 s. Relays answering clients
+should still set one.
+
+## Vespa no longer compacts its lid space, which made reads miss documents: REDEPLOY (2026-12)
+
+After removes free more than 1% of a content node's document slots, Vespa moves live documents
+down into them, and a query that runs meanwhile misses the ones being moved. The answer says
+coverage 100, `full: true`, no errors, so the store cannot tell. Measured on one healthy node
+(8.763.13; 6,000 documents removed below 1,500 that never changed), 5 runs of 5: for about half a
+second reads came back up to 85 documents short, and writes decided through the hole stayed wrong
+for good: older versions of an addressable stored beside the current one, and deleted events
+accepted again.
+
+`services.xml` now sets proton's `lidspacecompaction.allowedlidbloatfactor` to 1.0 (Vespa's
+default is 0.01), which compacts only a store with no documents left. The same runs then gave no
+wrong read and no wrong write.
+
+- **An existing deployment has to redeploy the package** (`SchemaDeploy.IF_CHANGED`, or
+  `vespa-deploy`): `open()` leaves a Vespa that already serves alone. The change is live, with no
+  restart. A `services.xml` of your own needs the same lines (`docs/services-multinode-example.xml`).
+- **What it costs:** slots freed by removes are reused by the next puts but never handed back, so
+  attribute memory stays at the peak document count after a mass delete until the store grows into
+  it again. Nothing changes for a store that only grows. To get the memory back after a very large
+  erase, remove the setting while nothing reads or writes, wait for
+  `lidspace.compaction.complete` in `vespa.log`, and put it back.
+- What earlier runs stored wrongly is not repaired by this.
+
 ## A read whose caller leaves can be left to finish (2026-12)
 
 `AbandonedReads`, opt-in, a coroutine context element. A cancelled read resets its HTTP/2 stream, and Vespa neither

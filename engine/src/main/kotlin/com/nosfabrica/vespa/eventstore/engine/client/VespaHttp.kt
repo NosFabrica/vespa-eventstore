@@ -63,15 +63,16 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
  * The READ-side transport to Vespa: how bytes move and fail, with no knowledge
  * of what a request means ([VespaEventIndex]/[VespaReputationIndex] decide
  * that). Owns four transport-correctness decisions: clear-text HTTP/2 by
- * prior knowledge (the only way Vespa serves h2c), no deadline on the wait for
- * an answer (with HTTP/2 PING liveness instead), an idle deadline on a body
- * once it has started ([bodyIdleTimeout]), and brief retries for transient
+ * prior knowledge (the only way Vespa serves h2c), no read deadline on the wait for
+ * an answer (HTTP/2 PING liveness instead, and only the far-off [answerWait] for a
+ * request the engine lost), an idle deadline on a body once it has started ([bodyIdleTimeout]), and brief retries for transient
  * overload (5xx/429/IOException) so one failed page cannot kill a multi-hour walk —
  * except under a store writer lock ([WriterLockHeld]), where [send] asks a failure once and
  * re-asks only a 429, briefly.
@@ -84,6 +85,10 @@ internal class VespaHttp(
     private val bodyIdleTimeout: Duration = Duration.ofSeconds(BODY_IDLE_TIMEOUT_SECONDS),
     /** How far past an [EngineDeadline] an answer is still waited for; see [DEADLINE_GRACE]. */
     private val deadlineGrace: kotlin.time.Duration = DEADLINE_GRACE,
+    /** How long an answer is waited for with no [EngineDeadline]; see [ANSWER_WAIT]. */
+    private val answerWait: kotlin.time.Duration = ANSWER_WAIT,
+    /** [answerWait] under a writer lock; see [LOCKED_ANSWER_WAIT]. */
+    private val lockedAnswerWait: kotlin.time.Duration = LOCKED_ANSWER_WAIT,
     /** See [ABANDONED_WAIT]. */
     private val abandonedWait: kotlin.time.Duration = ABANDONED_WAIT,
 ) {
@@ -111,7 +116,7 @@ internal class VespaHttp(
             ).protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE))
             .connectTimeout(Duration.ofSeconds(5))
             .writeTimeout(Duration.ofSeconds(60))
-            // NO read/call deadline: an unlimited query may legitimately take as
+            // NO read/call deadline here ([ANSWER_WAIT] is far past any query): an unlimited query may legitimately take as
             // long as it takes, and OkHttp cannot tell "engine still matching"
             // from "connection dead". Dead peers are caught by HTTP/2 PINGs
             // instead — unanswered pings fail the connection as a retryable
@@ -281,8 +286,9 @@ internal class VespaHttp(
      * A non-null [callTimeout] bounds each attempt whole (OkHttp's call timeout: the wait for the
      * headers and the body alike), for a caller whose handler is itself told how long to take
      * (the batch feed, [VespaBatchFeed.CALL_BOUND]); past it the attempt fails as an
-     * [IOException], which [send] treats as any other transport failure. Null keeps this client's
-     * rule: no deadline on the wait for an answer.
+     * [IOException], which [send] treats as any other transport failure. Null waits [ANSWER_WAIT],
+     * then throws [EngineNeverAnswered]: never sent again by then, since it may have been applied
+     * and a later write may have replaced what it wrote.
      */
     suspend fun post(
         url: String,
@@ -295,6 +301,7 @@ internal class VespaHttp(
                 .post(body)
                 .build(),
             callTimeout = callTimeout,
+            replayable = false,
         )
 
     /** [post] to a url parsed once by the caller — the `/search/` path, which would otherwise parse its url per query. */
@@ -330,18 +337,31 @@ internal class VespaHttp(
      * 300 ms in all), then surfaced. The answer is surfaced exactly as the last
      * retry's is otherwise: a 5xx/429 returned, an [IOException] thrown. Unlocked
      * callers (walks, reads, the projection drain) keep [QUERY_RETRIES].
+     *
+     * NO ANSWER AT ALL ([ANSWER_WAIT], [LOCKED_ANSWER_WAIT], or an [EngineDeadline] and its grace)
+     * is [EngineNeverAnswered]. Only an unlocked read with no deadline is asked again, once: a lost
+     * request's second ask is normally answered, a hopeless query would spend the wait each time,
+     * and [replayable] false is a write, whose first send may have been applied.
      */
     private suspend fun send(
         req: Request,
         client: OkHttpClient = http,
         callTimeout: Duration? = null,
+        replayable: Boolean = true,
     ): HttpResp {
         val locked = currentCoroutineContext()[WriterLockHeld.Key] != null
         val deadline = currentCoroutineContext()[EngineDeadline]?.timeout
         // A visit and a bounded call end a silence themselves.
-        val patience = deadline?.takeIf { client === http && callTimeout == null }?.plus(deadlineGrace)
+        val patience =
+            when {
+                client !== http || callTimeout != null -> null
+                deadline != null -> deadline + deadlineGrace
+                locked -> lockedAnswerWait
+                else -> answerWait
+            }
         val abandoned = currentCoroutineContext()[AbandonedReads]?.takeIf { client === http }
         var attempt = 0
+        var lostBefore = false
         while (true) {
             val resp =
                 try {
@@ -358,7 +378,13 @@ internal class VespaHttp(
                     delay(500L * attempt)
                     continue
                 }
-            if (resp == null) throw IOException("vespa gave no answer $deadlineGrace past the read's deadline of $deadline: ${req.url.encodedPath}")
+            if (resp == null) {
+                if (replayable && !locked && deadline == null && !lostBefore) {
+                    lostBefore = true
+                    continue
+                }
+                throw EngineNeverAnswered("vespa gave no answer in $patience: ${req.method} ${req.url.encodedPath}")
+            }
             val code = resp.statusCode()
             // An overloaded container also sheds a request as a 200 with no body at all.
             // MEASURED on 8.763 (2026-12-26): 2,000 searches at once came back as up to 124 empty
@@ -515,7 +541,7 @@ internal class VespaHttp(
         use {
             val body = it.body.source()
             // Set here, after the headers: the stream's read timeout
-            // also governs the wait for them, which stays unbounded.
+            // also governs the wait for them, which is [send]'s to bound.
             body.timeout().timeout(bodyIdleTimeout.toMillis(), TimeUnit.MILLISECONDS)
             HttpResp(it.code, Buffer().apply { writeAll(body) })
         }
@@ -628,9 +654,26 @@ internal class VespaHttp(
          * What the engine is given past an [EngineDeadline] to say so itself. An overloaded container
          * loses some requests outright: measured on 8.763 (2026-12-26), 2,000 searches at once with
          * `timeout=20s` left 2 with no headers at 70 s, PINGs still answered. Without a deadline there
-         * is nothing to hold the engine to, and the wait stays unbounded.
+         * is nothing to hold the engine to, and the wait is [ANSWER_WAIT].
          */
         val DEADLINE_GRACE = 10.seconds
+
+        /**
+         * How long a request with no [EngineDeadline] waits, time queued in this client included.
+         * It must never cut a query that is only slow, which looks exactly like a lost one, so it
+         * is set by the slowest known and not by how soon a caller would like to hear: the longest
+         * single query recorded for this store took about 33 s. Before it a lost request held its
+         * caller until a restart. No engine-side `timeout` goes with it: the engine loses requests
+         * that carry one too ([DEADLINE_GRACE]), so the client's clock is needed either way.
+         */
+        val ANSWER_WAIT = 10.minutes
+
+        /**
+         * [ANSWER_WAIT] under a writer lock, where every other writer waits too. Still far past the
+         * slowest locked query (a deletion round matches and sorts all it has left to remove), and
+         * the silence a walk is allowed under the same lock ([VISIT_READ_TIMEOUT_SECONDS]).
+         */
+        val LOCKED_ANSWER_WAIT = 2.minutes
 
         /**
          * Liveness in place of read deadlines: unanswered HTTP/2 PINGs fail the
@@ -641,6 +684,14 @@ internal class VespaHttp(
         const val PING_INTERVAL_SECONDS = 15L
     }
 }
+
+/**
+ * A request the engine never answered within the time this client gives it. What became of it is
+ * UNKNOWN: a write may have been applied, so nothing may send it again blindly.
+ */
+internal class EngineNeverAnswered(
+    message: String,
+) : IOException(message)
 
 /**
  * [id] as ONE path segment of a document-API url (`…/docid/<segment>`), or null

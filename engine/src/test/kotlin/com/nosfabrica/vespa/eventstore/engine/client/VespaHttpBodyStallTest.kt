@@ -38,7 +38,8 @@ import kotlin.time.TimeSource
 
 /**
  * A response body that stops mid-stream on a LIVE connection must end in an
- * IOException, while the wait for an answer stays unbounded.
+ * IOException, while the wait for an answer is not held to that short deadline
+ * (it has its own, far longer: [VespaHttp.ANSWER_WAIT], LostRequestTest).
  *
  * Unlike [VespaReadFailureTest]'s abort, nothing fails here: the mock sends
  * headers and part of a gzipped body, then holds the stream open, and the
@@ -86,6 +87,7 @@ class VespaHttpBodyStallTest {
     fun `the wait for an answer is not bounded by the body deadline`(): Unit =
         runBlocking {
             // An engine still matching sends no headers at all: three body windows of nothing.
+            // It looks just like a lost request, so only the minutes-long ANSWER_WAIT may end it.
             mock.delayAnswersMs = 3_000
 
             val resp = withTimeout(20_000) { http.get(docUrl) }

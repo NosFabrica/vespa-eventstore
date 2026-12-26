@@ -96,6 +96,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.math.ceil
+import kotlin.time.toJavaDuration
+import kotlin.time.toKotlinDuration
 
 /**
  * The real [EventIndex]: Vespa over HTTP. Writes go through Vespa's official
@@ -313,6 +315,10 @@ class VespaEventIndex(
     recoveryClock: () -> Long = System::nanoTime,
     /** Holds reads and writes off an engine that is not ready ([EngineGate]); null, the default, holds nothing. Last. */
     gateSettings: EngineGateSettings? = null,
+    /** How long a request waits for the engine's answer before it counts as lost ([VespaHttp.ANSWER_WAIT]). Last. */
+    answerWait: Duration = VespaHttp.ANSWER_WAIT.toJavaDuration(),
+    /** [answerWait] under a writer lock ([VespaHttp.LOCKED_ANSWER_WAIT]). Last, beside it. */
+    lockedAnswerWait: Duration = VespaHttp.LOCKED_ANSWER_WAIT.toJavaDuration(),
 ) : EventIndex {
     private val recovery = RecoverySettle(recoverySettleMillis * 1_000_000L, recoveryClock)
 
@@ -339,7 +345,7 @@ class VespaEventIndex(
 
     private val feed = VespaFeed(documentApi.urls, eager = eagerFeed, tuning = tuning)
 
-    private val http = VespaHttp()
+    private val http = VespaHttp(answerWait = answerWait.toKotlinDuration(), lockedAnswerWait = lockedAnswerWait.toKotlinDuration())
 
     /**
      * The headroom probe, on the endpoint this client already uses:
@@ -680,7 +686,8 @@ class VespaEventIndex(
      * running ([batchWrites]) and no other direct put is in flight: nothing pending can be
      * overtaken. A write issued after it is behind it, since [put] returns only once it is
      * stored. A 507 is a feed block and throws [EngineRefusesWrites] at once; anything else but
-     * a 2xx — a refused column, pushback, a transport failure — goes the feed client's way
+     * a 2xx with a body — a refused column, pushback, a transport failure, and the bodiless 200
+     * an overloaded container can shed a request with ([VespaHttp]) — goes the feed client's way
      * instead, which owns the retries and the schema-fallback net. A transport failure after the
      * request left may still have been applied, so the feed client then puts the same document
      * again: the same as its own retry of a put on a reset connection, and harmless, since a put
@@ -716,7 +723,7 @@ class VespaEventIndex(
                         null
                     }
                 }
-            val stored = resp != null && resp.statusCode() in 200..299
+            val stored = resp != null && resp.statusCode() in 200..299 && !resp.isEmpty()
             if (stored) directPutsSent.incrementAndGet()
             // The engine has answered (or the bound passed): a cancelled caller stops here, with
             // nothing of this put left in flight.
@@ -4844,9 +4851,11 @@ class VespaEventIndex(
          *
          * 500 is under 60% of the slowest healthy rate, so a healthy chunk drains inside its
          * deadline with room, and a full chunk's deadline is 5 + 8.2 = 13.2 s, under the
-         * [FEED_TIMEOUT] it replaces. The lock stays bounded: a re-put that fails throws at its
-         * first failing chunk, so a commit waits at most one chunk's deadline past the work an
-         * engine writing faster than this did.
+         * [FEED_TIMEOUT] it replaces. The lock stays bounded: a re-put throws at its first failing
+         * chunk, and a chunk stops being handed over at the first put the engine leaves unanswered
+         * ([VespaFeed.sendAll]), so a commit waits one deadline, at most about two, past the work
+         * an engine writing faster than this did. Before that stop it was a deadline for every
+         * window (64 puts by default) of the chunk.
          */
         const val LOCKED_FALLBACK_PUTS_PER_SECOND = 500L
 

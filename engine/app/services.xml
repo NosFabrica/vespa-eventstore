@@ -236,6 +236,22 @@
           <maxtlssize>4294967296</maxtlssize>
         </memory>
       </flush>
+      <!-- NO LID-SPACE COMPACTION WHILE THERE ARE DOCUMENTS TO MOVE, for correctness. After
+           enough removes Vespa moves live documents down into the freed slots, and a query
+           that runs meanwhile MISSES the ones being moved while its answer says coverage 100,
+           full: true, no errors, so no client can tell. Vespa's default starts it at 1% free
+           (checked every 10 s). Measured on one healthy node (8.763.13, 2026-12-26), 6,000
+           documents removed below 1,500 that never changed: for about 0.5 s reads returned as
+           few as 1,415 of them, and write guards that read through the hole stored older
+           versions beside the current one and brought deleted events back, for good.
+
+           The factor is free slots / all slots, so at 1.0 it runs only on a store with no
+           documents left. The cost: slots freed by removes are reused by the next puts but
+           not handed back, so attribute memory stays at the PEAK document count after a mass
+           delete until the store grows into it again. -->
+      <lidspacecompaction>
+        <allowedlidbloatfactor>1.0</allowedlidbloatfactor>
+      </lidspacecompaction>
     </config>
   </content>
 
