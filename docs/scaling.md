@@ -85,6 +85,26 @@ deployment, that invariant must survive:
     blip while buckets move, a timeout) opens nothing. The window is a time
     bound, not a proof: a rejoin slower than it can still count short, and a
     process started after the node was back has nothing to time it from.
+    A node GOING is silent as well: between the container dropping it and the
+    cluster controller marking it down, answers say coverage 100 over the
+    nodes that are left (half of 6,000 documents, for 5 to 10 s after a
+    SIGKILL, and for as long as a hung node stayed hung, 20 s measured).
+    Only `coverage.nodes` is lower, so an answer over fewer nodes than the
+    last whole one is treated as inside the window: until 10 s past the last
+    hole Vespa did report, and with none reported until it searched as many
+    documents as that one or the whole window passed. A process that never saw the cluster whole has
+    nothing to compare with.
+    BUCKETS MOVING are the hole nothing closes. While documents move to a
+    node that joined, returned or is leaving, searches at coverage 100 over an
+    unchanged node count met some documents twice or, more rarely, not at all
+    (6,154 and 5,975 counted of 6,000, on and off for 10 to 30 s with about
+    100,000 documents). The window above covers it only while the move is
+    shorter than the window. On a large corpus a move takes far longer: before
+    adding, removing or replacing a content node, raise
+    `VESPA_RECOVERY_SETTLE_SECS` past the time it will take, or keep writers
+    off, until `vds.idealstate.bucket_replicas_moving_out`,
+    `bucket_replicas_copying_in` and `bucket_replicas_syncing` in
+    `/metrics/v2/values?consumer=Vespa` read 0 on every distributor.
     If you would rather search keep 100% through a node loss, run
     `redundancy` 2 or more with `searchable-copies` equal to it, so a ready
     replica takes over at once; the window still holds strict reads off

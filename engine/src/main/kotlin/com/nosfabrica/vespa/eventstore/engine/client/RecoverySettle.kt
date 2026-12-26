@@ -52,6 +52,16 @@ package com.nosfabrica.vespa.eventstore.engine.client
  * was already back (inside the window itself) is not guarded; one started during the outage is.
  * Under grouped distribution, a hole answered by a small group and then a whole answer from a
  * larger one opens a window too: harmless, it only refuses strict reads for a while.
+ *
+ * A NODE GOING AWAY is as silent. From the moment the container drops a dead or hung node until the
+ * cluster controller marks it down, a search calls itself complete over the nodes that are left:
+ * coverage 100, `full: true`, no `degraded` block, half the documents. Measured on two content nodes
+ * at redundancy 2 (2026-12-26): 5 to 10 s after a SIGKILL of the node's whole container, 0.2 s as a
+ * killed `proton` came back, and all 20 s of a paused one. Only `coverage.nodes` is lower. So a
+ * whole-looking answer over fewer nodes than the last whole one is [lost]: for [REPORTED_SETTLE_NANOS]
+ * past the last hole Vespa itself reported (the first whole-looking answers were still 21 of 6,000
+ * short, for up to 3 s), and with none reported until it searched as many documents as that one did
+ * (the replicas took over) or [settleNanos] passed since it went (the cluster was made smaller).
  */
 internal class RecoverySettle(
     private val settleNanos: Long,
@@ -62,21 +72,48 @@ internal class RecoverySettle(
     /** The fewest nodes any hole since the last whole answer was answered by; [NO_HOLE] while none is open. */
     private var holeNodes: Int = NO_HOLE
 
+    /** When the open hole was last seen: a whole answer asked before it was still in flight as the node went, and says nothing of its return. */
+    private var holeAt = 0L
+
     /** When the last node rejoined; null until one has. */
     @Volatile private var rejoinedAt: Long? = null
 
-    /** Every answer, before anything refuses it. */
+    /** The last whole answer of one [scope][observe], and since when answers come from fewer nodes. */
+    private class Whole(
+        var nodes: Int,
+        var documents: Long,
+        var seenAt: Long,
+        var lostAt: Long? = null,
+        var reported: Boolean = false,
+        /** Whether [nodes] is what a node that went left behind, rather than the size it has always answered with. */
+        var shrunk: Boolean = false,
+        var most: Int = nodes,
+    )
+
+    private val wholes = HashMap<List<String>?, Whole>()
+
+    fun now(): Long = nanoTime()
+
+    /**
+     * Every answer, before anything refuses it. [scope] is the content clusters asked, null for all;
+     * [askedAt] is when it was asked, on [now]'s clock.
+     */
     fun observe(
         coverage: SearchCoverage,
         errors: List<SearchError>,
+        scope: List<String>? = null,
+        askedAt: Long = nanoTime(),
     ) {
         if (settleNanos <= 0) return
-        val hole = errors.any { it.backendCommunication } || (coverage.missingDocuments && coverage.setFlags.none { it in TIMEOUTS })
+        val reported = errors.any { it.backendCommunication } || (coverage.missingDocuments && coverage.setFlags.none { it in TIMEOUTS })
         // A timeout, a named reason this does not know, or nothing missing but no node either: neither a hole nor its end.
         val whole = !coverage.missingDocuments && errors.isEmpty()
-        if (!hole && !whole) return
+        if (!reported && !whole) return
         synchronized(lock) {
+            if (whole && holeNodes != NO_HOLE && coverage.nodes > holeNodes && askedAt - holeAt < 0) return
+            val hole = markLost(coverage, reported, scope) || reported
             if (hole) {
+                holeAt = nanoTime()
                 holeNodes = if (holeNodes == NO_HOLE) coverage.nodes else minOf(holeNodes, coverage.nodes)
             } else if (holeNodes != NO_HOLE) {
                 if (coverage.nodes > holeNodes) rejoinedAt = nanoTime()
@@ -85,6 +122,70 @@ internal class RecoverySettle(
         }
     }
 
+    /**
+     * Half a node's share of the documents gone since an answer moments ago, though every node
+     * answered: a node shutting down is still counted for 0.1 s after it stopped searching (2,987 of
+     * 6,000 on a `docker stop`). No delete is that fast, and one node alone answers for itself.
+     */
+    private fun emptied(
+        coverage: SearchCoverage,
+        last: Whole,
+    ): Boolean {
+        if (last.nodes < 2 || !coverage.undegraded) return false
+        val gone = last.documents - coverage.documents
+        return gone >= MIN_EMPTIED && gone >= last.documents / (2L * last.nodes) && (last.lostAt ?: nanoTime()) - last.seenAt < EMPTIED_NANOS
+    }
+
+    /** Follows [scope]'s node count; true when [coverage] looks whole but a node is [lost] from it. */
+    private fun markLost(
+        coverage: SearchCoverage,
+        reported: Boolean,
+        scope: List<String>?,
+    ): Boolean {
+        val last = wholes[scope]
+        if (reported) {
+            if (last != null && coverage.nodes < last.nodes) {
+                last.lostAt = nanoTime()
+                last.reported = true
+            }
+            return false
+        }
+        // A match-phase cut counts only part of what it could have searched.
+        val counted = coverage.undegraded
+        if (last == null) {
+            if (counted) wholes[scope] = Whole(coverage.nodes, coverage.documents, nanoTime())
+            return false
+        }
+        if (coverage.nodes < last.nodes || emptied(coverage, last)) {
+            val since = last.lostAt ?: nanoTime().also { last.lostAt = it }
+            val wait = if (last.reported || coverage.nodes >= last.nodes) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
+            // Past a reported hole the count proves nothing: writes landed since the last whole answer, and hid 21 missing of 6,000.
+            if ((last.reported || !counted || coverage.documents < last.documents) && nanoTime() - since < wait) return true
+        }
+        // A smaller group of a grouped cluster is whole at once; only a node that went takes time to replace.
+        if (coverage.nodes < last.nodes) last.shrunk = last.shrunk || last.lostAt?.let { nanoTime() - it >= SHRUNK_NANOS } == true
+        last.lostAt = null
+        last.reported = false
+        // Cut answers count here too: the first page over a returned node can be one, and a smaller cluster may send nothing else.
+        if (coverage.nodes > last.nodes && (last.shrunk || coverage.nodes > last.most)) {
+            rejoinedAt = nanoTime()
+            last.shrunk = false
+        }
+        last.most = maxOf(last.most, coverage.nodes)
+        last.nodes = coverage.nodes
+        if (counted) {
+            last.seenAt = nanoTime()
+            last.documents = coverage.documents
+        }
+        return false
+    }
+
+    /** Whether [coverage], which reports nothing missing, came from fewer nodes than hold the documents. */
+    fun lost(
+        coverage: SearchCoverage,
+        scope: List<String>? = null,
+    ): Boolean = synchronized(lock) { wholes[scope]?.let { it.lostAt != null && (coverage.nodes < it.nodes || emptied(coverage, it)) } ?: false }
+
     fun settling(): Boolean {
         val at = rejoinedAt ?: return false
         return nanoTime() - at < settleNanos
@@ -92,6 +193,14 @@ internal class RecoverySettle(
 
     internal companion object {
         private const val NO_HOLE = -1
+
+        private const val MIN_EMPTIED = 1_000L
+
+        private const val EMPTIED_NANOS = 6_000_000_000L
+
+        private const val SHRUNK_NANOS = 1_000_000_000L
+
+        private const val REPORTED_SETTLE_NANOS = 10_000_000_000L
 
         /** Degradations that are the query running out of time, not a node going: a slow query is not an outage. */
         val TIMEOUTS = setOf("timeout", "adaptive-timeout")
