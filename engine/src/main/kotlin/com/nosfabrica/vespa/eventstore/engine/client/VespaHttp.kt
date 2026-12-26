@@ -26,6 +26,7 @@ import com.sun.management.HotSpotDiagnosticMXBean
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -53,6 +54,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The READ-side transport to Vespa: how bytes move and fail, with no knowledge
@@ -71,6 +73,8 @@ internal class VespaHttp(
      * [BODY_IDLE_TIMEOUT_SECONDS]. A test passes seconds instead of minutes.
      */
     private val bodyIdleTimeout: Duration = Duration.ofSeconds(BODY_IDLE_TIMEOUT_SECONDS),
+    /** How far past an [EngineDeadline] an answer is still waited for; see [DEADLINE_GRACE]. */
+    private val deadlineGrace: kotlin.time.Duration = DEADLINE_GRACE,
 ) {
     // Prior-knowledge h2c: Vespa serves h2c only that way, not via the
     // `Upgrade` handshake — a negotiating client (e.g. the JDK HttpClient)
@@ -318,20 +322,21 @@ internal class VespaHttp(
         callTimeout: Duration? = null,
     ): HttpResp {
         val locked = currentCoroutineContext()[WriterLockHeld.Key] != null
-        val deadlined = currentCoroutineContext()[EngineDeadline] != null
+        val deadline = currentCoroutineContext()[EngineDeadline]?.timeout
+        // A visit and a bounded call end a silence themselves.
+        val patience = deadline?.takeIf { client === http && callTimeout == null }?.plus(deadlineGrace)
         var attempt = 0
         while (true) {
             val resp =
                 try {
-                    client
-                        .newCall(req)
-                        .apply { callTimeout?.let { timeout().timeout(it.toMillis(), TimeUnit.MILLISECONDS) } }
-                        .await()
+                    val call = client.newCall(req).apply { callTimeout?.let { timeout().timeout(it.toMillis(), TimeUnit.MILLISECONDS) } }
+                    if (patience == null) call.await() else withTimeoutOrNull(patience) { call.await() }
                 } catch (e: IOException) {
                     if (locked || attempt++ >= QUERY_RETRIES) throw e
                     delay(500L * attempt)
                     continue
                 }
+            if (resp == null) throw IOException("vespa gave no answer $deadlineGrace past the read's deadline of $deadline: ${req.url.encodedPath}")
             val code = resp.statusCode()
             // An overloaded container also sheds a request as a 200 with no body at all.
             // MEASURED on 8.763 (2026-12-26): 2,000 searches at once came back as up to 124 empty
@@ -351,7 +356,7 @@ internal class VespaHttp(
             }
             // Under an [EngineDeadline] a 504 is that deadline passing ("Timed out", or a request
             // that spent it in the queue): asking again would spend the whole of it again.
-            if (code == 504 && deadlined) return resp
+            if (code == 504 && deadline != null) return resp
             if ((code in 500..599 || code == 429) && attempt++ < QUERY_RETRIES) {
                 delay(500L * attempt)
                 continue
@@ -554,6 +559,14 @@ internal class VespaHttp(
          * client's bound for the same failure.
          */
         const val BODY_IDLE_TIMEOUT_SECONDS = 120L
+
+        /**
+         * What the engine is given past an [EngineDeadline] to say so itself. An overloaded container
+         * loses some requests outright: measured on 8.763 (2026-12-26), 2,000 searches at once with
+         * `timeout=20s` left 2 with no headers at 70 s, PINGs still answered. Without a deadline there
+         * is nothing to hold the engine to, and the wait stays unbounded.
+         */
+        val DEADLINE_GRACE = 10.seconds
 
         /**
          * Liveness in place of read deadlines: unanswered HTTP/2 PINGs fail the
