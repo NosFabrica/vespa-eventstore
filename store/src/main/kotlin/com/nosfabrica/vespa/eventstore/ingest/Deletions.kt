@@ -323,7 +323,7 @@ internal class Deletions(
      * O(N² / page) matching, its `order by` invites the sorting degrader, and
      * every page is read as FULL documents. The walk reads each slice once
      * (`VespaEventIndex.visitIdsByCursor`, about one page per slice since #209,
-     * with `sorting.degrading=false`), projects only `id, created_at`, and the
+     * and a page the engine cut is asked again, never kept), projects only `id, created_at`, and the
      * removes go by id: [EventIndex.removeAll], which the trust projection
      * answers by reading back FULL documents only for its own kinds, the one
      * place a removal needs them.

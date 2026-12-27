@@ -2671,7 +2671,7 @@ class VespaEventIndexTest {
             seedBulk((1..40).map { doc(kind = 30382, pubkey = jay, at = 1_700_000_000L + it) })
             mock.visitRequests = 0
             // Cut WHATEVER is asked, however narrow — the one shape narrowing
-            // cannot fix, and the reason the halving carries a budget at all.
+            // cannot fix, and the reason a scan stands behind it at all.
             mock.degradeCoverage = PartialAnswer.MATCH_PHASE
 
             val idx = VespaEventIndex(mock.url, idPageSize = 10)
@@ -2685,28 +2685,11 @@ class VespaEventIndexTest {
                 assertEquals(40, got.distinctBy { it.id }.size, "the scan must finish what no window could")
                 val stages = IngestStats.snapshot()
                 assertEquals(true, mock.visitRequests > 0, "an unclearable cut is exactly what the scan is for")
-                assertNotNull(stages["walk.cut.budget"], "and it must arrive by spending the budget, not by recursing forever")
                 assertEquals(null, stages["walk.retry.wait"], "nothing sleeps: waiting cannot clear a cut")
-                // The BOUND, and the reason it counts splits rather than depth:
-                // a depth of six allows 63 splits and 64 leaves, and every leaf
-                // that still refuses scans. Counting splits caps the scans at
-                // MAX_CUT_NARROWINGS + 1.
-                val splits = stages["walk.cut.narrowed"]?.calls ?: 0
-                assertEquals(
-                    true,
-                    splits <= VespaEventIndex.MAX_CUT_NARROWINGS.toLong(),
-                    "the fan-out is bounded by splits, not depth; got $splits narrowing(s)",
-                )
-                // `walk.scan`, NOT `mock.visitRequests`: one scan issues many
-                // HTTP requests — a slice each, then continuations — so the
-                // request count answers a different question than "how many
-                // scans", and answers it in the hundreds.
-                val scans = stages["walk.scan"]?.calls ?: 0
-                assertEquals(
-                    true,
-                    scans <= VespaEventIndex.MAX_CUT_NARROWINGS + 1L,
-                    "and so at most ${VespaEventIndex.MAX_CUT_NARROWINGS + 1} scans; got $scans",
-                )
+                assertEquals(1L, stages["walk.cut.unsplittable"]?.calls, "it narrowed to one second, and only then gave up")
+                // `walk.scan`, NOT `mock.visitRequests`: one scan issues many HTTP requests.
+                assertEquals(1L, stages["walk.scan"]?.calls, "one scan finishes the walk")
+                assertTrue(checkNotNull(stages["walk.ids.page"]).calls <= 8, "in a handful of asks: 8x narrower each time")
             } finally {
                 mock.degradeCoverage = null
                 idx.close()
@@ -2715,15 +2698,17 @@ class VespaEventIndexTest {
         }
 
     /**
-     * THE WALK CARRIES ITS OWN SORTING POLICY, so the engine has no cut to
-     * refuse and the ladder above never starts.
+     * THE WALK CARRIES ITS OWN SORTING POLICY, so the ladder above never
+     * starts, even on an engine that cuts every sort it is not told to leave
+     * alone: a wide page's cut is answered by a narrower slice, and a narrow
+     * one is sent uncut.
      *
      * Staging, 2026-09-11 to 09-14: every unranked page sorted by
      * `created_at` was cut by Vespa's sorting degrader on a big enough match
      * set, the client refused it, halving cleared most and the rest read the
      * document store — 15 to 19 scans an hour at 17.9 minutes each, which was
      * the proton load on both content nodes. The fix is one parameter on the
-     * walk's query (EventYql.SORT_DEGRADING); the mock's [MockVespaEngine.degradeSortedUnranked]
+     * walk's narrow pages (EventYql.SORT_DEGRADING); the mock's [MockVespaEngine.degradeSortedUnranked]
      * cuts exactly the way real Vespa did unless that parameter arrives.
      *
      * Verified to fail with the parameter reverted: the walk then refuses,
@@ -2731,7 +2716,7 @@ class VespaEventIndexTest {
      * booked) — the shape the previous test pins on purpose.
      */
     @Test
-    fun `the id walk opts out of the sorting degrader, so no page is cut, narrowed or scanned`() =
+    fun `the id walk opts out of the sorting degrader, so no page is scanned`() =
         runBlocking {
             IngestStats.reset()
             val kim = "e1".repeat(32)
@@ -2751,17 +2736,239 @@ class VespaEventIndexTest {
                 val stages = IngestStats.snapshot()
                 assertEquals(0, mock.visitRequests, "nothing read the document store")
                 assertEquals(null, stages["walk.scan"], "no scan")
-                assertEquals(null, stages["walk.cut.narrowed"], "no narrowing")
-                assertEquals(null, stages["walk.cut.budget"], "no budget spent")
-                assertEquals(null, stages["walk.refused.${PartialAnswer.MATCH_PHASE}"], "and no refusal to narrow from")
-                // ONE page: a cursor page fetches idPageSize + TIE_SLACK, and
-                // 40 ids fit inside that, so the whole walk is a single read.
+                assertEquals(null, stages["walk.cut.unsplittable"], "no second given up on")
+                // This engine cuts small and empty sorts too, which no real one does: the walk
+                // stops sending the bound after a run of cuts instead of crossing the years to
+                // the data an hour at a time.
                 val pages = assertNotNull(stages["walk.ids.page"], "the cursor did the work: ${stages.keys.sorted()}")
-                assertEquals(1L, pages.calls, "forty ids fit one cursor page (idPageSize + TIE_SLACK), so the walk is exactly one read")
+                assertTrue(pages.calls <= 4L * VespaEventIndex.MAX_CUTS_IN_A_ROW, "and arrived in a bounded number of pages: ${pages.calls}")
             } finally {
                 mock.degradeSortedUnranked = false
                 idx.close()
                 IngestStats.reset()
+            }
+        }
+
+    /**
+     * A CUT WALK SERVES THE SAME IDS (#253). A page of unknown width goes out with a bound on what
+     * each node may sort, since uncut it costs ~56 bytes a match on every node and a few at once
+     * killed a six-node cluster. The engine then cuts a big one, and the cut answer here is a
+     * full-looking page with a third of its ids missing: the walk must drop it whole and read the
+     * range again in slices.
+     *
+     * Every shape is walked twice, by an engine that never cuts and by one that does, open and
+     * closed at the top, gated, whole and under a budget of a page, several pages and most of the
+     * window. The two must hand out the same ids in the same order.
+     *
+     * Verified to fail with the cut page accepted (ids missing), with the bound not sent, and with
+     * it sent on the open page alone (a slice grown across the quiet years sorts the run whole).
+     */
+    @Test
+    fun `a walk big enough to be cut serves exactly the ids of an uncut one`() =
+        runBlocking {
+            val depth = 200
+            val now = System.currentTimeMillis() / 1000
+            val base = now - 90 * 86_400L
+            val even = "e2".repeat(32)
+            val quiet = "e3".repeat(32)
+            // One id every 100 s, with a tied group of 30 every 200 ids.
+            seedBulk((0 until 1_200).map { doc(kind = 30382, pubkey = even, at = base - 100L * it) })
+            seedBulk((0 until 5).flatMap { g -> (0 until 30).map { hashedDoc(kind = 30382, pubkey = even, at = base - 20_000L * g - 50) } })
+            // Dated 2100 and before 1970, a few recent ids, then two quiet years above a dense run
+            // with one second too crowded for the cursor.
+            seedBulk((0 until 5).map { doc(kind = 30382, pubkey = quiet, at = 4_102_444_800L + it) } + (1..5).map { doc(kind = 30382, pubkey = quiet, at = -1_000L * it) })
+            seedBulk((0 until 10).map { doc(kind = 30382, pubkey = quiet, at = now - 60L * it) })
+            val run = now - 730 * 86_400L
+            seedBulk((0 until 1_500).map { doc(kind = 30382, pubkey = quiet, at = run - 40L * it) })
+            seedBulk((0 until 200).map { hashedDoc(kind = 30382, pubkey = quiet, at = run - 9_000) })
+
+            mock.contentNodes = 2
+            mock.matchPhaseNodes = 2
+            IngestStats.reset()
+            try {
+                for (author in listOf(even, quiet)) {
+                    val open = EventQuery(kinds = listOf(30382), authors = listOf(author))
+                    val shapes =
+                        mapOf(
+                            "open" to open,
+                            "gated" to gated(open),
+                            "sampled" to open.copy(sampled = true),
+                            "until now" to open.copy(until = now),
+                            "until the end of time" to open.copy(until = Long.MAX_VALUE),
+                            "closed" to open.copy(since = run - 50_000, until = now),
+                        )
+                    for ((name, q) in shapes) {
+                        // The mock's reference index knows no lens, so its order comes from the ungated query.
+                        val expected = nip01(q.copy(ranking = null, observer = null, minRank = null, rankKey = null))
+                        assertTrue(expected.size > depth, "$name: a set too small to be cut proves nothing")
+                        for (limit in listOf(null, 15, 20, 21, 107, expected.size - 3)) {
+                            val label = "${author.take(2)} $name, limit $limit"
+                            val asked = q.copy(limit = limit)
+
+                            mock.cutSortsPastMaxHits = false
+                            val uncut = VespaEventIndex(mock.url, idPageSize = 20, walkSortMaxHits = depth).use { walked(it, asked) }
+                            mock.cutSortsPastMaxHits = true
+                            mock.uncutSorts.clear()
+                            val cuts = IngestStats.snapshot()["walk.open.cut"]?.calls ?: 0
+                            val before = mock.searchRequests.size
+                            val cut = VespaEventIndex(mock.url, idPageSize = 20, walkSortMaxHits = depth).use { walked(it, asked) }
+
+                            assertEquals(limit?.let(expected::take) ?: expected, uncut.ids.map { it.id }, "$label: the uncut walk")
+                            assertEquals(uncut.ids, cut.ids, "$label: the cut walk, id for id")
+                            assertTrue((IngestStats.snapshot()["walk.open.cut"]?.calls ?: 0) > cuts, "$label: the open page must have been cut")
+                            val sorted = synchronized(mock.uncutSorts) { mock.uncutSorts.maxOrNull() ?: 0 }
+                            assertTrue(sorted <= 201, "$label: nothing wider than one second, 201 ids at most, may be sorted whole; one query sorted $sorted")
+                            assertTrue(mock.searchRequests.size - before < 160, "$label: took ${mock.searchRequests.size - before} queries")
+                        }
+                    }
+                }
+                val stages = IngestStats.snapshot()
+                assertNotNull(stages["walk.slice.cut"], "the quiet years must have grown a slice wide enough to be cut")
+                assertNull(stages["walk.cut.unsplittable"], "every cut cleared by narrowing")
+                assertNull(stages["walk.scan"], "and nothing scans")
+                assertNull(stages["walk.retry.wait"], "or waits")
+            } finally {
+                mock.cutSortsPastMaxHits = false
+                mock.contentNodes = 1
+                mock.matchPhaseNodes = 1
+                IngestStats.reset()
+            }
+        }
+
+    /** One walk's ids, engine queries and [IngestStats] calls, given up on after ten seconds. */
+    private suspend fun costed(
+        idx: VespaEventIndex,
+        q: EventQuery,
+    ): Triple<List<String>, Int, Map<String, Long>> {
+        IngestStats.reset()
+        val before = mock.searchRequests.size
+        val walk = assertNotNull(withTimeoutOrNull(10_000) { walked(idx, q) }, "the walk never arrived: ${mock.searchRequests.size - before} queries")
+        return Triple(walk.ids.map { it.id }, mock.searchRequests.size - before, IngestStats.snapshot().mapValues { it.value.calls })
+    }
+
+    /**
+     * A SHAPE CUT ONCE IS NOT ASKED OPEN AGAIN, and a remembered slice hangs from the clock. A cut
+     * walk reads slices of about a page, which mostly come back short, and only a full page used to
+     * teach the width: every later walk paid the open query again. A small limited read never
+     * taught or asked at all.
+     *
+     * And with `until` far past the clock, a remembered slice hung from `until`: an empty range that
+     * a walk of slices never crosses. 5,502 queries in three seconds, still going.
+     *
+     * Verified to fail with short slices teaching nothing, and with the recalled slice hung from `until`.
+     */
+    @Test
+    fun `a shape cut once starts its next walk on a slice, whatever its until`() =
+        runBlocking {
+            val now = System.currentTimeMillis() / 1000
+            val sparse = "e5".repeat(32)
+            val dense = "e6".repeat(32)
+            seedBulk((0 until 1_200).map { doc(kind = 30382, pubkey = sparse, at = now - 100L * it) })
+            seedBulk((0 until 1_200).map { doc(kind = 30382, pubkey = dense, at = now - it) })
+            mock.cutSortsPastMaxHits = true
+            try {
+                for (author in listOf(sparse, dense)) {
+                    for (until in listOf(null, now, now + 3_600, 4_102_444_800L, Long.MAX_VALUE)) {
+                        val q = EventQuery(kinds = listOf(30382), authors = listOf(author), until = until)
+                        val label = "${author.take(2)} until $until"
+                        VespaEventIndex(mock.url, idPageSize = 20, walkSortMaxHits = 200).use { idx ->
+                            assertEquals(1L, costed(idx, q).third["walk.open.cut"], "$label: the first walk finds the cut")
+                            for (limit in listOf(null, 5, 20, 47)) {
+                                val (ids, _, stages) = costed(idx, q.copy(limit = limit))
+                                assertEquals(nip01(q).let { all -> limit?.let(all::take) ?: all }, ids, "$label, limit $limit: the same ids, warm")
+                                assertNull(stages["walk.open.cut"], "$label, limit $limit: and no open query")
+                            }
+                        }
+                        // The small read teaches the next one by itself.
+                        VespaEventIndex(mock.url, idPageSize = 20, walkSortMaxHits = 200).use { idx ->
+                            assertEquals(1L, costed(idx, q.copy(limit = 5)).third["walk.open.cut"], "$label: cold")
+                            assertNull(costed(idx, q.copy(limit = 5)).third["walk.open.cut"], "$label: warm")
+                        }
+                    }
+                }
+            } finally {
+                mock.cutSortsPastMaxHits = false
+                IngestStats.reset()
+            }
+        }
+
+    /**
+     * QUIET YEARS ABOVE A DENSE RUN are crossed by closing in on the run, not by growing back to the
+     * width just cut after every empty slice: that took 64 queries for one year, and at 1,000 days
+     * reached [VespaEventIndex.MAX_CUTS_IN_A_ROW] and dropped the sort bound on a healthy engine.
+     *
+     * Verified to fail with the cut range forgotten.
+     */
+    @Test
+    fun `a walk closes in on data below a quiet gap without giving up the bound`() =
+        runBlocking {
+            val now = System.currentTimeMillis() / 1000
+            mock.cutSortsPastMaxHits = true
+            try {
+                for ((i, days) in listOf(1, 30, 365, 1_000, 4_000).withIndex()) {
+                    val author = "e7".repeat(31) + "0$i"
+                    seedBulk((0 until 2_000).map { doc(kind = 30382, pubkey = author, at = now - days * 86_400L - it) })
+                    val q = EventQuery(kinds = listOf(30382), authors = listOf(author))
+                    VespaEventIndex(mock.url, idPageSize = 20, walkSortMaxHits = 200).use { idx ->
+                        mock.uncutSorts.clear()
+                        val (ids, queries, stages) = costed(idx, q.copy(limit = 5))
+                        assertEquals(nip01(q).take(5), ids, "$days days")
+                        assertTrue(queries <= 36, "$days days took $queries queries: $stages")
+                        assertTrue(synchronized(mock.uncutSorts) { mock.uncutSorts.all { it <= 1 } }, "$days days: nothing past one second goes without the bound: ${mock.uncutSorts}")
+                    }
+                }
+            } finally {
+                mock.cutSortsPastMaxHits = false
+                IngestStats.reset()
+            }
+        }
+
+    /** A small limited read that is cut asks for its own size, not a snapshot's page. Verified to fail with the page size not passed. */
+    @Test
+    fun `a cut limited walk fetches about its limit`() =
+        runBlocking {
+            val now = System.currentTimeMillis() / 1000
+            val lee = "e8".repeat(32)
+            seedBulk((0 until 1_000).map { doc(kind = 30382, pubkey = lee, at = now - 10L * it) })
+            mock.cutSortsPastMaxHits = true
+            try {
+                VespaEventIndex(mock.url, walkSortMaxHits = 200).use { idx ->
+                    val before = mock.searchRequests.size
+                    val q = EventQuery(kinds = listOf(30382), authors = listOf(lee), limit = 10)
+                    assertEquals(nip01(q).take(10), walked(idx, q).ids.map { it.id })
+                    val asked =
+                        mock.searchRequests.drop(before).mapNotNull {
+                            Regex("""limit (\d+)$""")
+                                .find(it.getValue("yql"))
+                                ?.groupValues
+                                ?.get(1)
+                                ?.toInt()
+                        }
+                    assertTrue(asked.size >= 2 && asked.all { it <= 2 * VespaEventIndex.TIE_SLACK }, "asked for $asked")
+                }
+            } finally {
+                mock.cutSortsPastMaxHits = false
+            }
+        }
+
+    /**
+     * A walk the engine can sort inside the bound is the one query it always was. Verified to fail
+     * with the bound stripped on its way out, as a recency read's depth is past one node.
+     */
+    @Test
+    fun `a walk inside the sort bound is still one query`() =
+        runBlocking {
+            val kay = "e4".repeat(32)
+            seedBulk((0 until 40).map { doc(kind = 30382, pubkey = kay, at = 1_700_000_000L - 5_000L * it) })
+            mock.cutSortsPastMaxHits = true
+            try {
+                VespaEventIndex(mock.url, idPageSize = 20, walkSortMaxHits = 40).use { idx ->
+                    val walk = walked(idx, EventQuery(kinds = listOf(30382), authors = listOf(kay)))
+                    assertEquals(40, walk.ids.size)
+                    assertEquals(1, walk.costs.size, "one query: ${walk.costs}")
+                }
+            } finally {
+                mock.cutSortsPastMaxHits = false
             }
         }
 
@@ -3715,7 +3922,7 @@ class VespaEventIndexTest {
      * Verified to fail with the slices reverted: no query of the walk is a slice to cut.
      */
     @Test
-    fun `a match-phase cut inside a slice halves the slice and keeps every id`() =
+    fun `a match-phase cut inside a slice narrows the slice and keeps every id`() =
         runBlocking {
             val cy = "c6".repeat(32)
             seedBulk((0 until 1_000).map { doc(kind = 30382, pubkey = cy, at = 1_700_000_000L - it) })
@@ -3741,8 +3948,8 @@ class VespaEventIndexTest {
                     assertEquals(nip01(q), walk.ids.map { it.id }, "every id, in order, across the halves")
                 }
                 val stages = IngestStats.snapshot()
-                assertEquals(1L, stages["walk.cut.narrowed"]?.calls, "one halving, from the shared budget")
-                assertNull(stages["walk.scan"], "halving cleared it: no scan")
+                assertEquals(1L, stages["walk.slice.cut"]?.calls, "one cut, one narrower ask")
+                assertNull(stages["walk.scan"], "narrowing cleared it: no scan")
                 assertEquals(0, mock.visitRequests)
             } finally {
                 mock.cutWhere = null
@@ -3788,7 +3995,7 @@ class VespaEventIndexTest {
                 }
                 val stages = IngestStats.snapshot()
                 assertEquals(1L, stages["walk.refused.$nonIdealState"]?.calls, "the refusal is booked once, then the ask after it answers")
-                assertNull(stages["walk.cut.narrowed"], "a cluster state is waited out, not narrowed")
+                assertNull(stages["walk.slice.cut"], "a cluster state is waited out, not narrowed")
                 assertEquals(0, mock.visitRequests)
             } finally {
                 IngestStats.reset()

@@ -109,7 +109,7 @@ round re-matching and re-sorting everything left as full documents, so a
 backlog of N expired events stalled every publish for N / 10,000 rounds back
 to back, at O(N² / page) matching. It now WALKS the due set once
 (`Deletions.sweepWalk` over `EventIndex.visitIds`: the `created_at`-sliced
-cursor of #209, the attribute-only `idtime` summary, `sorting.degrading=false`)
+cursor of #209, the attribute-only `idtime` summary, no cut page ever kept)
 and removes it by id, 1,000 ids per lock hold (`VESPA_EXPIRY_SWEEP_PAGE`), so a
 publish queued behind the sweep gets `writes` between two batches. The trust
 projection reads full documents back only for its own kinds, the one place a
