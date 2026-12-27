@@ -64,7 +64,7 @@ class ModuleBoundariesTest {
         )
 
     /** `:store` packages that must stand alone: no import of any other `:store` package. */
-    private val storeLeaves = setOf("runtime", "mapping")
+    private val storeLeaves = setOf("runtime", "mapping", "negentropy")
 
     /**
      * The two COMPOSED types — the store and the front door that assembles it.

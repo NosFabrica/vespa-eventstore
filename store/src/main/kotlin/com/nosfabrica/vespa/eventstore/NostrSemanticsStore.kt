@@ -43,6 +43,7 @@ import com.nosfabrica.vespa.eventstore.mapping.LiveWords
 import com.nosfabrica.vespa.eventstore.mapping.SearchExtractors
 import com.nosfabrica.vespa.eventstore.mapping.toEvent
 import com.nosfabrica.vespa.eventstore.mapping.toEventQuery
+import com.nosfabrica.vespa.eventstore.negentropy.PackedNegentropyStorage
 import com.nosfabrica.vespa.eventstore.runtime.DEFAULT_GUARD_REFRESH_MILLIS
 import com.nosfabrica.vespa.eventstore.runtime.DEFAULT_PROVIDER_REFRESH_MILLIS
 import com.nosfabrica.vespa.eventstore.runtime.StoreKnobs
@@ -66,7 +67,6 @@ import com.nosfabrica.vespa.eventstore.trust.TrustExplain
 import com.nosfabrica.vespa.eventstore.trust.TrustProjection
 import com.nosfabrica.vespa.eventstore.trust.TrustProviders
 import com.vitorpamplona.negentropy.storage.IStorage
-import com.vitorpamplona.negentropy.storage.PrefixSumStorageVector
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.metadata.MetadataEvent
@@ -1354,14 +1354,15 @@ class NostrSemanticsStore(
     /**
      * The same walk as [snapshotIdsForNegentropy], inserted straight into a sealed negentropy
      * storage, so a single-filter walk holds no per-id object (a multi-filter one still dedups by
-     * id); null when the set exceeds [maxEntries].
+     * id); null when the set exceeds [maxEntries]. The storage is this store's own, since a relay
+     * holds it for as long as the peer leaves its session open ([PackedNegentropyStorage]).
      */
     override suspend fun sealedNegentropyStorage(
         filters: List<Filter>,
         maxEntries: Int,
     ): IStorage? =
         withActivity(Activity.Snapshot) {
-            val storage = PrefixSumStorageVector()
+            val storage = PackedNegentropyStorage()
             val unique = walkSnapshot(filters, sentinelCap(maxEntries), null) { id, createdAt -> storage.insert(createdAt, id) }
             if (unique > maxEntries) null else storage.also { it.seal() }
         }

@@ -2692,6 +2692,48 @@ been measured on a loaded cluster yet. To check one, run `cardRunProbe` against
 a Vespa under concurrent feed, not an idle one, and report `proj.marker` calls
 per batch next to the total.
 
+## What an open NIP-77 session holds (`PackedNegentropyStorage`, 2026-12-27)
+
+A relay keeps the sealed set of every NEG-OPEN for as long as the peer leaves the session open, and
+the store builds it. It used the negentropy library's `PrefixSumStorageVector`: 40 bytes an id for
+the timestamp and the id, and 32 more for a running sum before every id. On G1 the flat arrays cost
+more than their length besides, since one of half a region or more takes whole regions: at 20,000
+ids the 640 KB of ids and the 640 KB of sums occupy 1 MB each. `PackedNegentropyStorage` keeps one
+sum per 16 ids and everything in arrays of 1,024 ids.
+
+Measured with a throwaway driver on a 4-core cloud container (JDK 25, G1, `-Xmx2g`, random ids over
+a month of timestamps). Heap held per id, after a GC, over enough copies to make a million ids or
+more (2,000 copies at most):
+
+| ids in the set | 10 | 100 | 1,000 | 20,000 | 200,000 | 1,000,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| library | 96.5 | 77.0 | 73.7 | 113.3 | 84.3 | 73.6 |
+| packed | 55.9 | 45.8 | 43.6 | 43.3 | 43.0 | 42.7 |
+
+The smallest heap that builds and seals one million ids went from 100 MB to 55 MB: the chunks grow
+without a copy and the seal sorts in place.
+
+CPU, two runs of each. The responder's side of a whole reconcile (every message, 500 KB frames, the
+initiator on the library's vector), p50 in ms:
+
+| ids, share either side lacks | rounds | library | packed |
+|---|---:|---:|---:|
+| 20,000, 1% | 2 | 2.1 / 1.9 | 1.9 / 1.9 |
+| 200,000, 0.01% | 3 | 0.61 / 0.60 | 0.65 / 0.58 |
+| 200,000, 1% | 6 | 14 / 17 | 16 / 20 |
+| 1,000,000, 0.01% | 3 | 6.2 / 4.4 | 5.0 / 7.9 |
+| 1,000,000, 1% | 30 | 122 / 109 | 144 / 142 |
+| 1,000,000, 20% | 121 | 364 / 343 | 397 / 395 |
+| seal, 200,000 | | 25 / 25 | 18 / 22 |
+| seal, 1,000,000 | | 180 / 155 | 294 / 273 |
+
+So up to a quarter more on the largest reconciles, 1 ms a round, and a tenth of a second more once
+per million ids walked. Two things kept it that close: a sum per 32 ids instead of 16, with carries
+found by comparing, took half again to twice as long, because a carry between hashes is a coin flip
+to the branch predictor. The slowest seals are 0.55 s for a million ids one of which is dated 2^63
+(the timestamps no longer fit the sort key) and 0.59 s for a million in one second; the library takes
+0.17 s and 0.4 to 0.5 s.
+
 ## Targeted benches (gradle tasks against a live Vespa)
 
 Beyond the head-to-head suite (`:benchmark:run`), these tasks each own one
