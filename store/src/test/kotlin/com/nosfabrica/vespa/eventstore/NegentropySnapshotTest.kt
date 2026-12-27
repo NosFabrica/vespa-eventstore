@@ -28,6 +28,7 @@ import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.nosfabrica.vespa.eventstore.negentropy.PackedNegentropyStorage
 import com.nosfabrica.vespa.eventstore.trust.TrustProjection
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
@@ -46,6 +47,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -234,6 +236,13 @@ class NegentropySnapshotTest {
         assertEquals(listed.size, listed.toSet().size, "the list is deduplicated across filters")
         assertEquals(listed.toSet(), sealed)
         assertEquals(listWalks, walked.toList())
+    }
+
+    /** A relay holds one for every session a peer leaves open: the library's own vector costs 72 bytes an id and up. */
+    @Test
+    fun `the sealed storage is the packed one`() {
+        seed()
+        assertIs<PackedNegentropyStorage>(runBlocking { store.sealedNegentropyStorage(listOf(Filter(kinds = listOf(1))), 1_000) })
     }
 
     @Test

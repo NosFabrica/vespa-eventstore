@@ -123,9 +123,10 @@ deliberate decision (it fails until the layer table names it) rather than a drif
   `DegradedReads`) → `memory/` + `client/` (the two implementations: the in-memory executable
   spec, and `VespaEventIndex` reading via OkHttp h2c / writing via Vespa's feed client,
   `VespaReputationIndex`).
-- **`:store`** — relay policy on top. `runtime/` and `mapping/` are leaves that import no other
-  store package (`WriterTopology` + background-worker failure accounting; the Quartz `Filter` →
-  `EventQuery` mapping, per-kind search extraction, Vespa text rules) → `ingest/` (the write
+- **`:store`** — relay policy on top. `runtime/`, `mapping/` and `negentropy/` are leaves
+  that import no other store package (`WriterTopology` + background-worker failure accounting; the
+  Quartz `Filter` → `EventQuery` mapping, per-kind search extraction, Vespa text rules;
+  `PackedNegentropyStorage`, the sealed set a NEG-OPEN reconciles against) → `ingest/` (the write
   path: bulk inserts, the guard caches, NIP-09/62 enforcement, the rejection vocabulary),
   `trust/` (the NIP-85 projection), `search/` (reference expansion) → the package root, which is
   the FACADE: exactly the types a CONSUMER names, and nothing else. Today that is
