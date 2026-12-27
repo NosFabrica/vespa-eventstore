@@ -75,6 +75,8 @@ internal class RecencyWindowMemory(
         data class Window(
             val window: Long,
             val limit: Int,
+            /** The engine cut this shape's open query (an id walk's: [VespaEventIndex.visitIds]), so do not ask it. */
+            val cut: Boolean = false,
         ) : Recall
 
         /** The shape fell back as too thin to window; run it unwindowed. */

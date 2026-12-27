@@ -2665,8 +2665,8 @@ class VespaEventIndex(
      * to 3% on a 30-day window on staging (2026-09-12). A narrow page now
      * sends `sorting.degrading=false` ([EventYql.SORT_DEGRADING]), so a
      * `match-phase` refusal of one means a serving query profile turned the
-     * degrader back on, or a Vespa release changed it — and the halving below
-     * is the net. A page of unknown width ([sortMaxHits]) ASKS to be refused
+     * degrader back on, or a Vespa release changed it — and the scan is the
+     * net. A page of unknown width ([sortMaxHits]) ASKS to be refused
      * when it is too big to sort, and the walk asks a narrower one.
      *
      * SO WAITING IS THE REMEDY for the cluster states, and it is the right
@@ -2751,24 +2751,8 @@ class VespaEventIndex(
          */
         remaining: (() -> Int)?,
         /**
-         * Halvings the WHOLE walk may still spend on cuts, shared by every
-         * branch of the split — not a depth, which is the mistake this replaced:
-         * a depth of six allows sixty-three splits and sixty-four leaves, and a
-         * leaf that still refuses scans, so a "budget" of six bought up to
-         * sixty-four whole-corpus reads. Counting the splits themselves bounds
-         * the leaves at [MAX_CUT_NARROWINGS] + 1.
-         *
-         * It is insurance against a refusal that does NOT get better as the
-         * window shrinks — an engine cutting whatever it is asked. A healthy
-         * cluster barely touches it: of the first 396 cuts counted in
-         * production, 389 cleared after a split and 7 spent the budget.
-         */
-        narrowings: AtomicInteger = AtomicInteger(MAX_CUT_NARROWINGS),
-        /**
          * The width, in seconds, of this walk's FIRST slice, or null to size
          * it from [walkMemory] (and failing that, to ask the first page open).
-         * Set by a cut's older half, which already knows the density it walks
-         * into: asked open, it would match the whole rest of the window again.
          */
         startSpan: Long? = null,
         /**
@@ -2779,6 +2763,8 @@ class VespaEventIndex(
         learns: Boolean = true,
         /** The caller already asked this range open and the engine cut it: start on a slice. */
         openCut: Boolean = false,
+        /** Ids a page: a small limited read's own size, so that it is not answered with a snapshot's page. */
+        pageIds: Int = idPageSize,
         onPage: suspend (List<DocRef>) -> Boolean,
     ) {
         var until: Long? = query.until
@@ -2791,8 +2777,8 @@ class VespaEventIndex(
         // slack (halved when the cap is too small to spare a whole one). The
         // boundary logic below needs only `pageSize <= fetchLimit`: a short
         // slack just reads the boundary group by its window more often.
-        val fetchLimit = minOf(plusSaturated(idPageSize, TIE_SLACK), unboundedHits)
-        val pageSize = minOf(idPageSize, fetchLimit - minOf(TIE_SLACK, fetchLimit / 2))
+        val fetchLimit = minOf(plusSaturated(pageIds, TIE_SLACK), unboundedHits)
+        val pageSize = minOf(pageIds, fetchLimit - minOf(TIE_SLACK, fetchLimit / 2))
         // EVERY PAGE AFTER THE FIRST READS A SLICE, NOT THE REST OF THE WINDOW.
         // A page is `order by created_at desc limit N`, so the engine matches
         // and sorts everything the query's range admits to return the newest
@@ -2818,8 +2804,8 @@ class VespaEventIndex(
         // at the bottom, as every page used to be — a guess that starts narrow
         // would pay a round trip per widening on exactly the small walks that
         // are one query today. An open first page still matches the whole
-        // window once, but it does not SORT it whole: see WIDE below. Measured in MockVespaEngine only, matched per hit
-        // served: 1.69 to 2.07 with an open first page, against 5.21 to 8.44
+        // window once, but it does not SORT it whole: see WIDE below. Measured
+        // in MockVespaEngine only, matched per hit served: 1.69 to 2.07 with an open first page, against 5.21 to 8.44
         // for the open cursor (VespaEventIndexTest's slice tests). Staging is
         // not measured yet.
         //
@@ -2841,37 +2827,52 @@ class VespaEventIndex(
         val anchor = query.until ?: now
         // Keyed once for the walk: every page re-learns the same shape.
         val walkShape = walkMemory?.takeIf { learns }?.let { RecencyWindowMemory.shapeOf(query, anchor, now) }
-        var span: Long? = startSpan ?: walkShape?.let { recalledSpan(it, pageSize) }
+        val recalled = if (startSpan == null) walkShape?.let(::recalledWindow) else null
+        var span: Long? = startSpan ?: recalled?.let { spanAt(it, pageSize) } ?: CUT_SLICE_SPAN.takeIf { openCut }
+        // Taught with every width, so the next small read of the shape skips the
+        // open query that is only cut again ([newestExact]).
+        var everCut = openCut || recalled?.cut == true
+
+        fun learn(width: Long) {
+            walkShape?.let { walkMemory.remember(it, RecencyWindowMemory.Recall.Window(width, pageSize, everCut)) }
+        }
         // A WIDE PAGE IS NEVER SORTED WHOLE (#253). Uncut, the engine holds ~56
         // bytes per match on every node, so one open page over a few hundred
-        // million matches is gigabytes, and a few at once kill nodes. A page
-        // is wide when nothing bounds what it matches: open, or a slice over
-        // [CUT_SLICE_SPAN] (runs of empty slices grow 8x a step, and the one
-        // that reaches the data can hold any amount of it). It is asked with
-        // a sort bound, and if the engine cuts it, the answer is DISCARDED,
-        // `until` stays where it was, and a narrower slice is asked for the
-        // same ids. Nothing is skipped: only a page that came back whole moves
-        // the cursor. No halving is spent and nothing is scanned.
+        // million matches is gigabytes, and a few at once kill nodes. Every
+        // page wider than ONE SECOND is wide: an open one, a slice grown across
+        // empty time, and an hour or a minute too, since a provider dates a
+        // whole run of cards inside one. It is asked with a sort bound, and if
+        // the engine cuts it, the answer is DISCARDED, `until` stays where it
+        // was, and a slice [SLICE_GROWTH] times narrower is asked for the same
+        // ids. Nothing is skipped: only a page that came back whole moves the
+        // cursor.
+        //
+        // This replaced a halving with a budget of six, then a scan, from when
+        // a cut could only be the engine cutting what it was told not to. 389
+        // of the 396 cuts counted in production cleared by narrowing.
         var cutsInARow = 0
         var bounded = true
-        // The slice after an open cut hangs from the clock even when `until`
-        // lies past it (a filter's `until` may be any number, Long.MAX_VALUE
-        // included): it still reads everything up to `until`, where walking
-        // down from there an hour at a time might never arrive.
-        var fromClock = false
-        val startFromCut = {
-            span = CUT_SLICE_SPAN
-            fromClock = true
-        }
-        if (openCut && span == null) startFromCut()
+        // The oldest second of the range last cut, while the walk is still
+        // above it. That range holds more than one page's sort, so a slice in
+        // it never grows past half of what is left: growing back 8x after each
+        // empty slice asked for the width just cut again and again, 31 cuts and
+        // 31 empty slices to cross a quiet year in MockVespaEngine.
+        var cutFloor: Long? = null
+        // A slice whose width was GUESSED (recalled, or the one after an open
+        // cut) hangs from the clock even when `until` lies past it (a filter's
+        // `until` may be any number, Long.MAX_VALUE included): it still reads
+        // everything up to `until`, where walking down from there a slice at a
+        // time might never arrive.
+        var fromClock = startSpan == null && span != null
         while (true) {
             val top = until?.let { if (fromClock) minOf(it, now) else it } ?: now
             val asked = span
             val sliceSince = if (asked != null) sliceFloor(top, asked, query.since) else query.since
-            // Past [MAX_CUTS_IN_A_ROW] with no page of ids between them, the
-            // engine is cutting whatever it is asked, and the rest of the walk
-            // asks without the bound rather than crawl.
-            val wide = bounded && (asked == null || asked > CUT_SLICE_SPAN)
+            // One second cannot be narrowed. And past [MAX_CUTS_IN_A_ROW] with
+            // no ids between them the engine is cutting whatever it is asked,
+            // so the rest of the walk goes without the bound.
+            val oneSecond = asked == 1L || (sliceSince != null && until != null && until <= sliceSince)
+            val wide = bounded && !oneSecond
             // The page that reaches the window's bottom: a short answer to it
             // ends the walk. Every other page is a slice, bounded at a number.
             val last = sliceSince == query.since
@@ -2884,114 +2885,33 @@ class VespaEventIndex(
                 } catch (cut: PartialAnswer) {
                     if (!cut.cutByMatchPhase) throw cut
                     if (wide) {
-                        if (++cutsInARow >= MAX_CUTS_IN_A_ROW) bounded = false
+                        val width = if (sliceSince != null) maxOf(1L, minusSaturated(top, sliceSince)) else asked
                         IngestStats.tick(if (asked == null) "walk.open.cut" else "walk.slice.cut")
-                        if (asked == null) startFromCut() else span = maxOf(CUT_SLICE_SPAN, asked / SLICE_GROWTH)
+                        width?.let { IngestStats.tick("walk.cut.width.${widthBucket(it)}") }
+                        if (asked == null) fromClock = true
+                        everCut = true
+                        span = width?.let { maxOf(1L, it / SLICE_GROWTH) } ?: CUT_SLICE_SPAN
+                        if (asked == null) span = minOf(span, CUT_SLICE_SPAN)
+                        cutFloor = sliceSince
+                        if (++cutsInARow >= MAX_CUTS_IN_A_ROW) {
+                            bounded = false
+                            cutFloor = null
+                        }
                         continue
                     }
-                    // HALVING CLEARS A CUT. That is measured; WHY is not, and
-                    // the first explanation here was wrong, so it is worth
-                    // saying what is actually known.
+                    // CUT WITH THE DEGRADER OFF ([EventYql.SORT_DEGRADING]): a
+                    // serving profile or a Vespa release that cuts anyway, at a
+                    // second or after a run of cuts, so no narrower range will
+                    // clear it. The scan finishes the walk: a visit has no
+                    // match phase because it is not a search. The id-prefix
+                    // split, which serves a DENSE second, would spend its whole
+                    // budget on cut buckets before reaching the same scan.
                     //
-                    // Four queries by hand said width drives it — the same
-                    // filter ending at one instant, 30d answering whole at
-                    // 189,623 matches while 90d came back at 54% and a year at
-                    // 7%, with a 23-hour window of 944,000 matches uncut. That
-                    // reads as "wide ranges get cut", and it is what this
-                    // comment used to claim.
-                    //
-                    // Production says otherwise. Of the first 396 cuts counted
-                    // by `walk.cut.width.*`, 72% were on windows of a DAY and
-                    // 18% under an HOUR — nowhere near the widths that were cut
-                    // by hand. Whatever varies, four queries did not capture it.
-                    //
-                    // What the same run also says is that halving WORKS anyway:
-                    // 389 of 396 cuts resolved after a split and only 7 spent
-                    // the budget, taking scan load from 16 concurrent to 1.7 and
-                    // the cluster from 15.4 cores to ~7. So the remedy stands on
-                    // its outcome, not on the theory that motivated it.
-                    //
-                    // The mechanism was found afterwards (2026-09-12): Vespa's
-                    // query-time sorting degrader, which the `order by` alone
-                    // activates on every profile, and which the walk now turns
-                    // off (EventYql.SORT_DEGRADING). That is CONSISTENT WITH
-                    // cuts landing on day-wide windows — the mirror sizes its
-                    // windows to 100k to 1M ids, so a day can hold a match set
-                    // as large as a year's — but the per-window match counts
-                    // were never recorded, so "consistent with" is all this
-                    // says. Only a page that sent the flag reaches here (a
-                    // wide one is asked again above), so this cut is the
-                    // exception the budget was insurance for.
-                    //
-                    // So halve and ask again, which the caller cannot do for us: it handed
-                    // this walk a range and expects every id in it.
-                    //
-                    // The floor is one second, where there is nothing left to
-                    // halve, and there the scan finishes the walk: a visit has
-                    // no match phase because it is not a search. A cut that
-                    // halving drove down to one second is an engine cutting
-                    // whatever it is asked — the id-prefix split, which serves a
-                    // DENSE second, would spend its whole budget on cut buckets
-                    // before reaching the same scan.
-                    //
-                    // WHAT IS HALVED IS THE RANGE THAT WAS ASKED: the slice, or
-                    // the whole window when it is narrower than one. The
-                    // older half then runs from the slice's midpoint to the
-                    // WINDOW's bottom, and this walk returns, so a split still
-                    // makes two leaves and no more — a walk that went on below
-                    // its split could scan as well as both of its halves, and
-                    // the scans would no longer be bounded by the splits.
-                    val ceiling = top
-                    // A number for the arithmetic only, like `ceiling`: the
-                    // older half below keeps the window's own `since`.
-                    val floor = sliceSince ?: 0L
-                    val spent = narrowings.getAndDecrement() <= 0
-                    if (ceiling - floor < 2 || spent) {
-                        IngestStats.timed(if (spent) "walk.cut.budget" else "walk.cut.unsplittable") { }
-                        return visitIdsByScan(query.copy(until = until), withDTag, onPage)
-                    }
-                    IngestStats.timed("walk.cut.narrowed") { }
-                    // AND THE WIDTH THAT WAS CUT, bucketed, because "narrowing
-                    // fixes it" is a claim about width and nothing was counting
-                    // width. A run whose cuts are all `1h` says the premise is
-                    // wrong and halving will not converge; one whose cuts are
-                    // `30d+` says it will. Inference cost four passes over this
-                    // file — this is the number that ends the argument.
-                    IngestStats.timed("walk.cut.width.${widthBucket(ceiling - floor)}") { }
-                    // Newest half first, so the walk keeps descending, and each
-                    // half re-enters HERE — a range still too wide halves again,
-                    // which is why a 3-year tail converges instead of scanning.
-                    val mid = floor + (ceiling - floor) / 2
-                    var stopped = false
-                    val half: suspend (List<DocRef>) -> Boolean = { page ->
-                        val carryOn = onPage(page)
-                        if (!carryOn) stopped = true
-                        carryOn
-                    }
-                    // `until`, NOT `ceiling`: the ceiling is a number for the
-                    // arithmetic, while `until` is null exactly when this walk
-                    // is unbounded at the top — and this corpus holds events
-                    // dated past the clock (staging carries notes stamped 2100).
-                    // Copying the ceiling in would silently drop every one.
-                    visitIdsByCursor(query.copy(since = mid + 1, until = until), withDTag, remaining, narrowings, learns = learns, onPage = half)
-                    // The WINDOW's own `since`, never `floor`: for a window
-                    // open at the bottom, `floor` is the epoch, and a bound of
-                    // 0 silently dropped every event dated before 1970 from
-                    // the older half — a walk that asked for no `since`.
-                    // The older half starts on a slice as wide as the newer
-                    // half, the density it was cut at.
-                    if (!stopped) {
-                        visitIdsByCursor(
-                            query.copy(since = query.since, until = mid),
-                            withDTag,
-                            remaining,
-                            narrowings,
-                            startSpan = maxOf(1L, ceiling - mid),
-                            learns = learns,
-                            onPage = half,
-                        )
-                    }
-                    return
+                    // `until`, NOT `top`: `until` is null exactly when this
+                    // walk is unbounded at the top, and this corpus holds
+                    // events dated past the clock.
+                    IngestStats.timed("walk.cut.unsplittable") { }
+                    return visitIdsByScan(query.copy(until = until), withDTag, onPage)
                 }
 
             fromClock = false
@@ -3004,18 +2924,36 @@ class VespaEventIndex(
             // above `since` says the data there is sparser than the estimate,
             // not that the window is done.
             if (hits.size < fetchLimit) {
-                if (hits.isNotEmpty() && !onPage(hits)) return
-                if (last) return
+                if (last) {
+                    if (hits.isNotEmpty()) {
+                        val _ = onPage(hits)
+                    }
+                    return
+                }
                 // Not the last page, so a slice: `sliceFloor` gave it a number.
                 val lo = checkNotNull(sliceSince)
                 val width = top - lo + 1
+                var next = spanFor(width.toDouble(), hits.size, pageSize, previous = width)
+                // Rows enough that their density sized that width, not the 8x
+                // ceiling: worth teaching (before the page goes out, since a
+                // limited walk stops inside [onPage]), and it says what the
+                // cut range holds.
+                if (hits.size.toLong() * SLICE_GROWTH >= pageSize) {
+                    learn(next)
+                    cutFloor = null
+                }
+                if (hits.isNotEmpty() && !onPage(hits)) return
                 IngestStats.timed(if (hits.isEmpty()) "walk.slice.empty" else "walk.slice.short") { }
-                span = spanFor(width.toDouble(), hits.size, pageSize, previous = width)
+                cutFloor?.let { floor -> if (lo > floor) next = minOf(next, maxOf(1L, minusSaturated(lo, floor) / 2)) else cutFloor = null }
+                span = next
                 until = lo - 1
                 continue
             }
 
             val boundary = hits[pageSize - 1].createdAt
+            // Before the page goes out: a limited walk stops inside [onPage].
+            span = spanOfPage(hits, pageSize, boundary, previous = span).also(::learn)
+            cutFloor = null
             // The boundary group arrived complete only if the engine already
             // emitted something strictly older than it.
             if (hits.last().createdAt < boundary) {
@@ -3072,7 +3010,6 @@ class VespaEventIndex(
             }
             // Strictly past the group just emitted in full.
             if (boundary <= (query.since ?: Long.MIN_VALUE)) return
-            span = spanOfPage(hits, pageSize, boundary, previous = span).also { walkShape?.let { shape -> walkMemory.remember(shape, RecencyWindowMemory.Recall.Window(it, pageSize)) } }
             until = boundary - 1
         }
     }
@@ -3146,14 +3083,14 @@ class VespaEventIndex(
         return clampSpan(minOf(estimate, grown))
     }
 
-    /** The first slice's width from [walkMemory], scaled to this walk's page, or null to ask the first page open. */
-    private fun recalledSpan(
-        shape: RecencyWindowMemory.Shape,
+    /** What the last walk of [shape] learned a page's width to be, or null to ask the first page open. */
+    private fun recalledWindow(shape: RecencyWindowMemory.Shape): RecencyWindowMemory.Recall.Window? = walkMemory?.recall(shape) as? RecencyWindowMemory.Recall.Window
+
+    /** [window] scaled to a page of [pageSize]. */
+    private fun spanAt(
+        window: RecencyWindowMemory.Recall.Window,
         pageSize: Int,
-    ): Long? {
-        val window = walkMemory?.recall(shape) as? RecencyWindowMemory.Recall.Window ?: return null
-        return clampSpan(window.window.toDouble() * pageSize / window.limit)
-    }
+    ): Long = clampSpan(window.window.toDouble() * pageSize / window.limit)
 
     private fun clampSpan(seconds: Double): Long = ceil(seconds).coerceIn(1.0, MAX_SLICE_SPAN.toDouble()).toLong()
 
@@ -3177,7 +3114,7 @@ class VespaEventIndex(
      * term filters what the rest of the query left standing, and here that is
      * one second of one shape.
      *
-     * BOUNDED BY QUERIES, NOT DEPTH — the lesson [MAX_CUT_NARROWINGS] already
+     * BOUNDED BY QUERIES, NOT DEPTH — the lesson an earlier cut ladder
      * paid for: a depth bound lets every branch spend it. Each split costs
      * sixteen reads out of [tiePrefixQueries], shared across the whole
      * second; the default buys two full levels (see [MAX_TIE_PREFIX_QUERIES]).
@@ -3279,18 +3216,27 @@ class VespaEventIndex(
         // with no slack left is still exact: a full answer then ends AT t, never
         // past it, so the check below reads the group by its window.
         val fetch = minOf(plusSaturated(limit, TIE_SLACK), maxOf(limit, unboundedHits))
+
+        // The cursor's pages at this read's size, padded so that a page holds
+        // enough rows to size the next slice from.
+        suspend fun bySlices(): List<DocRef> {
+            val newest = ArrayList<DocRef>()
+            visitIdsByCursor(query.copy(limit = null), withDTag, remaining = { limit - newest.size }, openCut = true, pageIds = maxOf(limit, TIE_SLACK)) { page ->
+                newest += page.sortedWith(DOCREF_NEWEST_FIRST).take(limit - newest.size)
+                newest.size < limit
+            }
+            return newest
+        }
+        val now = query.nowSecs ?: (System.currentTimeMillis() / 1000)
+        // Cut last time, so cut again: no open query to find that out.
+        if (walkMemory != null && recalledWindow(RecencyWindowMemory.shapeOf(query, query.until ?: now, now))?.cut == true) return bySlices()
         val hits =
             try {
                 idTimeRetrying(query.copy(limit = fetch), withDTag, "walk.limited.onepage", sortMaxHits = walkSortMaxHits)
             } catch (cut: PartialAnswer) {
                 if (!cut.cutByMatchPhase) throw cut
                 IngestStats.tick("walk.open.cut")
-                val newest = ArrayList<DocRef>()
-                visitIdsByCursor(query.copy(limit = null), withDTag, remaining = { limit - newest.size }, openCut = true) { page ->
-                    newest += page.sortedWith(DOCREF_NEWEST_FIRST).take(limit - newest.size)
-                    newest.size < limit
-                }
-                return newest
+                return bySlices()
             }
         // Fewer than asked for: the engine ran out, so every tie is in hand.
         if (hits.size < fetch) return hits.sortedWith(DOCREF_NEWEST_FIRST).take(limit)
@@ -3326,8 +3272,8 @@ class VespaEventIndex(
      * evaluated per document with no index behind it.
      *
      * TWO LAST RESORTS REACH THIS, and neither is a routing choice: a
-     * match-phase cut the cursor could not clear by halving
-     * (`walk.cut.budget` / `walk.cut.unsplittable`), and the part of a dense
+     * match-phase cut the cursor could not clear by narrowing
+     * (`walk.cut.unsplittable`), and the part of a dense
      * second the id-prefix split ran out of budget for
      * (`walk.ties.prefix.budget`, [visitTieByIdPrefix]). The dense second
      * itself — a service that bulk-published 148,130 cards on one timestamp —
@@ -3366,7 +3312,7 @@ class VespaEventIndex(
         // instrument this process has, as a walk doing nothing.
         //
         // `walk.scan` calls are the SCAN RATE outright. Every one has a booked
-        // reason behind it — `walk.cut.budget`, `walk.cut.unsplittable` or
+        // reason behind it — `walk.cut.unsplittable` or
         // `walk.ties.prefix.budget` — and a scan with none of those beside it
         // reached here some other way. `walk.ties.dense` is NOT one any more:
         // a dense second is split by id prefix, so on a healthy cluster dense
@@ -4790,40 +4736,20 @@ class VespaEventIndex(
         const val PAGE_IDS = 20_000
 
         /**
-         * Halvings one walk may spend on a cut before it scans instead.
-         *
-         * Counted across the whole walk, so six splits bound it at seven leaves
-         * and therefore seven scans — where an unbounded recursion could reach
-         * 2^31 against a range open at the bottom. Six is also far more than a
-         * real cut needs: production spent it on 7 of 396 cuts, and resolved
-         * the other 389 by splitting — most of them windows of a day or less,
-         * which is not what the four hand-run queries behind the original
-         * "wide ranges get cut" reading would have predicted. Those 396 cuts
-         * were Vespa's sorting degrader, which a narrow page has since turned
-         * off ([EventYql.SORT_DEGRADING]), and a wide page's cut spends none of
-         * this (see [CUT_SLICE_SPAN]); the budget is now insurance against a
-         * serving profile or a Vespa release that brings it back.
-         */
-        const val MAX_CUT_NARROWINGS = 6
-
-        /**
          * The slice an id walk falls to when the engine cuts its open page, in
-         * seconds, and the width past which a slice carries the sort bound
-         * (#253, [EventYql.WALK_SORT_MAX_HITS]).
-         *
-         * An hour, not tuned: what a corpus receives in one is far from what a
-         * node cannot sort, and from an hour the 8x growth ([SLICE_GROWTH])
-         * crosses a year of nothing in five empty queries.
+         * seconds (#253). Not tuned: a guess at a page's width, narrowed 8x
+         * ([SLICE_GROWTH]) while it is cut and widened 8x while it is empty.
          */
         const val CUT_SLICE_SPAN = 3_600L
 
         /**
          * Cuts a walk takes with no ids between them before it stops sending
-         * the bound for good. A real run is short, since each cut narrows the slice 8x
-         * and each empty one passes the time it covered; past this the engine
-         * is cutting small match sets too, and hour-wide steps would never end.
+         * the sort bound for good. More than an engine that cuts by size can
+         * cause: each cut at least halves the range that has to hold the ids,
+         * and [MAX_SLICE_SPAN] halves 40 times. Past it the engine is cutting
+         * small match sets too, and second-wide steps would never end.
          */
-        const val MAX_CUTS_IN_A_ROW = 32
+        const val MAX_CUTS_IN_A_ROW = 48
 
         /**
          * How much wider a cursor slice may be than the slice before it — the

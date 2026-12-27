@@ -704,9 +704,9 @@ one-author, time-spread fixture pinning five claims:
   Note that Vespa adds a match phase of its own, at query time, to *any*
   query sorted on `created_at` (`sorting.degrading`, default true, regardless
   of profile). The id walk turns it off with `sorting.degrading=false`
-  (`EventYql.SORT_DEGRADING`, measured 2026-09-12) on a slice of an hour or
-  less, and bounds it with `ranking.matchPhase.maxHits`
-  (`EventYql.WALK_SORT_MAX_HITS`) on an open page or a wider slice, discarding
+  (`EventYql.SORT_DEGRADING`, measured 2026-09-12) on a range of one second,
+  and bounds it with `ranking.matchPhase.maxHits`
+  (`EventYql.WALK_SORT_MAX_HITS`) on anything wider, discarding
   a cut answer and asking a narrower slice (#253). The two recency profiles
   keep their schema cut, and unranked client recall stays on the default.
 - **A hard `since = now − 90d` window.** Changes recall, not order. NIP-01

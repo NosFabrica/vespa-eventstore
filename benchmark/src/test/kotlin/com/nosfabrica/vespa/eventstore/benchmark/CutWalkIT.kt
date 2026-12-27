@@ -86,7 +86,7 @@ class CutWalkIT {
                             assertEquals(want, walk(queryUrl, q, sortMaxHits = DEPTH), "limit $limit, cut")
                             val stages = IngestStats.snapshot()
                             assertNotNull(stages["walk.open.cut"], "limit $limit: real Vespa must have cut the open page; stages: ${stages.keys.sorted()}")
-                            assertNull(stages["walk.cut.narrowed"], "limit $limit: no halving")
+                            assertNull(stages["walk.cut.unsplittable"], "limit $limit: every cut cleared by narrowing")
                             assertNull(stages["walk.scan"], "limit $limit: no scan")
                         }
                     } finally {

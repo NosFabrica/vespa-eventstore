@@ -333,9 +333,8 @@ object EventYql {
      * match in memory on every node: 45 to 63 bytes a match, measured on a
      * six-node Vespa 8.733 cluster, where four concurrent uncut walks
      * OOM-killed all six nodes (60 MiB of headroom each) within 0.11 s and 229
-     * bounded ones killed none. So a walk's open page, and any slice wide
-     * enough to hold a corpus's worth, carries [WALK_SORT_MAX_HITS] instead of
-     * this flag, and the walk throws a cut answer away and asks a narrower
+     * bounded ones killed none. So a walk's page wider than one second
+     * carries [WALK_SORT_MAX_HITS] instead of this flag, and the walk throws a cut answer away and asks a narrower
      * range (VespaEventIndex.visitIdsByCursor).
      *
      * SENT BY THE ID WALK ONLY. [build]'s unranked recall carries the same
