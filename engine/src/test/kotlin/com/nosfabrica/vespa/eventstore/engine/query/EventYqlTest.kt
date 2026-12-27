@@ -508,6 +508,13 @@ class EventYqlTest {
             assertTrue(q.yql.endsWith(" order by created_at desc"), "the flag rides with the sort it disarms: ${q.yql}")
         }
 
+        // A page of unknown width swaps the flag for a bound on what a node may sort (#253), and
+        // is never a sample: a sample's cut is accepted, and a walk would end on it.
+        val wide = assertNotNull(EventYql.buildIdTime(walked.copy(sampled = true), sortMaxHits = EventYql.WALK_SORT_MAX_HITS))
+        assertNull(wide.params["sorting.degrading"], "the degrader must run for the bound to apply")
+        assertEquals("100000", wide.params["ranking.matchPhase.maxHits"], "the wire name, spelt out")
+        assertFalse(wide.sampled, "a cut walk page must be refused, whatever the query tolerates")
+
         val unsent =
             mapOf(
                 "unranked recall, unbounded" to EventYql.build(EventQuery(kinds = listOf(1))),

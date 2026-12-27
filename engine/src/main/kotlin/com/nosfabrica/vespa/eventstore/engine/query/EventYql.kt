@@ -329,6 +329,15 @@ object EventYql {
      * 140 to 245 MB/s of document-store reads and 5 to 8 proton cores per
      * content node.
      *
+     * NOT ON A PAGE OF UNKNOWN WIDTH (#253). Uncut, a sorted query holds every
+     * match in memory on every node: 45 to 63 bytes a match, measured on a
+     * six-node Vespa 8.733 cluster, where four concurrent uncut walks
+     * OOM-killed all six nodes (60 MiB of headroom each) within 0.11 s and 229
+     * bounded ones killed none. So a walk's open page, and any slice wide
+     * enough to hold a corpus's worth, carries [WALK_SORT_MAX_HITS] instead of
+     * this flag, and the walk throws a cut answer away and asks a narrower
+     * range (VespaEventIndex.visitIdsByCursor).
+     *
      * SENT BY THE ID WALK ONLY. [build]'s unranked recall carries the same
      * sort and is refused the same way (VespaEventIndex.searchRoot), and stays
      * on the degrader by decision, not oversight: a deep-past client REQ over a
@@ -341,6 +350,23 @@ object EventYql {
 
     /** What [SORT_DEGRADING] carries on the id walk. */
     const val SORT_DEGRADING_OFF = "false"
+
+    /**
+     * The match-phase depth ([P_MATCH_PHASE_MAX_HITS]) of an id-walk page that
+     * lets the sorting degrader run ([SORT_DEGRADING]): what bounds the memory
+     * a node spends sorting it.
+     *
+     * Sent explicitly because Vespa's own default is the query's `hits`
+     * ceiling plus its offset ceiling, and the bundled query profile sets both
+     * to Int.MAX, whose sum overflows.
+     *
+     * A cut is not certain at this depth: proton leaves a query alone while
+     * it expects up to about five times as many matches (or under 0.2% of the
+     * node's documents). So 100,000 allows a node about 500,000 sorted
+     * matches, ~28 MB at 56 bytes each, and a walk of a few pages is still
+     * asked open and answered whole. Not tuned past that arithmetic.
+     */
+    const val WALK_SORT_MAX_HITS = 100_000
 
     /**
      * The profiles that ask for [SINGLE_MATCH_THREAD]: unranked recall and both
@@ -443,7 +469,14 @@ object EventYql {
     /**
      * The (id, created_at[, tag_index]) projection a snapshot walk pages on:
      * attributes only, newest first, always UNRANKED, and with the engine's
-     * sorting degrader turned OFF ([SORT_DEGRADING]).
+     * sorting degrader turned OFF ([SORT_DEGRADING]) unless [sortMaxHits] is
+     * set.
+     *
+     * With [sortMaxHits] the engine may cut the match set there instead of
+     * sorting all of it, and a cut answer is REFUSED like any other cut: the
+     * caller must ask again for less. `sampled` is dropped for that reason,
+     * since a sample's reads accept a cut and a walk would take the cut page
+     * for the end of the data.
      *
      * Unranked is load-bearing: the recency profile's match-phase caps
      * `totalCount` and can drop hits below its cut (see [buildCount]), which on
@@ -461,13 +494,14 @@ object EventYql {
     fun buildIdTime(
         q: EventQuery,
         withDTag: Boolean = false,
+        sortMaxHits: Int? = null,
     ): VespaQuery? {
         val params = LinkedHashMap<String, String>()
         val clauses = filterClauses(q, params) ?: return null
         val limit = q.limit?.let { if (it <= 0) return null else " limit $it" } ?: ""
         params["presentation.summary"] = if (withDTag) SUMMARY_IDTIME_TAG else SUMMARY_IDTIME
         params[MATCH_THREADS] = SINGLE_MATCH_THREAD
-        params[SORT_DEGRADING] = SORT_DEGRADING_OFF
+        if (sortMaxHits == null) params[SORT_DEGRADING] = SORT_DEGRADING_OFF else params[P_MATCH_PHASE_MAX_HITS] = sortMaxHits.toString()
         // A GATED WALK GATES. The walk is how a query's whole id set leaves the
         // engine (NIP-77 snapshots above all), and on `unranked` a lensed read
         // walked every author the lens drops: a reconcile declared through an
@@ -475,7 +509,8 @@ object EventYql {
         // withhold. `recency_gated_exact` drops below-floor authors engine-side
         // — the same `user_score >= min_rank` every trust profile gates on — and
         // scores by created_at alone, so the `order by` the cursor pages on is
-        // unchanged; it has no match-phase, so nothing cuts the walk. A walk is
+        // unchanged; it declares no match-phase, so only the sort can cut the
+        // walk, on the same terms as `unranked`. A walk is
         // termless (walksGated), so no text feature was emitted to strip.
         val gated = walksGated(q)
         if (gated) lensParams(q, params)
@@ -488,7 +523,7 @@ object EventYql {
             // half refused every page of any walk past its first, because real
             // Vespa's totalCount is the whole match set, not the page.
             completeCoverage = q.complete,
-            sampled = q.sampled,
+            sampled = q.sampled && sortMaxHits == null,
             // A client page streamed off the walk (VespaEventIndex.rawStream) takes the partial
             // answer its list read would take; a snapshot never sets it and stays strict.
             acceptsPartial = q.acceptsPartial,

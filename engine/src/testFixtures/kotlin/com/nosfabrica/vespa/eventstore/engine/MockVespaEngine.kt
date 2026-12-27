@@ -530,6 +530,20 @@ class MockVespaEngine(
     @Volatile var degradeSortedUnranked: Boolean = false
 
     /**
+     * The sorting degrader as real Vespa bounds it: a query sorted by `created_at`, on the id
+     * walk's two profiles, that matches more than its `ranking.matchPhase.maxHits` is cut unless it
+     * carries `sorting.degrading=false`. The answer is a full-looking page with every third match
+     * missing, marked match-phase degraded, so a walk that keeps any of it loses ids. Off by default.
+     */
+    @Volatile var cutSortsPastMaxHits: Boolean = false
+
+    /**
+     * The match counts of sorted id-walk queries sent with `sorting.degrading=false`: what the
+     * engine sorts whole, in memory, on every node.
+     */
+    val uncutSorts: MutableList<Int> = Collections.synchronizedList(ArrayList())
+
+    /**
      * Cut — one hit, match-phase degraded, as [degradeSortedUnranked] cuts — every non-grouped
      * search whose YQL this answers true for: a cut placed on ONE query of a walk, where
      * [degradeCoverage] cuts every query and [degradeSortedUnranked] none the walk sends. Null
@@ -1038,8 +1052,14 @@ class MockVespaEngine(
                 " order by created_at desc" in yql &&
                 params["ranking"] == EventYql.RANK_UNRANKED &&
                 params[EventYql.SORT_DEGRADING] != EventYql.SORT_DEGRADING_OFF
+        val walkSort =
+            !grouped && " order by created_at desc" in yql &&
+                (params["ranking"] == EventYql.RANK_UNRANKED || params["ranking"] == EventYql.RANK_RECENCY_GATED_EXACT)
+        val sortsWhole = params[EventYql.SORT_DEGRADING] == EventYql.SORT_DEGRADING_OFF
+        if (walkSort && sortsWhole) uncutSorts += admitted.size
+        val depthCut = cutSortsPastMaxHits && walkSort && !sortsWhole && admitted.size > (params[EventYql.P_MATCH_PHASE_MAX_HITS]?.toIntOrNull() ?: 0)
         val placedCut = !grouped && cutWhere?.invoke(yql) == true
-        val cut = underdeliver || autoCut || placedCut || (cutAboveUntil && cutAboveUntilFired.also { cutAboveUntilFired = false })
+        val cut = underdeliver || autoCut || depthCut || placedCut || (cutAboveUntil && cutAboveUntilFired.also { cutAboveUntilFired = false })
         val served =
             when {
                 underdeliver -> minOf(matchPhaseUnderdeliver, hits)
@@ -1068,7 +1088,7 @@ class MockVespaEngine(
 
                 else -> {
                     JsonArray(
-                        matches.take(served).map { doc ->
+                        (if (depthCut) ordered.filterIndexed { i, _ -> i % 3 != 1 }.take(query.limit ?: hits) else matches).take(served).map { doc ->
                             buildJsonObject {
                                 put("relevance", JsonPrimitive(relevanceOf?.invoke(doc) ?: 0.0))
                                 put("fields", doc.indexFields().let { all -> if (summaryKeys == null) all else JsonObject(all.filterKeys { it in summaryKeys }) })
