@@ -357,11 +357,11 @@ class SearchExtractorsTest {
     }
 
     /**
-     * What the 2.41.0 pin moves: a NIP-CD slash command (31992) is found by its title and its trigger
+     * What the 2.42.0 pin moves: a NIP-CD slash command (31992) is found by its title and its trigger
      * before its description, an OpenFumes station name (1577) by the name, and a pledge (1575) by its note.
      */
     @Test
-    fun `the 2_41_0 pin indexes slash commands, station names and pledges`() {
+    fun `the 2_42_0 pin indexes slash commands, station names and pledges`() {
         fun fields(
             kind: Int,
             tags: Array<Array<String>>,

@@ -8,10 +8,9 @@ mavenPublish = "0.37.0"
 # FROM MAGPIE, so the published POM names com.vitorpamplona.quartz:quartz-jvm:<pin> and a consumer of
 # this store needs Magpie serving quartz's groups (settings.gradle.kts); it needs no JitPack.
 #
-# 2.41.0 = vitorpamplona/quartz's release 2.41.0 (the v2.41.0 tag 493ed18eb), 116 commits over 2.35.0
-# (below) plus 37 merges, which it descends from, through 2.35.1, 2.36.0, 2.37.0, 2.38.0, 2.38.1, 2.39.0
-# and 2.40.1, never pinned. 2.42.0 is tagged but had not reached Nostr + Blossom when this was pinned
-# (2026-12-28), so Magpie cannot serve it.
+# 2.42.0 = vitorpamplona/quartz's release 2.42.0 (the v2.42.0 tag ef193fd43), 163 commits over 2.35.0
+# (below) plus 50 merges, which it descends from, through 2.35.1, 2.36.0, 2.37.0, 2.38.0, 2.38.1, 2.39.0,
+# 2.40.1 and 2.41.0, never pinned on main.
 #  - SEARCH. THREE KINDS JOIN, all new event classes: 1575 (OpenFumes pledge, its note, on the
 #    catch-all), 1577 (OpenFumes station name, the name as title) and 31992 (NIP-CD slash command, title
 #    and command, then description). Any stored before this pin are indexed by
@@ -23,9 +22,12 @@ mavenPublish = "0.37.0"
 #    there, so a delete over one still deletes nothing: past the empty-filter guard, it has no query.
 #    The conformance battery asks it too (STORE-F11). Filter.match hashes lists over 16 values.
 #  - RELAY SERVER (the relay's, not this store's). RelaySession refuses a NIP-70 protected event unless
-#    its author signed in, and a repost that embeds one, both ahead of the policy stack.
+#    its author signed in, and a repost that embeds one, both ahead of the policy stack. A live event is
+#    held to a REQ's `search` over quartz's own SQLite store only; over this one it is matched as before.
+#  - SEARCH SYNTAX. SearchQuery.parse has no change of result; stripExtensions, which a delete goes
+#    through, now leaves the rest of the search as typed instead of re-assembling it.
 #  - DEPENDENCIES. crypto-kmp 2.1.2 -> 2.2.0 (magpie.lock pins it), secp256k1-kmp 0.25.0 -> 0.26.0.
-#  - The distributed skill (.claude/skills/quartz) is re-copied from the v2.41.0 tag.
+#  - The distributed skill (.claude/skills/quartz) is re-copied from the v2.42.0 tag.
 #
 # Prev 2.35.0 = vitorpamplona/quartz's release 2.35.0 (the v2.35.0 tag f1956528f, quartz main's head), 18
 # commits over 2.34.0 (below) plus 11 merges, which it descends from. Nothing this store calls changes
@@ -581,7 +583,7 @@ mavenPublish = "0.37.0"
 # catch-all; SearchableEvent grows the read-path forEachIndexableField, no reindex).
 # Prev cecc3287b2 (2026-09-01: 17 catch-all kinds split into title/body roles, four
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
-quartz = "2.41.0"
+quartz = "2.42.0"
 coroutines = "1.11.0"
 serialization = "1.13.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.
