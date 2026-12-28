@@ -8,7 +8,13 @@ mavenPublish = "0.37.0"
 # FROM MAGPIE, so the published POM names com.vitorpamplona.quartz:quartz-jvm:<pin> and a consumer of
 # this store needs Magpie serving quartz's groups (settings.gradle.kts); it needs no JitPack.
 #
-# 2.42.0 = vitorpamplona/quartz's release 2.42.0 (the v2.42.0 tag ef193fd43), 163 commits over 2.35.0
+# 2.42.1 = vitorpamplona/quartz's release 2.42.1 (the v2.42.1 tag 497aa3770), 4 commits over 2.42.0
+# (below) plus 3 merges, which it descends from. One fix: a relay url whose host has an empty label
+# (`wss://relay..example.com`) no longer normalizes, where it read as another server (`example.com`),
+# so a NIP-62 request naming one no longer vanishes its author from that other relay. No kind joins,
+# no extractor, filter or store contract moves, no dependency moves, and the skill has no diff.
+#
+# Prev 2.42.0 = vitorpamplona/quartz's release 2.42.0 (the v2.42.0 tag ef193fd43), 163 commits over 2.35.0
 # (below) plus 50 merges, which it descends from, through 2.35.1, 2.36.0, 2.37.0, 2.38.0, 2.38.1, 2.39.0,
 # 2.40.1 and 2.41.0, never pinned on main.
 #  - SEARCH. THREE KINDS JOIN, all new event classes: 1575 (OpenFumes pledge, its note, on the
@@ -583,7 +589,7 @@ mavenPublish = "0.37.0"
 # catch-all; SearchableEvent grows the read-path forEachIndexableField, no reindex).
 # Prev cecc3287b2 (2026-09-01: 17 catch-all kinds split into title/body roles, four
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
-quartz = "2.42.0"
+quartz = "2.42.1"
 coroutines = "1.11.0"
 serialization = "1.13.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.
