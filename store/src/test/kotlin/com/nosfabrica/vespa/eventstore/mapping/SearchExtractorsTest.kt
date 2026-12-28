@@ -57,7 +57,10 @@ import com.vitorpamplona.quartz.nip99Classifieds.shipping.ShippingOptionEvent
 import com.vitorpamplona.quartz.nipB0WebBookmarks.WebBookmarkEvent
 import com.vitorpamplona.quartz.nipC0CodeSnippets.CodeSnippetEvent
 import com.vitorpamplona.quartz.nipCCGeocaching.listing.GeocacheListingEvent
+import com.vitorpamplona.quartz.nipCDSlashCommands.definition.SlashCommandEvent
 import com.vitorpamplona.quartz.nipXXPodcasting20.episode.Podcasting20EpisodeEvent
+import com.vitorpamplona.quartz.openfumes.pledge.FuelPledgeEvent
+import com.vitorpamplona.quartz.openfumes.stationName.FuelStationNameEvent
 import com.vitorpamplona.quartz.utils.EventFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -351,6 +354,29 @@ class SearchExtractorsTest {
             SearchFields(primary = "My Reads"),
             SearchExtractors.extract(build(BookmarkListEvent.KIND, arrayOf(arrayOf("name", "My Reads")), "")),
         )
+    }
+
+    /**
+     * What the 2.42.0 pin moves: a NIP-CD slash command (31992) is found by its title and its trigger
+     * before its description, an OpenFumes station name (1577) by the name, and a pledge (1575) by its note.
+     */
+    @Test
+    fun `the 2_42_0 pin indexes slash commands, station names and pledges`() {
+        fun fields(
+            kind: Int,
+            tags: Array<Array<String>>,
+            content: String = "",
+        ) = SearchExtractors.extract(EventFactory.create<Event>("7".repeat(64), alice, 1L, kind, tags, content, ""))
+
+        assertEquals(
+            SearchFields(primary = "Ban a user\nban", secondary = "Removes them from the group"),
+            fields(
+                SlashCommandEvent.KIND,
+                arrayOf(arrayOf("d", "x"), arrayOf("command", "/ban"), arrayOf("title", "Ban a user"), arrayOf("description", "Removes them from the group")),
+            ),
+        )
+        assertEquals(SearchFields(primary = "Posto Ipiranga"), fields(FuelStationNameEvent.KIND, arrayOf(arrayOf("name", "Posto Ipiranga"))))
+        assertEquals(SearchFields(text = "diesel please"), fields(FuelPledgeEvent.KIND, emptyArray(), "diesel please"))
     }
 
     /**

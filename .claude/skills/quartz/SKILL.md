@@ -65,6 +65,8 @@ Packages are named after the NIP they implement: `nip01Core` (events, filters, r
 client, crypto, signers), `nip19Bech32`, `nip05DnsIdentifiers`, `nip17Dm`, `nip44Encryption`,
 `nip57Zaps`, and so on, under `com.vitorpamplona.quartz`. To find a NIP, look for its
 `nipNN…` package first; event classes expose `const val KIND` and a `build(...)` template.
+Protocol families that are not NIPs have their own packages: `buzz` (block/buzz's relay
+extensions), `concord` (CORD communities), `marmot` (Marmot's event classes), `contextvm` and others.
 
 ## Connect and read
 
@@ -107,8 +109,9 @@ in `NostrClient` completion — import them by name:
 | Many relays at once | `fetchAllPagesFromPool`, `fetchAllPagesFromPoolWithHooks` |
 | Live subscription | `subscribeAsFlow(relay, filter)` (a list, for a screen) or `subscribe(relay, filters) { event -> }` (a callback; returns a `DynamicSubscription`), both in `…client.reqs`. Both resume after a reconnect and stay open through a CLOSED, which the client sends again on the next reconnect or AUTH |
 | Live tail for a long-running consumer (indexer, mirror) | `subscribeEvents(relay, filters, resume = CaughtUpResume())`, or `subscribeEvents(mapOf(relay to filters, …))` for several: one `Flow<Event>` with backpressure that, after a reconnect, resumes where its `ResumePolicy` says, per relay (by default from the newest event it delivered; read `resumeFrom(relay, filters)` or watch `CaughtUpResume.caughtUpAtFlow(relay)` to persist for restarts), and ends with `SubscriptionClosedException` naming the relay when one closes it. Writing in batches: `subscribeEventBatches(relay, filters, resume, maxBatch = 500)`, a `Flow<List<Event>>` whose resume point counts only processed batches. It resumes by `created_at`: events a relay stores late are not re-sent |
-| What a relay refuses | `client.disallowedKinds(relay)` (kinds it said it won't serve: stripped from every REQ sent there) and `client.maxFilters(relay)` (its cap on filters per REQ: merged to fit). A listener's `forFilters` are the REQ as that relay was sent it, one list per REQ, so leave `disallowedKinds` out when comparing what an EOSE covered |
-| NIP-45 count | `count(relay, filter)`, `countMerged(relays, filter)` |
+| What a relay refuses | `client.disallowedKinds(relay)` (kinds it said it won't serve: stripped from every REQ sent there) and `client.maxFilters(relay)` (its cap on filters per REQ, stated by the relay or guessed from a refused REQ's size and never under what it served, so possibly under its real cap, or stated up front by LIMITS or `client.applyRelayLimits` from NIP-11: past it filters are merged, then sent as sibling REQs `<subId>~N` whose EOSEs reach the listener as one). A listener's `forFilters` are the REQ as that relay was sent it, one list per REQ, so leave `disallowedKinds` out when comparing what an EOSE covered |
+| NIP-45 count | `count(relay, filter)`, `countMerged(relays, filter)`; `countDetailed(filters)` also says why a relay gave none |
+| Log in before the first REQ | `awaitAuthenticated(relays)`, with the relays held by `keepConnected` |
 | NIP-77 sync | `negentropySync`, `negentropySyncOrFetch`; with a `targetWindow` and an empty or small local side, pass `localIndex = index.withRelayCount(client, relay)` so windows split on the relay's count too |
 | Publish and wait for `OK` | `publishAndConfirm(event, relays)`, `publishAndConfirmDetailed` |
 | Publish many events to one relay | `publishStream(relay, events, maxInFlight) { event, ok -> }`; `publishRawStream` for events already held as JSON |
@@ -193,8 +196,9 @@ suspend fun post(client: NostrClient) {
 - `NostrSigner` is the abstraction to code against (`sign`, `nip44Encrypt` /
   `nip44Decrypt`, `nip04Encrypt` / `nip04Decrypt`, all `suspend`).
   `NostrSignerInternal` holds a local key; remote (NIP-46), local-socket (NIP-5F,
-  `NostrSignerSocket`, see `CLIENT.md`) and Android external-app (NIP-55) signers implement the
-  same class. `NostrSignerExternal` streams payloads over 128 KB
+  `NostrSignerSocket`, see `CLIENT.md`), browser-extension (NIP-07, `NostrSignerNip07` over
+  `WindowNostrBridge` on js and wasmJs, see `CLIENT.md`) and Android external-app (NIP-55) signers
+  implement the same class. `NostrSignerExternal` streams payloads over 128 KB
   through the signer's `content://<package>.PAYLOADS` handles when it exports them
   (`Nip55PayloadStreams`, NIP-55's large-payloads extension); don't cap payload sizes for such a
   signer yourself.
@@ -219,6 +223,7 @@ suspend fun post(client: NostrClient) {
 - **Resolve a user to a pubkey** from hex, npub, nprofile or a NIP-05 `name@domain`:
   `resolveUserHexOrNull(input, nip05Client)` in `nip05DnsIdentifiers`. Pass a
   `Nip05Client` to enable the NIP-05 lookup; without one only key formats resolve.
+  `resolveUserOrNull` also returns the relay hints that came with it.
 - **Find a remote signer for an address**: `Nip05Client.loadRemoteSigner(Nip05Id)` reads the
   domain's NIP-46 `nip46` field (both the `nip46[pubkey]` and the `name=_` shapes) into a
   `Nip05RemoteSigner`; connect to its `signerPubKey` on its `relays`, and check the account the

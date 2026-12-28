@@ -1289,6 +1289,9 @@ open class NostrSemanticsStoreTest {
             store.insert(note())
             store.delete(listOf(Filter()))
             assertEquals(2, storedDocs(), "an empty filter is a no-op for delete")
+            // Not empty to quartz since 2.39: an empty list matches nothing, so it must delete nothing.
+            store.delete(listOf(Filter(kinds = emptyList()), Filter(authors = emptyList()), Filter(tags = mapOf("t" to emptyList()))))
+            assertEquals(2, storedDocs(), "a filter with an empty list is a no-op for delete")
             store.delete(listOf(Filter(kinds = listOf(1))))
             assertEquals(0, storedDocs(), "a real filter still sweeps")
         }
