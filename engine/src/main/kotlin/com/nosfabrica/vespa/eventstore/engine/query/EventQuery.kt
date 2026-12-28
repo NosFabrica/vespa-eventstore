@@ -495,6 +495,9 @@ class SelectForm private constructor(
     /** The same query with page size [limit], sharing one rendering of [where]: an author-shard refetch of a page that lost repeats. */
     fun withLimit(limit: Int?): SelectForm = SelectForm(rendered, fields, newestFirst, limit)
 
+    /** The same query in whatever order the engine serves it, sharing one rendering of [where]. */
+    fun unordered(): SelectForm = SelectForm(rendered, fields, false, limit)
+
     override fun equals(other: Any?): Boolean = other is SelectForm && where == other.where && fields == other.fields && newestFirst == other.newestFirst && limit == other.limit
 
     override fun hashCode(): Int = ((where.hashCode() * 31 + fields.hashCode()) * 31 + newestFirst.hashCode()) * 31 + (limit ?: 0)

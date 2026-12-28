@@ -193,6 +193,14 @@ class CountingEventIndex(
         inner.visitIds(query, withDTag, onPage)
     }
 
+    override suspend fun visitHeaders(
+        query: EventQuery,
+        onPage: suspend (List<EventDoc>) -> Unit,
+    ) {
+        searches.incrementAndGet()
+        inner.visitHeaders(query, onPage)
+    }
+
     override suspend fun visitTags(
         query: EventQuery,
         onPage: suspend (List<List<List<String>>>) -> Boolean,

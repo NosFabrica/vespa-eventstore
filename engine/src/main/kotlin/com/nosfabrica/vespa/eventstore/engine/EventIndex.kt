@@ -163,6 +163,31 @@ interface EventIndex : AutoCloseable {
     }
 
     /**
+     * EVERY match of [query] as its header (id, author, time, kind, tags, owner; `content` and
+     * `sig` empty: [header]), in pages of a bounded number of documents, in no promised order.
+     * The read of a derivation, which needs the whole match set and holds only what it folds.
+     *
+     * [search] answers a `complete` read whole, as one engine answer the size of the match set:
+     * two such answers of ~36k cards filled the query container's 3 GB heap and killed it, on
+     * every retry (#257). Here no request asks for more than a page of documents, whatever
+     * matches.
+     *
+     * [query] takes no limit, no terms and no sample, and is held to `complete` whether it says so
+     * or not: a match set that changes between the pages is refused with [MatchSetMoved], AFTER
+     * pages may have been handed over, so a caller that retries starts its fold again.
+     *
+     * This default rides [search] and pages what it returned: only the in-memory reference should
+     * use it. A decorator MUST delegate to its inner index, or it loses the bound.
+     */
+    suspend fun visitHeaders(
+        query: EventQuery,
+        onPage: suspend (List<EventDoc>) -> Unit,
+    ) {
+        requireHeaderWalk(query)
+        search(query.copy(complete = true)).chunked(HEADER_PAGE).forEach { page -> onPage(page.map { it.header() }) }
+    }
+
+    /**
      * DISTINCT values of a one-letter [tagName] at position 1, aggregated by
      * the engine rather than walked — or null where this index cannot.
      *
@@ -550,6 +575,35 @@ data class DocRef(
             }
     }
 }
+
+/**
+ * The most documents one [EventIndex.visitHeaders] request reads. A count bounds memory only as
+ * far as documents are small, so it is kept well under what the container holds: at the ~24 KB a
+ * hit #257's heap dump works out to, a page is ~48 MB.
+ */
+const val HEADER_PAGE = 2_000
+
+/** What [EventIndex.visitHeaders] cannot walk, refused rather than answered in part. */
+internal fun requireHeaderWalk(query: EventQuery) =
+    require(query.limit == null && !query.sampled && query.ranking == null && query.search == null && query.phrases.isEmpty()) {
+        "visitHeaders reads a whole, unranked match set: no limit, sample, ranking or terms"
+    }
+
+/**
+ * A read that must see everything, made in pages, whose match set changed between them: refused,
+ * since what was read is no one state of the store. Asking again is the remedy.
+ */
+class MatchSetMoved(
+    message: String,
+) : IllegalArgumentException(message)
+
+/** [this] as [EventIndex.visitHeaders] answers it: no body, no signature. Never stored or served as an event. */
+fun EventDoc.header(): EventDoc =
+    if (content.isEmpty() && sig.isEmpty()) {
+        this
+    } else {
+        EventDoc(id = id, pubkey = pubkey, createdAt = createdAt, kind = kind, tags = tags, content = "", sig = "", owner = owner)
+    }
 
 /**
  * [this] as [EventIndex.stubs] answers it: what a deletion matches on and a removal reads

@@ -159,6 +159,14 @@ class TrustProjectionTest {
                         seen += query
                         return inner.search(query)
                     }
+
+                    override suspend fun visitHeaders(
+                        query: EventQuery,
+                        onPage: suspend (List<EventDoc>) -> Unit,
+                    ) {
+                        seen += query
+                        inner.visitHeaders(query, onPage)
+                    }
                 }
             val reps = InMemoryReputationIndex()
             val recorded = NostrSemanticsStore(TrustProjection(recording, reps), relay = RelayUrlNormalizer.normalize("ws://localhost:7778"))
@@ -484,7 +492,7 @@ class TrustProjectionTest {
      * Two services (both mapped to the observer) scoring one subject in the
      * SAME bulk batch: the observer cell holds the last-applied card's value —
      * the zero-read [ReputationIndex.updateCells] path's documented
-     * "latest-arriving mapped card wins", matching what [derive] does with a
+     * "latest-arriving mapped card wins", matching what the derive does with a
      * LinkedHashMap (last write wins) on the sequential path.
      */
     @Test

@@ -118,6 +118,11 @@ class TrustProjection(
 
     override suspend fun rawSearchRanked(query: EventQuery): List<Ranked<RawEvent>> = inner.rawSearchRanked(query)
 
+    override suspend fun visitHeaders(
+        query: EventQuery,
+        onPage: suspend (List<EventDoc>) -> Unit,
+    ) = inner.visitHeaders(query, onPage)
+
     override suspend fun visitIds(
         query: EventQuery,
         withDTag: Boolean,

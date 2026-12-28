@@ -173,7 +173,7 @@ enum class PortCall {
     /** `existingIds` — the dedup probe. */
     Exists,
 
-    /** `visitIds` / `visitTags` / `visitDocsPage` — full-corpus walks. */
+    /** `visitIds` / `visitHeaders` / `visitTags` / `visitDocsPage` — full-corpus walks. */
     Visit,
 
     /** `countByAuthor` / `scanAuthors` — server-side grouping. */

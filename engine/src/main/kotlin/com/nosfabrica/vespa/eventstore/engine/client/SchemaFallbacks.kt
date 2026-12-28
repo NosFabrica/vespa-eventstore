@@ -165,6 +165,20 @@ internal class SchemaFallbacks(
 
     fun isMissingEventSummary(e: IllegalArgumentException): Boolean = e.message?.contains("400") == true && e.message?.contains(EventYql.SUMMARY_EVENT) == true
 
+    /**
+     * The body-less summary [VespaEventIndex.visitHeaders] reads. Missing on a schema deployed
+     * before it: the first such read is refused 400, marks it, and full documents are read
+     * instead, in the same pages.
+     */
+    @Volatile var headerSummaryAvailable = true
+        private set
+
+    fun markHeaderSummaryMissing() {
+        headerSummaryAvailable = false
+    }
+
+    fun isMissingHeaderSummary(e: IllegalArgumentException): Boolean = e.message?.contains("400") == true && e.message?.contains(EventYql.SUMMARY_HEADER) == true
+
     /** The attribute-only `idtime` summary the id-first fetch resolves pages with (VespaEventIndex.recallSummaries). */
     @Volatile var idTimeSummaryAvailable = true
         private set

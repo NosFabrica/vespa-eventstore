@@ -646,6 +646,18 @@ class EventYqlTest {
         assertNull(EventYql.build(EventQuery(authorWeights = mapOf("not-hex" to 50))))
     }
 
+    /** The order comes off the END of the query: a tag value holding the same words is still matched whole. */
+    @Test
+    fun `a header read drops its order and nothing else`() {
+        val words = "x order by created_at desc"
+        val built = EventYql.build(EventQuery(kinds = listOf(1), tags = mapOf("t" to listOf(words)), limit = 5))!!
+        val header = EventYql.headersOnly(built)
+        assertEquals("select * from event where kind in (1) and (tag_index contains \"t:$words\") limit 5", header.yql)
+        assertEquals(EventYql.SUMMARY_HEADER, header.params["presentation.summary"])
+        assertFalse(header.select!!.newestFirst)
+        assertNull(header.select.fields)
+    }
+
     @Test
     fun `existence queries are summary-free — dedup class, no order, no limit`() {
         val q = EventYql.buildExistence(listOf(hexA.uppercase(), hexB, hexB, "invalid"))!!

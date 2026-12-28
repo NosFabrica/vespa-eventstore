@@ -611,6 +611,19 @@ schema event {
         summary owner {}
     }
 
+    # The event without its body: what a derivation reads (EventIndex.visitHeaders),
+    # and nothing it does not. `content` and `sig` of ~37k cards an answer were part of
+    # what filled the query container's heap (#257). A deploy-only change; a client on a
+    # schema without it reads `nip01` instead, in the same pages.
+    document-summary eventheader {
+        summary id {}
+        summary pubkey {}
+        summary created_at {}
+        summary kind {}
+        summary tags {}
+        summary owner {}
+    }
+
     # The negentropy/sync snapshot projection. Attributes only, so a walk of
     # millions of matches never touches the document store or disk summaries —
     # the id comes from the attribute, not the docid, and created_at is what

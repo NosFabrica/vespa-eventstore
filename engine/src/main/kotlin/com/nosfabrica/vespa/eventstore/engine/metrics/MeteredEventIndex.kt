@@ -306,6 +306,24 @@ class MeteredEventIndex(
         }
     }
 
+    /** Booked as the walk it is, documents counted as they land; by hand, for [visitIds]'s reason. */
+    override suspend fun visitHeaders(
+        query: EventQuery,
+        onPage: suspend (List<EventDoc>) -> Unit,
+    ) {
+        val activity = currentActivity()
+        val t0 = System.nanoTime()
+        var seen = 0L
+        try {
+            inner.visitHeaders(query) { page ->
+                seen += page.size
+                onPage(page)
+            }
+        } finally {
+            ledger.port(activity, PortCall.Visit, System.nanoTime() - t0, seen)
+        }
+    }
+
     override suspend fun visitTags(
         query: EventQuery,
         onPage: suspend (List<List<List<String>>>) -> Boolean,

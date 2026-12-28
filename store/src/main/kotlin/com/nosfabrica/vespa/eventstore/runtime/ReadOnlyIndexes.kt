@@ -84,6 +84,11 @@ internal class ReadOnlyEventIndex(
         onPage: suspend (List<DocRef>) -> Boolean,
     ) = inner.visitIds(query, withDTag, onPage)
 
+    override suspend fun visitHeaders(
+        query: EventQuery,
+        onPage: suspend (List<EventDoc>) -> Unit,
+    ) = inner.visitHeaders(query, onPage)
+
     override suspend fun distinctTagIndexValues(
         query: EventQuery,
         tagName: String,

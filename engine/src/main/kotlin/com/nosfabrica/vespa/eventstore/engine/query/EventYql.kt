@@ -461,6 +461,35 @@ object EventYql {
             select = vq.select?.withFields(ID_TIME_FIELDS),
         )
 
+    /**
+     * The document-summary in event.sd holding an event without its `content` and `sig`
+     * ([headersOnly]) — keep in sync with the schema.
+     */
+    const val SUMMARY_HEADER = "eventheader"
+
+    /**
+     * [vq] projected to [SUMMARY_HEADER], and UNORDERED: the caller ([EventIndex.visitHeaders])
+     * promises no order, and `order by created_at` is what lets Vespa's sorting degrader cut an
+     * answer ([SORT_DEGRADING]) smaller than its match set.
+     */
+    fun headersOnly(vq: VespaQuery): VespaQuery =
+        unordered(vq).let {
+            it.copy(
+                yql = it.yql.replaceFirst(SELECT_EVENT, "select * from "),
+                params = it.params + ("presentation.summary" to SUMMARY_HEADER),
+                select = it.select?.withFields(null),
+            )
+        }
+
+    /** [vq] without its `order by created_at desc`, in both of its forms. */
+    fun unordered(vq: VespaQuery): VespaQuery = vq.copy(yql = vq.yql.replace(TRAILING_ORDER, "$1"), select = vq.select?.unordered())
+
+    /** The `order by` [build] writes on plain recall. */
+    private const val NEWEST_FIRST_ORDER = " order by created_at desc"
+
+    /** [NEWEST_FIRST_ORDER] where [build] puts it, at the end: a tag value may hold the same words. */
+    private val TRAILING_ORDER = Regex("$NEWEST_FIRST_ORDER( limit \\d+)?$")
+
     // Attribute-only projections for snapshot walks — see buildIdTime.
     const val SUMMARY_IDTIME = "idtime"
     const val SUMMARY_IDTIME_TAG = "idtimetag"
@@ -848,7 +877,7 @@ object EventYql {
         // which the client refuses; only the id walk opts out — see
         // [SORT_DEGRADING] for the measurement and why the scope stops there.
         val newestFirst = ranking == RANK_UNRANKED || ranking == RANK_RECENCY
-        val order = if (newestFirst) " order by created_at desc" else ""
+        val order = if (newestFirst) NEWEST_FIRST_ORDER else ""
         val limit = q.limit?.let { if (it <= 0) return null else " limit $it" } ?: ""
         return VespaQuery(
             yql = "select $SUMMARY_FIELDS from event where $where$order$limit",
