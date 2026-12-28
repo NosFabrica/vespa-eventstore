@@ -459,6 +459,9 @@ class MockVespaEngine(
     /** The same for the `nip01` summary a full read is sent on as `select *` (a schema deployed before it). */
     @Volatile var rejectEventSummary: Boolean = false
 
+    /** The same for the body-less `eventheader` summary a header walk reads. */
+    @Volatile var rejectHeaderSummary: Boolean = false
+
     /**
      * Answer match-phase queries (`ranking=recency` or `recency_gated`) with
      * only this many hits, marked match-phase-degraded — real Vespa's
@@ -962,6 +965,9 @@ class MockVespaEngine(
         }
         if (summaryClass == "nip01" && rejectEventSummary) {
             return Reply(400, """{"root":{"errors":[{"code":4,"summary":"Invalid query parameter","message":"Summary 'nip01' does not exist"}]}}""")
+        }
+        if (summaryClass == EventYql.SUMMARY_HEADER && rejectHeaderSummary) {
+            return Reply(400, """{"root":{"errors":[{"code":4,"summary":"Invalid query parameter","message":"Summary '$summaryClass' does not exist"}]}}""")
         }
         // What a hit carries is its summary class's fields, as real Vespa serves them: the
         // attribute-only classes have no content, sig or tags, so a page resolved off them
@@ -1663,6 +1669,7 @@ private val SUMMARY_CLASS_FIELDS: Map<String, Set<String>> =
         "idtime" to setOf("id", "created_at"),
         "idtimetag" to setOf("id", "created_at", "tag_index"),
         "nip01" to setOf("id", "pubkey", "created_at", "kind", "tags", "content", "sig", "owner"),
+        EventYql.SUMMARY_HEADER to setOf("id", "pubkey", "created_at", "kind", "tags", "owner"),
     )
 
 /**

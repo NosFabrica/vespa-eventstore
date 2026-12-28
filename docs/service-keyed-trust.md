@@ -24,7 +24,7 @@ costs followed, all measured or read off the code:
 
 | operation | what the observer-keyed projection did | cost |
 |---|---|---|
-| one card via `insert()` | subject dirt → `deriveBatch`: fetch EVERY 30382 about the subject, fold, rewrite the whole parent | one `#d` query returning up to one card per scoring service (341 on staging) |
+| one card via `insert()` | subject dirt → `deriveBatch`: fetch EVERY 30382 about the subject, fold, rewrite the whole parent | a `#d` read of up to one card per scoring service (341 on staging when written), in pages of 2,000 documents |
 | a 10040 write, even a re-sign with identical entries | `opDirt` + `removeDirt` both dirty every named service → `recomputeWalk` over every card the service signed, twice (put and remove each re-stamp the entry) | 2 × O(cards of service) derives; the baseline below measured 115 s for a 178k-card service on a local single node; the code's own staging measurement is 1.9 s per 50 subjects, so ~1.9 h per walk |
 | the mirror's steady state: a provider re-publishing its corpus | the bulk planner supersedes through `removeDocs(old)` → subject dirt → one derive per superseded card | O(cards) derives behind every re-publish |
 

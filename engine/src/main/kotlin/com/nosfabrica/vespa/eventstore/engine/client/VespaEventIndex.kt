@@ -26,10 +26,12 @@ import com.nosfabrica.vespa.eventstore.engine.DocRef
 import com.nosfabrica.vespa.eventstore.engine.DocsPage
 import com.nosfabrica.vespa.eventstore.engine.EngineDeadline
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.HEADER_PAGE
 import com.nosfabrica.vespa.eventstore.engine.LinkScore
 import com.nosfabrica.vespa.eventstore.engine.LinkTarget
 import com.nosfabrica.vespa.eventstore.engine.LinkWeights
 import com.nosfabrica.vespa.eventstore.engine.Linker
+import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.Ranked
 import com.nosfabrica.vespa.eventstore.engine.ScoredHit
 import com.nosfabrica.vespa.eventstore.engine.ServedDegraded
@@ -39,6 +41,7 @@ import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.header
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.CostLedger
 import com.nosfabrica.vespa.eventstore.engine.metrics.DegradedReads
@@ -50,6 +53,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.SelectForm
 import com.nosfabrica.vespa.eventstore.engine.query.VespaQuery
 import com.nosfabrica.vespa.eventstore.engine.removalStub
+import com.nosfabrica.vespa.eventstore.engine.requireHeaderWalk
 import com.nosfabrica.vespa.eventstore.engine.requirePlainReplaceable
 import com.nosfabrica.vespa.eventstore.engine.withDeadline
 import com.vitorpamplona.quartz.nip01Core.core.isAddressable
@@ -1102,33 +1106,100 @@ class VespaEventIndex(
         counted: Long,
     ): List<EventDoc> {
         IngestStats.tick(if (query.complete) COMPLETE_PAGED_STAGE else PAGED_STAGE)
+        val ids = walkedIds(query, counted)
+        val chunk = minOf(HYDRATE_CHUNK, unboundedHits)
+        val docs =
+            ids
+                .chunked(chunk)
+                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial) }
+                .flatten()
+                .mapNotNull { it.toDoc() }
+        if (query.complete) requireFound(ids.size, docs.size)
+        return docs.sortedWith(EventDoc.NEWEST_FIRST)
+    }
+
+    /**
+     * Every id [query] matches, by the exhaustive walk ([visitIds]). A `complete` query's must be
+     * exactly the [counted] the engine reported, or the match set is refused; see [readInPages].
+     */
+    private suspend fun walkedIds(
+        query: EventQuery,
+        counted: Long,
+    ): List<String> {
         val ids = LinkedHashSet<String>()
         visitIds(query) { page ->
             page.forEach { ids += it.id }
             true
         }
-        if (query.complete && !authorClusters.sharded) {
-            require(ids.size.toLong() == counted) {
+        if (query.complete && !authorClusters.sharded && ids.size.toLong() != counted) {
+            throw MatchSetMoved(
                 "a read that must see everything walked ${ids.size} ids in pages where the engine counted $counted: the match set moved " +
-                    "between the count and the walk, or $UNBOUNDED_HITS_HINT; refused rather than derived from"
-            }
+                    "between the count and the walk, or $UNBOUNDED_HITS_HINT; refused rather than derived from",
+            )
         }
-        val chunk = minOf(HYDRATE_CHUNK, unboundedHits)
-        val docs =
-            ids
-                .toList()
-                .chunked(chunk)
-                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial) }
-                .flatten()
-                .mapNotNull { it.toDoc() }
-        if (query.complete) {
-            require(docs.size == ids.size) {
-                "a read that must see everything walked ${ids.size} ids in pages and found ${docs.size} of their documents: " +
-                    "some were removed between the walk and the read; refused rather than derived from"
-            }
-        }
-        return docs.sortedWith(EventDoc.NEWEST_FIRST)
+        return ids.toList()
     }
+
+    /** The id read's half of a `complete` paged read: every walked id must have its document. */
+    private fun requireFound(
+        walked: Int,
+        found: Int,
+    ) {
+        if (found == walked) return
+        throw MatchSetMoved(
+            "a read that must see everything walked $walked ids in pages and found $found of their documents: " +
+                "some were removed between the walk and the read; refused rather than derived from",
+        )
+    }
+
+    /**
+     * One page's worth is asked for first, so a match set that fits costs the one query it always
+     * did; its count says whether there is more. Past that the ids are walked (attributes only)
+     * and the documents read by id a page at a time, ONE page in flight: the caller fans out over
+     * match sets ([QUERY_FANOUT] of them), and pages fanned out inside each would multiply it.
+     * [walkedIds] and [requireFound] refuse a set that moved meanwhile, as [readInPages] does.
+     */
+    override suspend fun visitHeaders(
+        query: EventQuery,
+        onPage: suspend (List<EventDoc>) -> Unit,
+    ) {
+        requireHeaderWalk(query)
+        val whole = query.copy(complete = true)
+        val built = EventYql.build(whole) ?: return
+        val page = minOf(HEADER_PAGE, unboundedHits)
+        val answer = headers(built) { searchRootOnce(it, page, servedWhole = false) }
+        val first = if (authorClusters.sharded) distinctHits(answer) else answer
+        val counted = first.fields.totalCount.toLong()
+        if (counted <= first.children.size) {
+            val docs = first.headerDocs()
+            if (docs.isNotEmpty()) onPage(docs)
+            return
+        }
+        IngestStats.tick(HEADERS_PAGED_STAGE)
+        for (ids in walkedIds(whole, counted).chunked(page)) {
+            val docs = hydrateRoot(ids, acceptsPartial = false, headersOnly = true).headerDocs()
+            requireFound(ids.size, docs.size)
+            onPage(docs)
+        }
+    }
+
+    /** [ask] on the body-less summary, or on the full one where the schema has none ([SchemaFallbacks.headerSummaryAvailable]). */
+    private suspend fun headers(
+        vq: VespaQuery,
+        ask: suspend (VespaQuery) -> SearchRoot,
+    ): SearchRoot {
+        if (fallbacks.headerSummaryAvailable) {
+            try {
+                return ask(EventYql.headersOnly(vq))
+            } catch (e: IllegalArgumentException) {
+                if (!fallbacks.isMissingHeaderSummary(e)) throw e
+                fallbacks.markHeaderSummaryMissing()
+            }
+        }
+        return ask(EventYql.unordered(vq))
+    }
+
+    private fun SearchRoot.headerDocs(): List<EventDoc> = children.mapNotNull { it.fields?.toDoc()?.header() }
 
     /**
      * A termless recency REQ handed on AS IT IS READ: the rows the list read ([rawSearch], merged
@@ -1706,17 +1777,23 @@ class VespaEventIndex(
     private suspend fun hydrateChunk(
         ids: List<String>,
         acceptsPartial: Boolean,
-    ): List<VespaSummary> {
+    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
+
+    /** [hydrateChunk]'s answer as the engine gave it; [headersOnly] reads the documents without their bodies ([headers]). */
+    private suspend fun hydrateRoot(
+        ids: List<String>,
+        acceptsPartial: Boolean,
+        headersOnly: Boolean = false,
+    ): SearchRoot {
         // COMPLETENESS IS COUNTED HERE, not read off the coverage flag: this
         // is a lookup of named ids, so an answer holding every one of them is
         // whole whatever the engine reports — and one that is short AND
         // degraded is a partial answer, refused like any other. (Short and
         // undegraded is the deletion race above.)
-        val vq = EventYql.build(EventQuery(ids = ids, ranking = EventYql.RANK_UNRANKED, limit = ids.size, acceptsPartial = acceptsPartial))?.copy(sampled = true) ?: return emptyList()
-        val root = searchRoot(vq, hits = ids.size)
-        val got = root.children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
-        if (got.size < ids.size) root.coverage.requireComplete(allowMatchPhase = false, acceptsPartial = acceptsPartial)
-        return got
+        val vq = EventYql.build(EventQuery(ids = ids, ranking = EventYql.RANK_UNRANKED, limit = ids.size, acceptsPartial = acceptsPartial))?.copy(sampled = true) ?: return SearchRoot()
+        val root = if (headersOnly) headers(vq) { searchRoot(it, hits = ids.size) } else searchRoot(vq, hits = ids.size)
+        if (root.children.count { !it.fields?.id.isNullOrEmpty() } < ids.size) root.coverage.requireComplete(allowMatchPhase = false, acceptsPartial = acceptsPartial)
+        return root
     }
 
     /**
@@ -4534,6 +4611,9 @@ class VespaEventIndex(
 
         /** Ticked once per `complete` read too large for one request, read in pages under the cap instead ([readInPages]). */
         internal const val COMPLETE_PAGED_STAGE = "search.complete.paged"
+
+        /** Ticked once per [visitHeaders] whose match set was more than one page. */
+        internal const val HEADERS_PAGED_STAGE = "search.headers.paged"
 
         /** Ticked once per limit-less read, not `complete`, too large for one request and read in pages instead ([readInPages]). */
         internal const val PAGED_STAGE = "search.paged"

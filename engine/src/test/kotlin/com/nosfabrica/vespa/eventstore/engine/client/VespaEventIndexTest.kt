@@ -20,6 +20,8 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.DocRef
+import com.nosfabrica.vespa.eventstore.engine.HEADER_PAGE
+import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
@@ -3277,6 +3279,112 @@ class VespaEventIndexTest {
                 mock.hitsCap = null
                 mock.scrambleTieOrder = false
             }
+        }
+
+    /** [n] cards about [about] by distinct signers, every one with a body and a signature, ids scattered. */
+    private fun headerCards(
+        n: Int,
+        about: String,
+    ): List<EventDoc> =
+        (0 until n).map {
+            val d = doc(kind = 30382, pubkey = "%064x".format(it), at = 1_700_000_000L + it / 300, tags = listOf(listOf("d", about)))
+            EventDoc(
+                id = MessageDigest.getInstance("SHA-256").digest("$about $it".toByteArray()).joinToString("") { b -> "%02x".format(b) },
+                pubkey = d.pubkey,
+                createdAt = d.createdAt,
+                kind = d.kind,
+                tags = d.tags,
+                content = "a body",
+                sig = "e".repeat(128),
+            )
+        }
+
+    /**
+     * A HEADER WALK NEVER ASKS FOR MORE THAN A PAGE OF DOCUMENTS (#257), whatever matches: the
+     * derive's read of 36,870 cards was one answer, and two of them killed the query container.
+     * Every match arrives once, without body or signature, from the `eventheader` summary. The
+     * mock cuts any answer sorted by `created_at` on the unranked profile, as real Vespa's
+     * sorting degrader does to a large one, so the first page must not ask for an order.
+     */
+    @Test
+    fun `a header walk reads every match in pages without bodies`() =
+        runBlocking {
+            val about = "e4".repeat(32)
+            val cards = headerCards(2 * HEADER_PAGE + 500, about)
+            seedBulk(cards)
+            val derive = EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)), notExpiredAt = 1_800_000_000L)
+            mock.degradeSortedUnranked = true
+            try {
+                val pages = ArrayList<List<EventDoc>>()
+                val before = mock.searchRequests.size
+                index.visitHeaders(derive) { pages += it }
+                val sent = mock.searchRequests.drop(before)
+                assertEquals(cards.map { it.id }.sorted(), pages.flatten().map { it.id }.sorted(), "every card, once")
+                assertTrue(pages.all { it.size <= HEADER_PAGE }, "in pages: ${pages.map { it.size }}")
+                assertTrue(pages.flatten().all { it.content.isEmpty() && it.sig.isEmpty() && it.dTag() == about }, "headers, with their tags")
+                val documents = sent.filterNot { it.isIdTime() }
+                assertTrue(documents.all { it["presentation.summary"] == EventYql.SUMMARY_HEADER && it.getValue("hits").toInt() <= HEADER_PAGE }, "$documents")
+            } finally {
+                mock.degradeSortedUnranked = false
+            }
+        }
+
+    /** A match set that fits in a page is the one query it was before there were pages, and none is no page at all. */
+    @Test
+    fun `a header walk that fits in a page is one query`() =
+        runBlocking {
+            val about = "e5".repeat(32)
+            seedBulk(headerCards(7, about))
+            val derive = EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)))
+            var before = mock.searchRequests.size
+            val pages = ArrayList<Int>()
+            index.visitHeaders(derive) { pages += it.size }
+            assertEquals(listOf(7), pages)
+            assertEquals(1, mock.searchRequests.size - before)
+            before = mock.searchRequests.size
+            index.visitHeaders(derive.copy(tags = mapOf("d" to listOf("e6".repeat(32))))) { fail("nothing matches") }
+            assertEquals(1, mock.searchRequests.size - before)
+        }
+
+    /** A schema without `eventheader` costs one refused read, then full documents in the same pages, still handed over as headers. */
+    @Test
+    fun `a header walk falls back to full documents on a schema without its summary`() =
+        runBlocking {
+            val about = "e7".repeat(32)
+            val cards = headerCards(HEADER_PAGE + 10, about)
+            seedBulk(cards)
+            mock.rejectHeaderSummary = true
+            try {
+                VespaEventIndex(mock.url, dataBounds = false).use { old ->
+                    val before = mock.searchRequests.size
+                    val got = ArrayList<EventDoc>()
+                    old.visitHeaders(EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)))) { got += it }
+                    val sent = mock.searchRequests.drop(before)
+                    assertEquals(cards.map { it.id }.sorted(), got.map { it.id }.sorted())
+                    assertTrue(got.all { it.content.isEmpty() && it.sig.isEmpty() })
+                    assertEquals(1, sent.count { it["presentation.summary"] == EventYql.SUMMARY_HEADER }, "refused once, then remembered")
+                    assertTrue(sent.filterNot { it.isIdTime() }.all { it.getValue("hits").toInt() <= HEADER_PAGE })
+                }
+            } finally {
+                mock.rejectHeaderSummary = false
+            }
+        }
+
+    /** A card removed between the pages is a set no single read ever saw: refused, typed, so the caller can fold again. */
+    @Test
+    fun `a header walk refuses a match set that moves between its pages`() =
+        runBlocking {
+            val about = "e8".repeat(32)
+            val cards = headerCards(HEADER_PAGE * 2, about)
+            seedBulk(cards)
+            var pages = 0
+            val gone =
+                runCatching {
+                    index.visitHeaders(EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)))) { page ->
+                        if (pages++ == 0) index.removeAll((cards.map { it.id } - page.map { it.id }.toSet()).take(1))
+                    }
+                }
+            assertTrue(gone.exceptionOrNull() is MatchSetMoved, "$gone")
         }
 
     /**

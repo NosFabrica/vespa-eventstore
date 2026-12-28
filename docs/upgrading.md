@@ -4,6 +4,27 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## The trust derive reads its cards in pages: REDEPLOY to get all of it (2026-12)
+
+The derive behind the trust drain, `rebuildTrust` and `verifyTrust` read every card about 50 subjects
+as one answer, four at a time. On staging two of those matched 36,870 and 35,247 cards, filled the
+query container's 3 GB heap and killed it, and the drain asked again after every restart (#257). A
+derive request now returns at most 2,000 documents, so `VESPA_QUERY_FANOUT` (4) pages are in flight
+whatever a subject's density. A chunk of up to 2,000 cards is still one query; a denser one walks
+its ids, then reads its documents by id, and ticks `search.headers.paged`.
+
+- **Redeploy** adds the `eventheader` document summary (no re-feed), which leaves `content` and `sig`
+  out of these reads. On a schema without it the first read is refused once (a 400) and full
+  documents are read instead, in the same pages, so the fix does not wait for the deploy.
+- **The cost ledger** books these reads as `Visit`, where they were `Search`.
+- A card set that changes while its pages are read is folded again, three times at most, then refused
+  as before. Only `verifyTrust`'s lock-free screen can meet it: the drain holds the trust gate.
+
+Reproduced on two content nodes with a 512 MB container heap and 40,000 cards of ~8 KB: the old read
+died with `OutOfMemoryError: Java heap space`, the paged one rebuilt every cell in 11 s
+(`DenseSubjectDeriveIT`). Ordinary cards (~520 bytes) are not what filled staging's heap: 36,870 of
+them, read whole, added about 57 MB to the container's live heap.
+
 ## A request the engine loses no longer waits forever (2026-12)
 
 An overloaded Vespa loses some requests outright: no answer ever, on a connection that otherwise

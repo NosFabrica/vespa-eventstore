@@ -22,12 +22,14 @@ package com.nosfabrica.vespa.eventstore.trust
 
 import com.nosfabrica.vespa.eventstore.NostrSemanticsStore
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.ReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationCells
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.ServiceKey
 import com.nosfabrica.vespa.eventstore.engine.doc.serviceCells
+import com.nosfabrica.vespa.eventstore.engine.header
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -541,6 +543,68 @@ class TrustReconcilerTest {
         }
 
     /**
+     * THE FOLD DOES NOT DEPEND ON THE ORDER CARDS ARRIVE IN, and the derive never asks for a
+     * chunk's cards whole (#257). A stale version beside its winner, one card a page, both ways
+     * round: the winner's dropped rank stays dropped.
+     */
+    @Test
+    fun `the derive folds cards page by page in any order and never reads them whole`() =
+        runBlocking {
+            store.insert(list10040())
+            val stale = card(rank = 90, followers = 7, at = 10).toDoc()
+            val winner = card(rank = null, followers = 8, at = 20).toDoc()
+            for (order in listOf(listOf(stale, winner), listOf(winner, stale))) {
+                val paged =
+                    object : EventIndex by index {
+                        override suspend fun search(query: EventQuery): List<EventDoc> {
+                            check(query.kinds != listOf(UserAssertionEvent.KIND)) { "cards read whole: $query" }
+                            return index.search(query)
+                        }
+
+                        override suspend fun visitHeaders(
+                            query: EventQuery,
+                            onPage: suspend (List<EventDoc>) -> Unit,
+                        ) = order.forEach { onPage(listOf(it.header())) }
+                    }
+                val derived = TrustProjection(paged, InMemoryReputationIndex()).recompute.let { it.deriveBatch(listOf(subject), it.providerMap()) }.getValue(subject)
+                assertEquals(emptyMap(), derived.influenceScores, "the winner dropped its rank")
+                assertEquals(mapOf(ServiceKey(service) to 8.0), derived.followerCounts)
+            }
+        }
+
+    /** A set that moved between pages is folded again FROM NOTHING, so a card since removed leaves no cell; one that never settles ends the derive. */
+    @Test
+    fun `the derive starts over when its cards move and gives up when they keep moving`() =
+        runBlocking {
+            store.insert(list10040())
+            store.insert(list10040(author = "0d".repeat(32), serviceKey = service2))
+            val removed = card(rank = 90).toDoc()
+            val kept = card(signer = service2, rank = 40).toDoc()
+            var walks = 0
+            var moves = 1
+            val moving =
+                object : EventIndex by index {
+                    override suspend fun visitHeaders(
+                        query: EventQuery,
+                        onPage: suspend (List<EventDoc>) -> Unit,
+                    ) {
+                        if (walks++ < moves) {
+                            onPage(listOf(removed))
+                            throw MatchSetMoved("moved")
+                        }
+                        onPage(listOf(kept))
+                    }
+                }
+            val recompute = TrustProjection(moving, InMemoryReputationIndex()).recompute
+            assertEquals(serviceCells(service2 to 40), recompute.deriveBatch(listOf(subject), recompute.providerMap()).getValue(subject).influenceScores)
+
+            walks = 0
+            moves = Int.MAX_VALUE
+            assertTrue(runCatching { recompute.deriveBatch(listOf(subject), recompute.providerMap()) }.exceptionOrNull() is MatchSetMoved)
+            assertEquals(3, walks)
+        }
+
+    /**
      * The derive's fetch NEVER carries the named services: they are per user,
      * so the set grows toward millions of keys, which no query can carry. The
      * per-card lookup in derive drops the unnamed ones instead.
@@ -554,7 +618,10 @@ class TrustReconcilerTest {
             val asked = ArrayList<EventQuery>()
             val watched =
                 object : EventIndex by index {
-                    override suspend fun search(query: EventQuery) = index.search(query).also { if (query.kinds == listOf(UserAssertionEvent.KIND)) asked += query }
+                    override suspend fun visitHeaders(
+                        query: EventQuery,
+                        onPage: suspend (List<EventDoc>) -> Unit,
+                    ) = index.visitHeaders(query, onPage).also { asked += query }
                 }
             val derived = TrustProjection(watched, InMemoryReputationIndex()).recompute.let { it.deriveBatch(listOf(subject), it.providerMap()) }
 
@@ -591,7 +658,10 @@ class TrustReconcilerTest {
                 }
             val counted =
                 object : EventIndex by index {
-                    override suspend fun search(query: EventQuery) = index.search(query).also { if (inGate && query.tags.containsKey("d")) cardFetches += query.tags.getValue("d").size }
+                    override suspend fun visitHeaders(
+                        query: EventQuery,
+                        onPage: suspend (List<EventDoc>) -> Unit,
+                    ) = index.visitHeaders(query, onPage).also { if (inGate) cardFetches += query.tags.getValue("d").size }
                 }
             val proj = TrustProjection(counted, guarded)
             val gated =

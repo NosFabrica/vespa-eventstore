@@ -22,6 +22,7 @@ package com.nosfabrica.vespa.eventstore.trust
 
 import com.nosfabrica.vespa.eventstore.engine.DocRef
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.ReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.forEachBounded
@@ -248,17 +249,21 @@ internal class TrustRecompute(
         subjects: List<String>,
         serviceProviders: TrustProviders,
     ): Map<String, ReputationDoc> {
-        // Derived per CHUNK, not per batch: each chunk's query is complete, so
-        // its docs are freed as soon as it lands. Holding a whole batch's recall
-        // meant ~1.5M docs live (hundreds of MB) on the ingest path; per chunk it
-        // is QUERY_FANOUT × FETCH_CHUNK × recall, independent of batch size. The
-        // derived docs do accumulate — they are small, and one pipelined write
+        // BOUNDED BY CARDS, NOT SUBJECTS (#257). A chunk names a bounded number of
+        // subjects and nothing bounds what is stored about them: two chunks of 50
+        // on staging matched 36,870 and 35,247 cards, and read whole, full
+        // documents and four at a time, they filled the query container's heap and
+        // killed it on every retry. So each chunk's cards arrive in pages
+        // ([EventIndex.visitHeaders]: no body, no signature) and are folded as they
+        // land ([CardFold]), which keeps one small entry per named service and
+        // subject: in flight are QUERY_FANOUT pages, whatever a subject's density.
+        // The derived docs do accumulate — they are small, and one pipelined write
         // per batch beats one per chunk.
         val derived = LinkedHashMap<String, ReputationDoc>(subjects.size * 2)
-        // With nothing named, [derive] keeps no card: skip the fetch. The fetch
+        // With nothing named, [CardFold] keeps no card: skip the fetch. The fetch
         // itself never carries the named set — services are per user, so it
         // grows with the user base toward millions of keys, and the per-card
-        // `maps` lookup in [derive] is the filter that scales. Measured on
+        // `maps` lookup in [CardFold] is the filter that scales. Measured on
         // search.brainstorm.world 2026-11-03: a dense subject's 1,174 cards
         // held 604 from named services, so about half of a fetch is discarded.
         if (serviceProviders.isEmpty() || subjects.isEmpty()) return derived
@@ -273,29 +278,47 @@ internal class TrustRecompute(
         IngestStats.timed("proj.fetch.derive") {
             subjects.chunked(FETCH_CHUNK).forEachBounded(
                 QUERY_FANOUT,
-                // A partial score set derives a WRONG parent card, so this query
-                // carries no limit — and `complete`, so an engine that would
-                // answer short (still opening buckets after a restart, or
-                // capping hits) refuses instead: the batch aborts with its
-                // backlog marker intact, and nothing is written or removed from
-                // a fetch that missed cards. That is the write-side counterpart
-                // of the read path's rounded-100 carve-out, and the failure
-                // that removed 17k parents on staging (2026-09-04).
-                produce = { chunk -> chunk to inner.search(EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to chunk), notExpiredAt = cutoff, complete = true)) },
-            ) { (chunk, docs) ->
+                // A partial score set derives a WRONG parent card, so the walk sees
+                // every card or refuses (`complete`): the engine still opening
+                // buckets after a restart, or a set that moved between two pages.
+                // The batch then aborts with its backlog marker intact, and nothing
+                // is written or removed from a fetch that missed cards. That is the
+                // write-side counterpart of the read path's rounded-100 carve-out,
+                // and the failure that removed 17k parents on staging (2026-09-04).
+                produce = { chunk -> foldCards(chunk, cutoff, serviceProviders) },
+            ) { folded ->
                 // Serialized by forEachBounded, so this plain map needs no lock.
-                val bySubject = HashMap<String, MutableList<EventDoc>>(chunk.size * 2)
-                val wanted = chunk.toHashSet()
-                docs.forEach { doc ->
-                    subjectOf(doc)?.takeIf { it in wanted }?.let { bySubject.getOrPut(it) { mutableListOf() } += doc }
-                }
-                for (subject in chunk) {
-                    val reputation = derive(subject, bySubject[subject].orEmpty(), serviceProviders)
-                    if (!reputation.isEmpty()) derived[subject] = reputation
-                }
+                derived += folded
             }
         }
         return derived
+    }
+
+    /**
+     * The parent docs of [chunk]'s subjects, from every card stored about them; one that derives
+     * empty is absent. A set that moved between two pages ([MatchSetMoved]) is folded again from
+     * nothing: under the trust gate no card can move, but [TrustReconciler]'s screen derives
+     * without it, and a live card about one of 50 dense subjects must not end its audit.
+     */
+    private suspend fun foldCards(
+        chunk: List<String>,
+        cutoff: Long,
+        serviceProviders: TrustProviders,
+    ): Map<String, ReputationDoc> {
+        val query = EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to chunk), notExpiredAt = cutoff, complete = true)
+        var attempt = 1
+        while (true) {
+            val folds = chunk.associateWithTo(LinkedHashMap(chunk.size * 2)) { CardFold(it) }
+            try {
+                inner.visitHeaders(query) { page ->
+                    for (card in page) subjectOf(card)?.let(folds::get)?.add(card, serviceProviders)
+                }
+            } catch (moved: MatchSetMoved) {
+                if (attempt++ == FOLD_ATTEMPTS) throw moved
+                continue
+            }
+            return folds.mapValues { it.value.toDoc() }.filterValues { !it.isEmpty() }
+        }
     }
 
     /**
@@ -559,55 +582,75 @@ internal class TrustRecompute(
         }
     }
 
-    /** [subject]'s parent doc from its score docs — pure derivation, no I/O. */
-    private fun derive(
-        subject: String,
-        docs: List<EventDoc>,
-        serviceProviders: TrustProviders,
-    ): ReputationDoc {
-        // ONE VERSION PER SERVICE: the address's winner, never a fold of every
-        // version. The docs are one subject's, so a signer IS an address
-        // (30382, service, subject), and the store holds one version per
-        // address except beside a supersession sweep that has not run or has
-        // failed (the winner is written first, so a failure leaves a stale
-        // version rather than none). Folding every version let an older one's
-        // tag survive a newer one that dropped it: a retracted rank came back
-        // on every verify repair, crash-marker drain and rebuild, while
-        // [applyCards] had faithfully removed it. Picked in DERIVE_ORDER, last
-        // wins, so the winner is (newest created_at, then lowest id) — the
-        // store's replaceable-winner rule, and deterministic (an engine-order
-        // pick let rebuilds change served scores with no event changing).
-        val newest = LinkedHashMap<String, EventDoc>()
-        for (doc in docs.sortedWith(DERIVE_ORDER)) {
+    /**
+     * [subject]'s parent doc, folded from its cards in WHATEVER order they arrive — pure
+     * derivation, no I/O, and only the scores of the winners are held, never a card.
+     *
+     * ONE VERSION PER SERVICE: the address's winner, never a fold of every version. The cards
+     * are one subject's, so a signer IS an address (30382, service, subject), and the store
+     * holds one version per address except beside a supersession sweep that has not run or has
+     * failed (the winner is written first, so a failure leaves a stale version rather than
+     * none). Folding every version let an older one's tag survive a newer one that dropped it:
+     * a retracted rank came back on every verify repair, crash-marker drain and rebuild, while
+     * [applyCards] had faithfully removed it. The winner is the first in [DocRef.NEWEST_FIRST]
+     * (newest created_at, then lowest id): the store's replaceable-winner rule, and
+     * deterministic (an engine-order pick let rebuilds change served scores with no event
+     * changing).
+     */
+    private class CardFold(
+        private val subject: String,
+    ) {
+        /** One service's winning card so far: the address's order, and what it scores. */
+        private class Winner(
+            val ref: DocRef,
+            val rank: Int?,
+            val followers: Double?,
+        )
+
+        private val winners = LinkedHashMap<String, Winner>()
+
+        fun add(
+            doc: EventDoc,
+            serviceProviders: TrustProviders,
+        ) {
             // Only services some stored 10040 names are projected (memory: the
             // reputation type is global); a signer per address, so filtering
             // before the pick changes no winner.
-            if (serviceProviders.maps(doc.pubkey)) newest[doc.pubkey] = doc
+            if (!serviceProviders.maps(doc.pubkey)) return
+            val ref = DocRef(doc.id, doc.createdAt)
+            val prior = winners[doc.pubkey]
+            if (prior != null && DocRef.NEWEST_FIRST.compare(ref, prior.ref) >= 0) return
+            // Direct by-kind reconstruction — no JSON round trip. A winner that
+            // does not reconstruct contributes nothing, and still wins: an older
+            // version is not the address's record either.
+            val card = doc.toEvent() as? UserAssertionEvent
+            winners[doc.pubkey] = Winner(ref, card?.boundedRank(), card?.followerCount()?.toDouble())
         }
-        val influence = LinkedHashMap<ServiceKey, Int>()
-        val followers = LinkedHashMap<ServiceKey, Double>()
-        for ((service, doc) in newest) {
-            // Direct by-kind reconstruction — no JSON round trip; runs once per
-            // winning card across every recompute walk. A winner that does not
-            // reconstruct contributes nothing: an older version is not the
-            // address's record either.
-            val card = doc.toEvent() as? UserAssertionEvent ?: continue
+
+        fun toDoc(): ReputationDoc {
             // Keyed by the SIGNING SERVICE, both tags whatever dimension the
             // service was named for — a query reads the dimension it resolved
             // the observer's lens to. A tag the winner lacks contributes
             // nothing (retraction), as in [applyCards].
-            card.boundedRank()?.let { rank -> influence[ServiceKey(service)] = rank }
-            card.followerCount()?.toDouble()?.let { count -> followers[ServiceKey(service)] = count }
+            val influence = LinkedHashMap<ServiceKey, Int>()
+            val followers = LinkedHashMap<ServiceKey, Double>()
+            for ((service, winner) in winners) {
+                winner.rank?.let { influence[ServiceKey(service)] = it }
+                winner.followers?.let { followers[ServiceKey(service)] = it }
+            }
+            return ReputationDoc(subject, influence, followers)
         }
-        return ReputationDoc(subject, influence, followers)
     }
 
     internal companion object {
-        // Subjects per batched score-fetch, sized for DENSE subjects (~50
-        // services each observed, so 100 subjects recall ~5k docs). Chunking
-        // bounds each response and keeps the derivation correct under a lowered
-        // engine hit cap, which truncates silently.
+        // Subjects per batched score-fetch. It bounds the query's own size and
+        // how much one refusal costs, NOT the answer: a subject's cards grow with
+        // the services scoring it (~50 when this was picked, ~720 on average over
+        // two chunks on staging, 2026-12-28), and the fetch pages whatever they come to.
         const val FETCH_CHUNK = 50
+
+        /** How many times a chunk is folded before a card set that keeps moving under it ends the derive. */
+        const val FOLD_ATTEMPTS = 3
 
         // Subjects per recompute round in a full walk (memory-bounded batches).
         const val RECOMPUTE_BATCH = 20_000
