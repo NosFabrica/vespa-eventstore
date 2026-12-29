@@ -140,7 +140,13 @@ class IdWordsMigrationIT {
                         assertTrue("as strings" in assertFailsWith<IllegalStateException> { deployer.checkShardChange(url, packageIn(IdForm.BOTH)) }.message.orEmpty())
                         assertEquals(IdForm.LONGS, deployer.idFormToKeep(url))
 
+                        // The old process answers while it shuts down, and a lone node then says "none, 100% covered" until
+                        // it has loaded: only a NEW process's full count says it is back. Bare indexes have no gate to wait it out.
+                        fun proton() = vespa.execInContainer("pgrep", "-x", "vespa-proton-bi").stdout.trim()
+                        val old = proton()
+                        assertTrue(old.isNotEmpty(), "no searchnode process to restart")
                         vespa.execInContainer("bash", "-c", "pkill -f 'vespa-proton|proton-bin'")
+                        awaiting("a new searchnode process") { proton().let { it.isNotEmpty() && it != old } }
                         awaiting("the content node is back without its string ids") { runCatching { index.existingIds(asked) == asked.toSet() && index.count(EventQuery(kinds = listOf(3))) == 800 }.getOrDefault(false) }
                         readsAgree("restarted", index, reference)
                         val after = (800 until 830).map(::doc)

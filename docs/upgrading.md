@@ -36,6 +36,9 @@ To move a Vespa that holds documents:
    `VESPA_ID_FORM=ready`, then `longs` 90 s after it serves.
    Not while Vespa compacts its lid space (`docs/lid-space.md`): the count could miss a document being moved.
 6. **Restart the content nodes' `searchnode`, one at a time.** Vespa frees the old string only then.
+   As at any restart, a Vespa with ONE content node answers searches "none, 100% covered" until it has
+   loaded, 10 to 20 s on 800 documents and longer on more, with either form of id. Open every process
+   with a gate (`StoreGateSettings`) first, or stop them for it: without one they believe that answer.
 
 There is no way back from the longs over documents: that deploy is refused. Before step 5, deploying
 `string` undoes everything.
