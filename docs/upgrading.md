@@ -4,6 +4,17 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## Lid-space compaction can be run with the store up (2026-12)
+
+`VespaEventStore.holdForCompaction()` and `releaseAfterCompaction(configUrl)` hold every strict read, walk,
+insert and remove, in every process whose store has a gate, while an operator lets Vespa compact (#260);
+client reads are served marked partial. **[lid-space.md](lid-space.md)** has the steps. Read it first: a
+restart gave back two thirds of the memory with no compaction.
+
+- **A gate asks one more small query per probe**, for the marker document. With no compaction it finds none.
+- `EngineGate.Reason` has a new value, `COMPACTING`: a `when` over it needs a branch.
+- **A process on an older version does not see the marker**: upgrade or stop it before compacting.
+
 ## The trust derive reads its cards in pages: REDEPLOY to get all of it (2026-12)
 
 The derive behind the trust drain, `rebuildTrust` and `verifyTrust` read every card about 50 subjects
@@ -68,11 +79,9 @@ wrong read and no wrong write.
 - **What it costs:** slots freed by removes are reused by the next puts but never handed back, so
   attribute memory stays at the peak document count after a mass delete until the store grows into
   it again. Nothing changes for a store that only grows.
-  To hand the slots back after a very large erase: stop everything that reads or writes, redeploy
-  with the setting removed, wait for `lidspace.compaction.complete` in `vespa.log` (36 to 55 s here),
-  put the setting back, then run `vespa-proton-cmd --local triggerFlush` on the content node: until a
-  flush nothing is freed, and memory is HIGHER than before the compaction, so do not start one on a
-  node close to its memory limit.
+  To hand the slots back after a very large erase, see [lid-space.md](lid-space.md). Until a flush
+  nothing is freed, and memory is HIGHER than before the compaction, so do not start one on a node
+  close to its memory limit.
 - **It is rarely worth it.** Measured on one node, 659,443 documents cut to 490,527 and already
   flushed: 387 MB allocated before, 640 MB once compacted, 375 MB after the flush, about 70 bytes a
   freed slot (the process itself went from 1.94 to 1.63 GB). After a big erase try the flush alone.

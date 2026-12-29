@@ -89,6 +89,36 @@ class StoreGateTest {
         }
 
     @Test
+    fun `while Vespa compacts, on any process's word, every write and strict read is refused and a client page is marked partial`() =
+        runBlocking {
+            open().use { store ->
+                withTimeout(20_000) { store.awaitCorpus() }
+                store.insert(note(1))
+                mock.compactionMarked = true
+                store.until { it.writes?.reason == EngineGate.Reason.COMPACTING }
+                assertTrue(assertFailsWith<Exception> { store.insert(note(2)) }.isStoreRefusingWrites())
+                assertTrue(assertFailsWith<Exception> { store.delete(Filter(ids = listOf(note(1).id))) }.isStoreRefusingWrites())
+                assertTrue(assertFailsWith<Exception> { store.query<Event>(Filter(kinds = listOf(1))) }.isStoreNotReady())
+                val served = PartialServed()
+                assertEquals(1, withContext(AcceptPartial + served) { store.query<Event>(Filter(kinds = listOf(1))) }.size)
+                assertTrue(served.served)
+
+                mock.compactionMarked = false
+                store.until { it.writes == null }
+                store.insert(note(2))
+            }
+        }
+
+    @Test
+    fun `a store with no gate cannot hold for a compaction`() =
+        runBlocking {
+            VespaEventStore.open(url = mock.url, autoDeploy = false).use { store ->
+                assertFailsWith<IllegalStateException> { store.holdForCompaction() }
+            }
+            Unit
+        }
+
+    @Test
     fun `a node short of memory refuses inserts, and takes deletes and reads`() =
         runBlocking {
             mock.metricsReply = memory(0.93)

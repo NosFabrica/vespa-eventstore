@@ -32,6 +32,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -194,6 +195,17 @@ class VespaAppTest {
         val admin = parse(File("../docs/services-multinode-example.xml").readText()).getElementsByTagName("admin")
         assertEquals(1, admin.length)
         assertTrue((admin.item(0) as Element).getElementsByTagName("configserver").length > 0)
+    }
+
+    @Test
+    fun `a package may compact unless every content cluster says never`() {
+        val shipped = entry("services.xml")
+        assertTrue(VespaApp.neverCompactsLids(shipped))
+        assertFalse(VespaApp.neverCompactsLids(shipped.replace("<allowedlidbloatfactor>1.0<", "<allowedlidbloatfactor>0.05<")))
+        val off = "<content id=\"a\"><config name=\"p\"><lidspacecompaction><allowedlidbloatfactor>1.0</allowedlidbloatfactor></lidspacecompaction></config></content>"
+        assertTrue(VespaApp.neverCompactsLids("<services>$off$off</services>"))
+        assertFalse(VespaApp.neverCompactsLids("<services>$off<content id=\"b\"/></services>"), "Vespa's default compacts")
+        assertFalse(VespaApp.neverCompactsLids("<services/>"))
     }
 
     /**

@@ -377,7 +377,7 @@ class VespaEventIndex(
         gateSettings?.let {
             // Its own readings too, or queries held by a dying node would hide that node's memory.
             val memory = EngineResources(gateHttp!!, EndpointRotation(queryEndpoints, baseUrl)::next)
-            EngineGate(it, ::probeEngine, memory::usage, recovery, endpoints = searchApi.urls.size)
+            EngineGate(it, ::probeEngine, memory::usage, recovery, endpoints = searchApi.urls.size, compacting = ::probeCompaction)
         }
 
     private val visits =
@@ -508,6 +508,24 @@ class VespaEventIndex(
         // shedding load, which says nothing of the content nodes.
         check(resp.statusCode() < 400 || "\"coverage\"" in resp.body()) { "vespa probe ${resp.statusCode()}: ${resp.body().take(200)}" }
         return resp.decodeSearch().root
+    }
+
+    /** Whether the compaction marker is stored; throws when the answer does not say. */
+    private suspend fun probeCompaction(endpoint: Int): Boolean {
+        val body =
+            buildJsonObject {
+                put("yql", EngineGate.COMPACTION_YQL)
+                put("hits", 0)
+                put("timeout", EngineGate.PROBE_TIMEOUT)
+            }
+        val resp = gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
+        // A package without this store's `reputation` type refuses the query, and holds no marker.
+        if (resp.statusCode() == 400) return false
+        check(resp.statusCode() < 400) { "vespa compaction probe ${resp.statusCode()}: ${resp.body().take(200)}" }
+        val root = resp.decodeSearch().root
+        if (root.fields.totalCount > 0) return true
+        check(root.errors.isEmpty() && !root.coverage.missingDocuments) { "vespa compaction probe was not whole" }
+        return false
     }
 
     override suspend fun get(id: String): EventDoc? {
@@ -4386,9 +4404,10 @@ class VespaEventIndex(
     ) {
         val lost = recovery.lost(coverage, scope)
         if (!lost && !recovery.settling()) return
+        val label = if (recovery.compacting) PartialAnswer.COMPACTING else PartialAnswer.SETTLING
         DegradedReads.record(
             profile = vq.ranking,
-            flags = setOf(PartialAnswer.SETTLING),
+            flags = setOf(label),
             shape = shapeOf(vq),
             refused = !vq.acceptsPartial,
             coverage = coverage.coverage,
@@ -4396,12 +4415,17 @@ class VespaEventIndex(
         )
         if (!vq.acceptsPartial) {
             throw PartialAnswer(
-                degradation = PartialAnswer.SETTLING,
+                degradation = label,
                 message =
-                    "vespa answered with no node missing over ${coverage.documents} document(s), but " +
-                        (if (lost) "only ${coverage.nodes} content node(s) answered, fewer than before, " else "a content node rejoined moments ago, ") +
-                        "and a node's documents can stay unsearchable while every search calls itself complete " +
-                        "(VESPA_RECOVERY_SETTLE_SECS); refused rather than derived from until the cluster has settled.",
+                    if (recovery.compacting) {
+                        "vespa answered complete over ${coverage.documents} document(s) while it compacts its lid space, and searches " +
+                            "miss the documents being moved; refused rather than derived from until the compaction is released."
+                    } else {
+                        "vespa answered with no node missing over ${coverage.documents} document(s), but " +
+                            (if (lost) "only ${coverage.nodes} content node(s) answered, fewer than before, " else "a content node rejoined moments ago, ") +
+                            "and a node's documents can stay unsearchable while every search calls itself complete " +
+                            "(VESPA_RECOVERY_SETTLE_SECS); refused rather than derived from until the cluster has settled."
+                    },
             )
         }
         ServedDegraded.markCurrent()

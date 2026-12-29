@@ -25,6 +25,7 @@ import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
 import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
+import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.CostLedger
 import com.nosfabrica.vespa.eventstore.engine.metrics.DegradedReads
@@ -59,6 +60,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URI
 import java.time.Duration
 
@@ -126,6 +128,42 @@ class VespaEventStore internal constructor(
     /** [awaitCorpus], for a store that takes writes. */
     suspend fun awaitWritable(heavy: Boolean = false) {
         eventIndex.gate?.awaitWrites(heavy)
+    }
+
+    /**
+     * Makes it safe to let Vespa compact its lid space, which hands back the document slots removes left empty.
+     * Searches miss the documents being moved and call themselves complete, so EVERY process on this Vespa has to
+     * stop deciding from them: this stores a marker their gates read, and returns once they have all had
+     * [EngineGate.COMPACTION_NOTICE_MILLIS] to. From then on strict reads, walks, inserts and removes are held
+     * ([EngineGate.Reason.COMPACTING]), and client reads are served marked partial. A process opened without a gate
+     * is NOT held; stop it first. The hold survives a restart of any process: only [releaseAfterCompaction] ends it.
+     *
+     * The deploys between the two calls are the operator's; `docs/lid-space.md` has the steps, and what to
+     * try before this.
+     */
+    suspend fun holdForCompaction() {
+        checkWritable("holdForCompaction")
+        val gate = checkNotNull(eventIndex.gate) { "holdForCompaction needs a store opened with a gate: without one nothing here would hold" }
+        trust.reputations.put(ReputationDoc(EngineGate.COMPACTION_MARKER, emptyMap(), emptyMap()))
+        delay(EngineGate.COMPACTION_NOTICE_MILLIS)
+        val held = gate.state.value.corpus
+        check(held?.reason == EngineGate.Reason.COMPACTING) {
+            "the compaction marker was stored, but this store's gate says ${held?.reason ?: "nothing is held"}: do not compact"
+        }
+    }
+
+    /**
+     * Ends [holdForCompaction]'s hold, everywhere, within a few probes. Refuses while Vespa could still move a
+     * document: unless the application active at [configUrl] keeps `allowedlidbloatfactor` at 1.0 in every content
+     * cluster and every service runs it.
+     */
+    suspend fun releaseAfterCompaction(configUrl: String) {
+        checkWritable("releaseAfterCompaction")
+        check(withContext(Dispatchers.IO) { SchemaDeployer(configUrl).lidCompactionOff() }) {
+            "the application active at $configUrl may still compact, could not be read, or is not on every service yet: " +
+                "deploy it with allowedlidbloatfactor 1.0 first. The hold stands."
+        }
+        trust.reputations.remove(EngineGate.COMPACTION_MARKER)
     }
 
     /** The engine's feed-health status line (bulk-ingest backpressure), for progress/status output. */

@@ -19,6 +19,7 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 package com.nosfabrica.vespa.eventstore.engine
+import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
@@ -925,7 +926,13 @@ class MockVespaEngine(
         return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(errors))))).toString())
     }
 
+    /** Whether the gate finds the lid-space compaction marker stored. */
+    @Volatile var compactionMarked = false
+
     private fun searchAnswer(params: Map<String, String>): Reply {
+        if ("\"${EngineGate.COMPACTION_MARKER}\"" in params["yql"].orEmpty()) {
+            return Reply(200, """{"root":{"fields":{"totalCount":${if (compactionMarked) 1 else 0}},"coverage":{"coverage":100,"documents":1,"full":true,"nodes":1}}}""")
+        }
         PROFILE_ONLY_PARAMS.firstOrNull { it in params }?.let {
             return Reply(400, """{"message":"$it must be specified in a query profile."}""")
         }

@@ -454,6 +454,28 @@ object VespaApp {
         return (0 until contents.length).map { (contents.item(it) as Element).getAttribute("id") }
     }
 
+    /**
+     * Whether every content cluster of [servicesXml] keeps Vespa from compacting its lid space while documents
+     * remain (`allowedlidbloatfactor` at 1.0). One that leaves the setting out has Vespa's 0.01, which compacts.
+     */
+    internal fun neverCompactsLids(servicesXml: String): Boolean {
+        val contents = parse(servicesXml).getElementsByTagName(CONTENT)
+        return contents.length > 0 &&
+            (0 until contents.length).all { i ->
+                val factors = (contents.item(i) as Element).getElementsByTagName("allowedlidbloatfactor")
+                factors.length > 0 &&
+                    (0 until factors.length).all {
+                        (
+                            factors
+                                .item(it)
+                                .textContent
+                                .trim()
+                                .toDoubleOrNull() ?: 0.0
+                        ) >= 1.0
+                    }
+            }
+    }
+
     private fun parse(servicesXml: String): org.w3c.dom.Document =
         DocumentBuilderFactory
             .newInstance()

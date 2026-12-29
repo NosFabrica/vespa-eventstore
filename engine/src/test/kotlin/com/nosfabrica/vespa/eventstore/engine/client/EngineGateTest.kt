@@ -59,7 +59,10 @@ class EngineGateTest {
             usage = { usage },
             recovery = RecoverySettle(SETTLE_NANOS) { nanos },
             nowMillis = { now },
+            compacting = { marker() },
         )
+
+    private var marker: suspend () -> Boolean = { false }
 
     private val state get() = gate.state.value
 
@@ -106,6 +109,48 @@ class EngineGateTest {
         }
 
     @Test
+    fun `while the compaction marker stands strict reads, walks and every write are held, and partial reads go through`() =
+        runBlocking<Unit> {
+            open()
+            marker = { true }
+            heard(whole())
+            assertEquals(EngineGate.Reason.COMPACTING, state.writes?.reason)
+            gate.admitRead(whole = false)
+            assertFailsWith<PartialAnswer> { gate.admitRead(whole = true) }
+            assertFalse(gate.stillWhole(), "a walk's page read across it does not count")
+            assertFailsWith<EngineRefusesWrites> { gate.admitWrite(freesSpace = true) }
+        }
+
+    @Test
+    fun `the marker missed by an answer or two, or by one missing a node, does not end the hold`() =
+        runBlocking {
+            open()
+            marker = { true }
+            heard(whole())
+            marker = { false }
+            repeat(3) { heard(partial(83, 5)) }
+            repeat(2) { heard(whole(nodes = 5)) }
+            assertNotNull(state.writes)
+            marker = { true }
+            heard(whole())
+            marker = { false }
+            repeat(2) { heard(whole()) }
+            assertEquals(EngineGate.Reason.COMPACTING, state.writes?.reason)
+            nanos += SETTLE_NANOS
+            heard(whole())
+            assertNull(state.writes, "$state")
+        }
+
+    @Test
+    fun `a gate that cannot read the marker ends up holding`() =
+        runBlocking {
+            open()
+            marker = { error("503") }
+            repeat(EngineGate.UNANSWERED_LIMIT) { heard(whole()) }
+            assertEquals(EngineGate.Reason.UNANSWERED, state.writes?.reason)
+        }
+
+    @Test
     fun `an answer over no node is nothing reachable, though it says coverage 100`() =
         runBlocking {
             open()
@@ -117,7 +162,7 @@ class EngineGateTest {
 
     @Test
     fun `one node of six down holds writes and strict reads, and lets a partial read through`() =
-        runBlocking {
+        runBlocking<Unit> {
             open()
             heard(partial(83, 5))
             assertEquals(EngineGate.Reason.NODES_MISSING, state.writes?.reason)
