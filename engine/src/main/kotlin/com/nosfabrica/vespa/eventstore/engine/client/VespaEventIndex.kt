@@ -1039,7 +1039,7 @@ class VespaEventIndex(
                     recallSummaries(q).mapNotNull { it.toDoc() }
                 }
             }
-        }
+        }.let { docs -> if (query.headersOnly) docs.map { it.header() } else docs }
     }
 
     /**
@@ -1112,7 +1112,7 @@ class VespaEventIndex(
         val docs =
             ids
                 .chunked(chunk)
-                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial) }
+                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial, query.headersOnly) }
                 .flatten()
                 .mapNotNull { it.toDoc() }
         if (query.complete) requireFound(ids.size, docs.size)
@@ -1793,7 +1793,8 @@ class VespaEventIndex(
     private suspend fun hydrateChunk(
         ids: List<String>,
         acceptsPartial: Boolean,
-    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
+        headersOnly: Boolean = false,
+    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial, headersOnly).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
 
     /** [hydrateChunk]'s answer as the engine gave it; [headersOnly] reads the documents without their bodies ([headers]). */
     private suspend fun hydrateRoot(
@@ -3902,6 +3903,15 @@ class VespaEventIndex(
         hits: Int,
     ): VespaHttp.HttpResp {
         val built = asked.withDeadline(currentCoroutineContext()[EngineDeadline])
+        val headers = if (built.headersOnly && fallbacks.headerSummaryAvailable) EventYql.onHeaderSummary(built) else built
+        if (headers !== built) {
+            try {
+                return queryBodyAsIs(headers, hits)
+            } catch (e: IllegalArgumentException) {
+                if (!fallbacks.isMissingHeaderSummary(e)) throw e
+                fallbacks.markHeaderSummaryMissing()
+            }
+        }
         val vq = EventYql.onSummaryClass(built, fallbacks.eventSummaryAvailable)
         if (vq === built || vq.params["presentation.summary"] != EventYql.SUMMARY_EVENT) return queryBodyAsIs(vq, hits)
         return try {

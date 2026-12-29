@@ -3412,6 +3412,62 @@ class VespaEventIndexTest {
             }
         }
 
+    /**
+     * A SEARCH FOR HEADERS IS THE SAME SEARCH WITHOUT THE BODIES: one request, off `eventheader`,
+     * in NIP-01 order, with a limit or without, by id, and past a deployed cap in pages. No request
+     * asks for a document with its body, which is the whole point: the bodies are what kills the
+     * engine, so dropping them here after the answer would fix nothing.
+     */
+    @Test
+    fun `a search for headers never asks the engine for a body`() =
+        runBlocking {
+            val about = "ec".repeat(32)
+            val cards = headerCards(130, about)
+            seedBulk(cards)
+            val whole = EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)), complete = true, headersOnly = true)
+            val asked =
+                listOf(
+                    whole,
+                    whole.copy(complete = false, acceptsPartial = true),
+                    whole.copy(complete = false, limit = 20),
+                    EventQuery(ids = cards.take(9).map { it.id }, kinds = listOf(30382), headersOnly = true),
+                )
+            for (q in asked) {
+                val before = mock.searchRequests.size
+                val got = index.search(q)
+                val sent = mock.searchRequests.drop(before)
+                assertEquals(reference.search(q), got, "$q")
+                assertTrue(got.isNotEmpty() && got.all { it.content.isEmpty() && it.sig.isEmpty() && it.dTag() == about }, "$q")
+                assertTrue(sent.filterNot { it.isIdTime() }.all { it["presentation.summary"] == EventYql.SUMMARY_HEADER }, "$q sent $sent")
+                if (q.limit == null) assertEquals(1, sent.size, "one answer")
+            }
+            VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false).use { capped ->
+                mock.refuseHitsAbove = 48
+                mock.hitsCap = 48
+                try {
+                    val before = mock.searchRequests.size
+                    assertEquals(reference.search(whole), capped.search(whole), "past the cap")
+                    assertTrue(
+                        mock.searchRequests
+                            .drop(before)
+                            .filterNot { it.isIdTime() }
+                            .all { it["presentation.summary"] == EventYql.SUMMARY_HEADER },
+                    )
+                } finally {
+                    mock.refuseHitsAbove = null
+                    mock.hitsCap = null
+                }
+            }
+            mock.rejectHeaderSummary = true
+            try {
+                VespaEventIndex(mock.url, dataBounds = false).use { old ->
+                    assertEquals(reference.search(whole), old.search(whole), "a schema without the summary: the same headers, off full documents")
+                }
+            } finally {
+                mock.rejectHeaderSummary = false
+            }
+        }
+
     /** A card removed between the pages is a set no single read ever saw: refused, typed, so the caller can fold again. */
     @Test
     fun `a header walk refuses a match set that moves between its pages`() =

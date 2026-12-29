@@ -167,15 +167,16 @@ internal class SchemaFallbacks(
 
     /**
      * The body-less summary [VespaEventIndex.visitHeaders] reads. Missing on a schema deployed
-     * before it: the first such read is refused 400, marks it, and full documents are read
-     * instead, in the same pages.
+     * before it: the first such read is refused 400, parks it for [SELECT_RETRY_AFTER_MS], and
+     * full documents are read meanwhile. Parked, not off for good: a mirror started before the
+     * relay deployed the schema would otherwise read whole bodies, which is what the summary is
+     * for ([EventQuery.headersOnly]), until it restarted.
      */
-    @Volatile var headerSummaryAvailable = true
-        private set
+    val headerSummaryAvailable: Boolean get() = headerSummaryParkedUntil.get().let { it == NOT_PARKED || clock() - it >= 0 }
 
-    fun markHeaderSummaryMissing() {
-        headerSummaryAvailable = false
-    }
+    private val headerSummaryParkedUntil = AtomicLong(NOT_PARKED)
+
+    fun markHeaderSummaryMissing() = headerSummaryParkedUntil.set(clock() + SELECT_RETRY_AFTER_MS)
 
     fun isMissingHeaderSummary(e: IllegalArgumentException): Boolean = e.message?.contains("400") == true && e.message?.contains(EventYql.SUMMARY_HEADER) == true
 

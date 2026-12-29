@@ -472,14 +472,17 @@ object EventYql {
      * promises no order, and `order by created_at` is what lets Vespa's sorting degrader cut an
      * answer ([SORT_DEGRADING]) smaller than its match set.
      */
-    fun headersOnly(vq: VespaQuery): VespaQuery =
-        unordered(vq).let {
-            it.copy(
-                yql = it.yql.replaceFirst(SELECT_EVENT, "select * from "),
-                params = it.params + ("presentation.summary" to SUMMARY_HEADER),
-                select = it.select?.withFields(null),
-            )
-        }
+    fun headersOnly(vq: VespaQuery): VespaQuery = onHeaderSummary(unordered(vq))
+
+    /** [vq] projected to [SUMMARY_HEADER], in the order it asked for ([EventQuery.headersOnly]); one that asks for ids, not documents, as it is. */
+    fun onHeaderSummary(vq: VespaQuery): VespaQuery {
+        if ("presentation.summary" in vq.params || !vq.yql.startsWith(SELECT_EVENT)) return vq
+        return vq.copy(
+            yql = "select * from " + vq.yql.substring(SELECT_EVENT.length),
+            params = vq.params + ("presentation.summary" to SUMMARY_HEADER),
+            select = vq.select?.withFields(null),
+        )
+    }
 
     /** [vq] without its `order by created_at desc`, in both of its forms. */
     fun unordered(vq: VespaQuery): VespaQuery = vq.copy(yql = vq.yql.replace(TRAILING_ORDER, "$1"), select = vq.select?.unordered())
@@ -886,6 +889,7 @@ object EventYql {
             complete = q.complete,
             sampled = q.sampled,
             acceptsPartial = q.acceptsPartial,
+            headersOnly = q.headersOnly,
             shape = clauseShape(q),
             authorFilter = authorFilterOf(q),
             select = if (selectable(q)) SelectForm(q, SUMMARY_FIELD_LIST, newestFirst, q.limit) else null,
