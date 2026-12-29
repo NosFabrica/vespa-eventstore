@@ -613,6 +613,12 @@ class EngineGateTest {
         }
     }
 
+    /** [write] refused as a caller knows to send again: by its own proof, or before it by a gate that has already noticed (`isStoreRefusingWrites`). */
+    private suspend fun assertHeld(write: suspend () -> Unit) {
+        val refusal = assertNotNull(runCatching { write() }.exceptionOrNull(), "it was answered")
+        assertTrue(refusal is EngineRefusesWrites || (refusal is PartialAnswer && refusal.degradation == PartialAnswer.NOT_READY), "$refusal")
+    }
+
     /** The older version meets an address whose document is there, then one that seems empty because its node is gone. */
     @Test
     fun `at an address nothing is created while a node is gone`() {
@@ -629,11 +635,11 @@ class EngineGateTest {
                 assertEquals(setOf(docs[1].moved(1).id), index.putAllIfNewer(listOf(docs[1].moved(1), docs[0].moved(-2))))
 
                 mock.contentUnreachable = true
-                assertFailsWith<EngineRefusesWrites> { index.putAllIfNewer(docs.drop(2)) }
+                assertHeld { index.putAllIfNewer(docs.drop(2)) }
                 mock.contentUnreachable = false
                 withTimeout(20_000) { index.gate!!.awaitWrites() }
                 mock.contentUnreachable = true
-                assertFailsWith<EngineRefusesWrites> { index.putIfNewer(docs[2]) }
+                assertHeld { index.putIfNewer(docs[2]) }
                 mock.contentUnreachable = false
                 withTimeout(20_000) { index.gate!!.awaitWrites() }
                 assertEquals(2, index.count(EventQuery(kinds = listOf(30_382))), "neither was stored")
@@ -653,7 +659,7 @@ class EngineGateTest {
                 val newer = EventDoc("2".repeat(64), "a1".repeat(32), 1_700_000_001L, 30_382, listOf(listOf("d", "x")), "", "b2".repeat(32))
                 index.put(newer)
                 mock.contentUnreachable = true
-                assertFailsWith<EngineRefusesWrites> { index.put(newer.copy(id = "1".repeat(64), createdAt = newer.createdAt - 1)) }
+                assertHeld { index.put(newer.copy(id = "1".repeat(64), createdAt = newer.createdAt - 1)) }
             }
         }
         mock.stop()
