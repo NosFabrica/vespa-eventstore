@@ -4,6 +4,12 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A bucket move loses no search by parts of a word (2026-12)
+
+Only for a deployment that has moved author buckets between clusters (`BucketMove`). The move's copy left out the
+fields Vespa derives, so moved events were not found by a part of a word, with no error. `BucketMove.copy()` now
+writes them. **A move already made needs it once:** `BucketMove(url, from, to).derive()`, with the maps it was made with.
+
 ## Reads and writes are sized by bytes, not by rows (2026-12)
 
 Nothing to deploy. Vespa has no setting that bounds an answer's bytes, and its query container exits when its heap

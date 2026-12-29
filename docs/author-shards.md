@@ -260,7 +260,11 @@ collection.
    lands in both clusters.
 2. **`copy()`**: the moving buckets' events and reputation documents copied into the new
    cluster inside Vespa, by a document-API visit with `destinationCluster`. No document passes
-   through the tool. The copy overwrites, so a newer write that already landed there can be
+   through the tool. It also skips Vespa's indexing, so what the schema derives outside the
+   document (the trigram fields a part of a word is found by) is missing from every copy.
+   `copy()` therefore ends with `derive()`, which puts each copy that has text again through the
+   tool, by `route=<destination>`; before 2026-12-29 it did not, and a move made then is repaired
+   by running `BucketMove(url, from, to).derive()`. The copy overwrites, so a newer write that already landed there can be
    replaced by the older version, or a delete undone. Step 3 is what makes it exact.
 3. **`diff(repair = true)` until clean.** A write racing the copy can leave the new cluster
    short or stale. The source is complete and receives every write, so it is the reference. Each
@@ -360,6 +364,10 @@ be repaired. With the extra-document repair switched off, the IT fails.
   checks it under live writes).
 - **The diff got 2.3× faster** from fewer, larger batches: each batch re-reads both clusters, so
   it now sizes them from the copy's count against a fixed memory budget.
+- **Those copies were incomplete** (step 2 of "Moving buckets"). With `derive()` in it, `copy` ran at
+  2,751 docs/s on a corpus where every event has text (100,000 events, 69.6 k documents moving,
+  2026-12-29): the client's own put rate again for those, and no slower than before for events without.
+  Estimates made from 10,880 docs/s are too short by up to four times.
 - At the copy's 10,880 docs/s, a bucket of production (~945 M events, 1/256 per bucket, ~3.7 M
   documents) copies in ~6 minutes on hardware like this. That is a projection from one host,
   not a measurement.

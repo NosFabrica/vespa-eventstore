@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicLong
  *  2. [copy]: each moving bucket's events and reputation documents copied from the source
  *     cluster into the destination INSIDE Vespa (a document-API visit with `destinationCluster`).
  *     It overwrites, so a write racing it can be undone in the destination: step 3 is not optional.
+ *     It also skips Vespa's indexing, so it ends by writing the copies that need it again ([derive]).
  *  3. [diff] with repair, until clean: a write racing the copy can leave the destination wrong
  *     (a cell update overwritten by the older copy, a document partly created by a cell update,
  *     a delete undone by the copy). The source is complete and keeps receiving every write,
@@ -81,8 +82,8 @@ import java.util.concurrent.atomic.AtomicLong
  *     moved documents for extras and delete them from their new owner.
  *
  * Holds, per batch of buckets, the destination's ids (and reputation documents) in memory during
- * [diff], batches sized to a fixed budget from what [copy] counted. Copy and cleanup run inside
- * Vespa; only [diff]'s repairs go through the feed client, one document at a time.
+ * [diff], batches sized to a fixed budget from what [copy] counted. The copy itself and the cleanup
+ * run inside Vespa; [derive] and [diff]'s repairs go through the feed client.
  */
 class BucketMove(
     baseUrl: String,
@@ -167,12 +168,59 @@ class BucketMove(
         // Before the first document is read: anything written from here on may be what the copy
         // gets wrong, and [diff] reads it again.
         if (changedSince == null) changedSince = (System.currentTimeMillis() - clockMarginMs) * 1000
-        return counts { type, buckets, src, dst ->
-            val n = writeVisit(type, src, buckets, "&destinationCluster=${URLEncoder.encode(AuthorShards.clusterName(dst), "UTF-8")}", delete = false)
-            // Sizes [diff]'s batches; a document API that reported no count leaves the conservative default.
-            if (n > 0) seen[Triple(src, dst, type.doctype)] = n
-            n
+        derived = false
+        val copied =
+            counts { type, buckets, src, dst ->
+                val n = writeVisit(type, src, buckets, "&destinationCluster=${URLEncoder.encode(AuthorShards.clusterName(dst), "UTF-8")}", delete = false)
+                // Sizes [diff]'s batches; a document API that reported no count leaves the conservative default.
+                if (n > 0) seen[Triple(src, dst, type.doctype)] = n
+                n
+            }
+        derive()
+        return copied
+    }
+
+    /** Whether the destinations' copies have their derived fields ([derive]): what [finish] requires. */
+    @Volatile private var derived = false
+
+    /**
+     * Give the copies the fields the schema DERIVES (the trigram views, declared outside `document`).
+     * The server-side copy goes from content node to content node: it carries the document and
+     * bypasses the indexing that computes them, so a copy matched by none of them, with no error and
+     * a clean [diff] (2026-12-29: 166 of 421 events in a new cluster found by a part of a word).
+     *
+     * Each copy that has an input of one ([DERIVED_FROM]) is put again into its destination by
+     * `route`, which does go through indexing, and only while the destination still holds that event:
+     * a delete, or a newer version at the same address, is not undone. Returns how many it put.
+     *
+     * [copy] ends with it. Called by itself it repairs a move already made, whose [from] and [to]
+     * it is given, and may be run again at any time.
+     */
+    suspend fun derive(): Long {
+        val put = AtomicLong()
+        val events = types[0]
+        for ((pair, buckets) in pairs) {
+            visit(events, pair.second, buckets, "[document]", page = DERIVE_PAGE, where = DERIVED_FROM.joinToString(" or ") { "$EVENT_DOCTYPE.$it != null" }) { docs ->
+                val stored = docs.filter { it["fields"] is JsonObject }
+                feed
+                    .sendAll(stored) { doc ->
+                        val fields = doc.getValue("fields").jsonObject
+                        val id = fields["id"]?.jsonPrimitive?.content.orEmpty()
+                        val held = "$EVENT_DOCTYPE.id == \"${id.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+                        feed.client.put(
+                            DocumentId.of(events.namespace, events.doctype, idOf(doc)),
+                            "{\"fields\":${writable(fields)}}",
+                            OperationParameters
+                                .empty()
+                                .route(AuthorShards.clusterName(pair.second))
+                                .timeout(TIMEOUT)
+                                .testAndSetCondition(held),
+                        )
+                    }.forEach { if (it.await().type() == Result.Type.success) put.incrementAndGet() }
+            }
         }
+        derived = true
+        return put.get()
     }
 
     /**
@@ -392,6 +440,7 @@ class BucketMove(
      * the documents written to the sources in between removed too. What the two removals took.
      */
     suspend fun finish(deployFinal: suspend () -> Unit): Counts {
+        check(derived) { "finish() needs copy() or derive() to have ended first: the server-side copies lack what the schema derives until then" }
         check(lastDiffClean) { "finish() needs a clean diff() first: the destination must hold every moved document before the sources lose theirs" }
         finishing = true
         val before = cleanup()
@@ -452,10 +501,12 @@ class BucketMove(
         type: Type,
         cluster: Int,
         buckets: List<Int>,
+        /** A further condition on the documents, beside their buckets. */
+        where: String? = null,
     ): String =
         "${api.next()}/document/v1/${type.namespace}/${type.doctype}/docid" +
             "?cluster=${URLEncoder.encode(AuthorShards.clusterName(cluster), "UTF-8")}" +
-            "&selection=${URLEncoder.encode(to.bucketTest(type.keyField, buckets), "UTF-8")}" +
+            "&selection=${URLEncoder.encode(to.bucketTest(type.keyField, buckets).let { if (where == null) it else "($it) and ($where)" }, "UTF-8")}" +
             "&timeout=$SERVER_TIMEOUT_SECONDS&slices=$SLICES"
 
     /** What [copy] moved per (source, destination, type): [diff] sizes its batches from it. */
@@ -500,9 +551,11 @@ class BucketMove(
         buckets: List<Int>,
         fieldSet: String,
         extra: String = "",
+        page: Int = PAGE,
+        where: String? = null,
         onPage: suspend (List<JsonObject>) -> Unit,
     ) {
-        val base = visitBase(type, cluster, buckets) + "&fieldSet=${URLEncoder.encode(fieldSet, "UTF-8")}&wantedDocumentCount=$PAGE$extra"
+        val base = visitBase(type, cluster, buckets, where) + "&fieldSet=${URLEncoder.encode(fieldSet, "UTF-8")}&wantedDocumentCount=$page$extra"
         coroutineScope {
             (0 until SLICES)
                 .map { slice ->
@@ -575,27 +628,33 @@ class BucketMove(
         }
     }
 
-    private companion object {
-        const val REPUTATION = "reputation"
-        const val PAGE = 1024
+    internal companion object {
+        /** What `event.sd` derives a field from outside its `document` block (`BucketMoveSchemaTest` holds this to the schema). */
+        val DERIVED_FROM = listOf("name", "display_name", "about", "search_primary", "search_secondary", "search_text")
+
+        private const val REPUTATION = "reputation"
+        private const val PAGE = 1024
+
+        /** Whole documents a [derive] page asks for: small, since any of them may be large. */
+        private const val DERIVE_PAGE = 100
 
         /** Buckets per visit: each visit evaluates its selection over the whole source cluster. */
-        const val BATCH = 16
+        private const val BATCH = 16
 
         /** Documents one diff batch may hold in memory (ids, plus whole documents for reputation): ~200 MB of ids. */
-        const val DIFF_BUDGET = 2_000_000.0
+        private const val DIFF_BUDGET = 2_000_000.0
 
         /** How far the content nodes' clocks may run behind this client's ([changedSince]): generous, as it only widens a pass. */
-        const val CLOCK_MARGIN_MS = 10 * 60_000L
+        private const val CLOCK_MARGIN_MS = 10 * 60_000L
 
         /** Point reads [settle] keeps in flight. */
-        const val SETTLE_CONCURRENCY = 64
+        private const val SETTLE_CONCURRENCY = 64
 
         /** Ids [settle] starts coroutines for at a time, so millions of candidates are not millions of coroutines. */
-        const val SETTLE_CHUNK = 10_000
+        private const val SETTLE_CHUNK = 10_000
 
         /** A 64-bit hash of a document id (FNV-1a), for the per-bucket id-set digests. */
-        fun idHash(id: String): Long {
+        private fun idHash(id: String): Long {
             var h = -0x340d631b7bdddcdbL
             for (c in id) {
                 h = h xor c.code.toLong()
@@ -605,18 +664,18 @@ class BucketMove(
         }
 
         /** Concurrent slices of one visit: within the ~64-session ceiling that wedged a small node's document API (VespaVisits). */
-        const val SLICES = 8
-        const val SERVER_TIMEOUT_SECONDS = 90L
-        val TIMEOUT: Duration = Duration.ofSeconds(30)
+        private const val SLICES = 8
+        private const val SERVER_TIMEOUT_SECONDS = 90L
+        private val TIMEOUT: Duration = Duration.ofSeconds(30)
 
         /** The document id's specific part: what follows `id:<namespace>:<type>::`. */
-        fun idOf(doc: JsonObject): String = doc["id"]!!.jsonPrimitive.content.substringAfter("::")
+        private fun idOf(doc: JsonObject): String = doc["id"]!!.jsonPrimitive.content.substringAfter("::")
 
         /**
          * [fields] as a put takes them: a visit writes a tensor as `{"type": …, "cells": …}`, and the
          * type belongs to the schema, not the document.
          */
-        fun writable(fields: JsonObject): String =
+        private fun writable(fields: JsonObject): String =
             JsonObject(
                 fields.mapValues { (_, v) ->
                     if (v is JsonObject && "type" in v && ("cells" in v || "blocks" in v || "values" in v)) JsonObject(v - "type") else v
@@ -624,7 +683,7 @@ class BucketMove(
             ).toString()
 
         /** [e] with object keys sorted at every depth, so two equal documents compare equal as strings. */
-        fun canonical(e: JsonElement?): String =
+        private fun canonical(e: JsonElement?): String =
             when (e) {
                 null -> ""
                 is JsonObject -> e.entries.sortedBy { it.key }.joinToString(",", "{", "}") { (k, v) -> "\"$k\":${canonical(v)}" }
