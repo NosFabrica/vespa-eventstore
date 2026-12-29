@@ -173,7 +173,7 @@ internal class TrustExplain(
         val providers = if (acceptsPartial) recompute.servingProviderMap() else recompute.providerMap()
         val lens = providers.lensOf(pubkey)
         val stored = ProviderMap.providersOf(lists).lensOf(pubkey)
-        val cards = index.search(read(EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to listOf(pubkey)), limit = MAX_CARDS))).size
+        val cards = index.search(read(EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to listOf(pubkey)), limit = MAX_CARDS, headersOnly = true))).size
         val parent = reputations.get(pubkey)
         return Explanation(
             pubkey = pubkey,

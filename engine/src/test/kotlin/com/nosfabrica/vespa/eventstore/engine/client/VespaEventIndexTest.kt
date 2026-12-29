@@ -3412,6 +3412,73 @@ class VespaEventIndexTest {
             }
         }
 
+    /**
+     * A SEARCH FOR HEADERS IS THE SAME SEARCH WITHOUT THE BODIES: one request, off `eventheader`,
+     * in NIP-01 order, with a limit or without, by id, and past a deployed cap in pages. No request
+     * asks for a document with its body, which is the whole point: the bodies are what kills the
+     * engine, so dropping them here after the answer would fix nothing.
+     */
+    @Test
+    fun `a search for headers never asks the engine for a body`() =
+        runBlocking {
+            val about = "ec".repeat(32)
+            val cards = headerCards(130, about)
+            seedBulk(cards)
+            val whole = EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)), complete = true, headersOnly = true)
+            val asked =
+                listOf(
+                    whole,
+                    whole.copy(complete = false, acceptsPartial = true),
+                    whole.copy(complete = false, limit = 20),
+                    EventQuery(ids = cards.take(9).map { it.id }, kinds = listOf(30382), headersOnly = true),
+                    // Ids alone are a key lookup for a document, which reads the whole of it.
+                    EventQuery(ids = cards.take(9).map { it.id }, headersOnly = true),
+                )
+            for (q in asked) {
+                val before = mock.searchRequests.size
+                val got = index.search(q)
+                val sent = mock.searchRequests.drop(before)
+                assertEquals(reference.search(q), got, "$q")
+                assertTrue(got.isNotEmpty() && got.all { it.content.isEmpty() && it.sig.isEmpty() && it.dTag() == about }, "$q")
+                assertTrue(sent.filterNot { it.isIdTime() }.all { it["presentation.summary"] == EventYql.SUMMARY_HEADER }, "$q sent $sent")
+                if (q.limit == null) assertEquals(1, sent.size, "one answer")
+            }
+            // A page read as ids first and hydrated by id hydrates the headers alone.
+            VespaEventIndex(mock.url, tuning = ClientTuning(idFirst = true, idFirstMaxDirectHits = 0), dataBounds = false).use { idFirst ->
+                val q = whole.copy(complete = false, limit = 20)
+                val before = mock.searchRequests.size
+                assertEquals(reference.search(q), idFirst.search(q))
+                val sent = mock.searchRequests.drop(before)
+                assertTrue(sent.any { it.isIdTime() }, "ids first: $sent")
+                assertTrue(sent.filterNot { it.isIdTime() }.all { it["presentation.summary"] == EventYql.SUMMARY_HEADER }, "$sent")
+            }
+            VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false).use { capped ->
+                mock.refuseHitsAbove = 48
+                mock.hitsCap = 48
+                try {
+                    val before = mock.searchRequests.size
+                    assertEquals(reference.search(whole), capped.search(whole), "past the cap")
+                    assertTrue(
+                        mock.searchRequests
+                            .drop(before)
+                            .filterNot { it.isIdTime() }
+                            .all { it["presentation.summary"] == EventYql.SUMMARY_HEADER },
+                    )
+                } finally {
+                    mock.refuseHitsAbove = null
+                    mock.hitsCap = null
+                }
+            }
+            mock.rejectHeaderSummary = true
+            try {
+                VespaEventIndex(mock.url, dataBounds = false).use { old ->
+                    assertEquals(reference.search(whole), old.search(whole), "a schema without the summary: the same headers, off full documents")
+                }
+            } finally {
+                mock.rejectHeaderSummary = false
+            }
+        }
+
     /** A card removed between the pages is a set no single read ever saw: refused, typed, so the caller can fold again. */
     @Test
     fun `a header walk refuses a match set that moves between its pages`() =
@@ -5481,7 +5548,7 @@ class VespaEventIndexTest {
             seedStrategyCorpus(now)
             val q = EventQuery(kinds = listOf(1), authors = listOf(BUSY), limit = 10, nowSecs = now)
             val expected = reference.search(q).map { it.id }
-            VespaEventIndex(mock.url, tuning = ClientTuning(idFirstMaxDirectHits = 0)).use { zero ->
+            VespaEventIndex(mock.url, tuning = ClientTuning(idFirst = true, idFirstMaxDirectHits = 0)).use { zero ->
                 val modes = fetchModes()
                 val before = mock.searchRequests.size
                 assertEquals(expected, zero.search(q).map { it.id })

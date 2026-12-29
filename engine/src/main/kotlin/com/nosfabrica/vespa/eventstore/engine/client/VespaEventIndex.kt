@@ -1029,7 +1029,8 @@ class VespaEventIndex(
         // Pure-id recall bypasses /search/: each id is a direct document-API
         // key lookup (~35% faster than a search over the id attribute), which
         // is what a REQ-by-id and the bulk dedup preload both do.
-        if (query.isPureIdLookup()) return getByIds(query)
+        // Not for headers: a key lookup reads the whole document, body and all.
+        if (!query.headersOnly && query.isPureIdLookup()) return getByIds(query)
         // demoteGated BEFORE plan: once the gated-profile flag has flipped
         // (legacy schema), the demoted ranking-free query must regain the
         // recency profile / count-probe planner it would have had pre-gate.
@@ -1039,7 +1040,7 @@ class VespaEventIndex(
                     recallSummaries(q).mapNotNull { it.toDoc() }
                 }
             }
-        }
+        }.let { docs -> if (query.headersOnly) docs.map { it.header() } else docs }
     }
 
     /**
@@ -1112,7 +1113,7 @@ class VespaEventIndex(
         val docs =
             ids
                 .chunked(chunk)
-                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial) }
+                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial, query.headersOnly) }
                 .flatten()
                 .mapNotNull { it.toDoc() }
         if (query.complete) requireFound(ids.size, docs.size)
@@ -1472,7 +1473,7 @@ class VespaEventIndex(
                     // No `idtime` summary to read ties by: documents all the way, as id-first off.
                     return recallPage(q, planned, idOnly = false)
                 }
-            return completeDocuments(page, q.acceptsPartial)
+            return completeDocuments(page, q.acceptsPartial, q.headersOnly)
         }
         IngestStats.tick(FETCH_IDFIRST_STAGE)
         val page =
@@ -1498,7 +1499,7 @@ class VespaEventIndex(
             }
         // A page whose exact rerun read documents ([ExactRerunDocuments]) is whole but for
         // its tie reads' members; every other page is ids, and this hydrates it all.
-        return completeDocuments(page, q.acceptsPartial)
+        return completeDocuments(page, q.acceptsPartial, q.headersOnly)
     }
 
     /**
@@ -1566,11 +1567,12 @@ class VespaEventIndex(
     private suspend fun completeDocuments(
         page: List<VespaSummary>,
         acceptsPartial: Boolean,
+        headersOnly: Boolean,
     ): List<VespaSummary> {
         val missing = page.filter { it.isIdOnly() }
         if (missing.isEmpty()) return page
         val full = HashMap<String, VespaSummary>(missing.size * 2)
-        for (hit in hydrate(missing, acceptsPartial)) full[hit.id] = hit
+        for (hit in hydrate(missing, acceptsPartial, headersOnly)) full[hit.id] = hit
         return page.mapNotNull { if (!it.isIdOnly()) it else full[it.id] }
     }
 
@@ -1779,11 +1781,13 @@ class VespaEventIndex(
         page: List<VespaSummary>,
         /** The recall's [EventQuery.acceptsPartial]: a page served off part of the corpus hydrates under the same allowance. */
         acceptsPartial: Boolean,
+        /** The recall's [EventQuery.headersOnly]: no hydration of it reads a body either. */
+        headersOnly: Boolean = false,
     ): List<VespaSummary> {
         if (page.isEmpty()) return page
         val chunks = page.map { it.id }.chunked(HYDRATE_CHUNK)
         // The common page is one chunk: no fan-out machinery for it.
-        val fetched = if (chunks.size == 1) listOf(hydrateChunk(chunks[0], acceptsPartial)) else chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial) }
+        val fetched = if (chunks.size == 1) listOf(hydrateChunk(chunks[0], acceptsPartial, headersOnly)) else chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial, headersOnly) }
         val full = HashMap<String, VespaSummary>(page.size * 2)
         for (hits in fetched) for (hit in hits) full[hit.id] = hit
         return page.mapNotNull { full[it.id] }
@@ -1793,7 +1797,8 @@ class VespaEventIndex(
     private suspend fun hydrateChunk(
         ids: List<String>,
         acceptsPartial: Boolean,
-    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
+        headersOnly: Boolean = false,
+    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial, headersOnly).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
 
     /** [hydrateChunk]'s answer as the engine gave it; [headersOnly] reads the documents without their bodies ([headers]). */
     private suspend fun hydrateRoot(
@@ -1970,7 +1975,7 @@ class VespaEventIndex(
             lowest.size < need
         }
         val kept = lowest.sortedWith(DOCREF_NEWEST_FIRST).take(need).map { VespaSummary(id = it.id, createdAt = it.createdAt) }
-        val members = if (idsOnly) kept else hydrate(kept, second.acceptsPartial)
+        val members = if (idsOnly) kept else hydrate(kept, second.acceptsPartial, second.headersOnly)
         return TieGroup(members, maxOf(ties.size, total, lowest.size))
     }
 
@@ -3902,6 +3907,15 @@ class VespaEventIndex(
         hits: Int,
     ): VespaHttp.HttpResp {
         val built = asked.withDeadline(currentCoroutineContext()[EngineDeadline])
+        val headers = if (built.headersOnly && fallbacks.headerSummaryAvailable) EventYql.onHeaderSummary(built) else built
+        if (headers !== built) {
+            try {
+                return queryBodyAsIs(headers, hits)
+            } catch (e: IllegalArgumentException) {
+                if (!fallbacks.isMissingHeaderSummary(e)) throw e
+                fallbacks.markHeaderSummaryMissing()
+            }
+        }
         val vq = EventYql.onSummaryClass(built, fallbacks.eventSummaryAvailable)
         if (vq === built || vq.params["presentation.summary"] != EventYql.SUMMARY_EVENT) return queryBodyAsIs(vq, hits)
         return try {

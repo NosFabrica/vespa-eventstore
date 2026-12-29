@@ -518,7 +518,7 @@ internal class TrustRecompute(
                                 // Missing ids cost nothing: applyCards writes a
                                 // cell per card it HAS, the absent one's winner
                                 // already wrote its own, and the next round re-lists.
-                                val docs = IngestStats.timed("proj.fetch.page") { inner.search(EventQuery(ids = ids, kinds = listOf(UserAssertionEvent.KIND))) }
+                                val docs = IngestStats.timed("proj.fetch.page") { inner.search(EventQuery(ids = ids, kinds = listOf(UserAssertionEvent.KIND), headersOnly = true)) }
                                 applyCards(docs, providers.get())
                                 applied += docs.size
                             }

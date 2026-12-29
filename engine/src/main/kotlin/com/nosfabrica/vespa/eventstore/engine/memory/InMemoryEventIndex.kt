@@ -22,6 +22,7 @@ package com.nosfabrica.vespa.eventstore.engine.memory
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.Ranked
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.header
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
@@ -316,7 +317,8 @@ class InMemoryEventIndex(
         if ((query.limit ?: 1) <= 0) return emptyList()
         val c = Compiled(query)
         val hits = candidates(c).filter { c.matches(it) }.sortedWith(EventDoc.NEWEST_FIRST)
-        return query.limit?.let(hits::take) ?: hits
+        val served = query.limit?.let(hits::take) ?: hits
+        return if (query.headersOnly) served.map { it.header() } else served
     }
 
     override suspend fun count(query: EventQuery): Int {

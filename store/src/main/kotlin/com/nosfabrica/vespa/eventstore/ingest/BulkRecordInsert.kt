@@ -513,7 +513,7 @@ internal class BulkRecordInsert(
      * MORE than one version (a sweep that failed, see stage E) is read in full,
      * so the drift repair still sweeps every one. [WHOLE_DOC_KINDS] — the trust
      * projection's, whose removal reaction reads the replaced card or list —
-     * keep the full read.
+     * are read with their tags, but never their bodies ([EventQuery.headersOnly]).
      */
     private suspend fun readVersions(
         keys: Collection<Triple<Int, String, String?>>,
@@ -527,7 +527,7 @@ internal class BulkRecordInsert(
                 for ((kind, ks) in replaceable.groupBy { it.first }) {
                     ks.map { it.second }.distinct().chunked(CHECK_CHUNK).forEach { authors ->
                         val q = EventQuery(kinds = listOf(kind), authors = authors)
-                        add(if (kind in WHOLE_DOC_KINDS) ({ gate.withPermit { index.search(q) } }) else ({ versionReads.replaceable(kind, authors, gate) }))
+                        add(if (kind in WHOLE_DOC_KINDS) ({ gate.withPermit { index.search(q.copy(headersOnly = true)) } }) else ({ versionReads.replaceable(kind, authors, gate) }))
                     }
                 }
                 // Addressables recall PER (kind, author), never across authors:
@@ -545,7 +545,7 @@ internal class BulkRecordInsert(
                             // recall it. Go broad by (kind, author) — same fallback as
                             // putIfNewer and the mixed preload; bounded to one author.
                             listOfNotNull(EventQuery(kinds = listOf(kind), authors = listOf(author)).takeIf { ks.any { it.third.isNullOrEmpty() } })
-                    for (q in queries) add(if (kind in WHOLE_DOC_KINDS) ({ gate.withPermit { index.search(q) } }) else ({ versionReads.addressable(q, kind, author, gate) }))
+                    for (q in queries) add(if (kind in WHOLE_DOC_KINDS) ({ gate.withPermit { index.search(q.copy(headersOnly = true)) } }) else ({ versionReads.addressable(q, kind, author, gate) }))
                 }
             }
         val existing = HashMap<Triple<Int, String, String?>, MutableList<EventDoc>>()
@@ -633,7 +633,9 @@ internal class BulkRecordInsert(
 
     internal companion object {
         /**
-         * The kinds whose replaced versions are read WHOLE in stage D: the trust
+         * The kinds whose replaced versions are read with ALL THEIR TAGS in stage D, not as
+         * stubs, and still without the body ([EventQuery.headersOnly]; a batch replacing 150
+         * lists of 3 MB failed on a 512 MB query container, LargeBodyTrustReadsIT): the trust
          * projection's ([com.nosfabrica.vespa.eventstore.trust.TrustProjection]'s
          * `TRUST_KINDS`, which a test holds this to), whose removal reaction reads
          * the card's subject and the list's services off the document itself.

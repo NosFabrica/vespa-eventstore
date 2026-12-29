@@ -244,7 +244,7 @@ class DeletionsTest {
      * author and d), so reading the whole document — a deleted kind 3 is 50-500 KB of tags,
      * under the writer lock — bought nothing. Against the real client, every target is one GET of
      * the stub's attribute fields; only a trust kind, whose removal the projection reacts to by
-     * reading the document, is read again whole. The victims are the same: what the deletion's
+     * reading the document, is read again, with its tags and without its body. The victims are the same: what the deletion's
      * author owns (a gift wrap sent to them included), and not a kind 5, not another author's
      * event, not an untargeted sibling.
      */
@@ -279,8 +279,16 @@ class DeletionsTest {
             assertEquals(setOf(bobs.id, tombstone.id, sibling.id), index.search(EventQuery()).mapTo(HashSet()) { it.id })
             val sets = mock.documentGetFieldSets.toList()
             assertEquals(targets.size, sets.count { it == "event:id,pubkey,kind,created_at,owner" }, "one stub GET per target: $sets")
-            assertEquals(1, sets.count { it == null }, "and only the card read whole: $sets")
-            assertEquals(card.tags.map { it.toList() }, removed.single { it.id == card.id }.tags, "handed over whole, for the projection to react to")
+            assertEquals(0, sets.count { it == null }, "and no document read whole: $sets")
+            assertEquals(
+                "eventheader",
+                mock.searchRequests
+                    .last { "30382" in it.toString() }["presentation.summary"]
+                    .toString()
+                    .trim('"'),
+                "the card without its body",
+            )
+            assertEquals(card.tags.map { it.toList() }, removed.single { it.id == card.id }.tags, "handed over with its tags, for the projection to react to")
             val stub = removed.single { it.id == wrap.id }
             assertEquals(listOf(1059, bob, alice, 1_002L), listOf(stub.kind, stub.pubkey, stub.owner, stub.createdAt), "a stub carries what the match and removeDocs read")
             assertEquals(emptyList(), removed.single { it.id == follows.id }.tags, "and none of the tags")
