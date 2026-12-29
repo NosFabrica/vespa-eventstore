@@ -39,6 +39,7 @@ import com.nosfabrica.vespa.eventstore.engine.VersionCensus
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
+import com.nosfabrica.vespa.eventstore.engine.async.forEachBounded
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.header
@@ -1155,9 +1156,14 @@ class VespaEventIndex(
     /**
      * One page's worth is asked for first, so a match set that fits costs the one query it always
      * did; its count says whether there is more. Past that the ids are walked (attributes only)
-     * and the documents read by id a page at a time, ONE page in flight: the caller fans out over
-     * match sets ([QUERY_FANOUT] of them), and pages fanned out inside each would multiply it.
+     * and the documents the first page did not hold are read by id, a page a request.
      * [walkedIds] and [requireFound] refuse a set that moved meanwhile, as [readInPages] does.
+     *
+     * [headerPages] bounds the document reads of EVERY walk together. The derive runs
+     * [QUERY_FANOUT] walks at once, and pages fanned out inside each would multiply it; one page at
+     * a time per walk instead left a single dense chunk reading its pages one after another, with
+     * the trust gate held: 36,999 ordinary cards took ~1.4 s against ~0.95 s this way (and ~0.8 s
+     * as one answer), one content node, warm.
      */
     override suspend fun visitHeaders(
         query: EventQuery,
@@ -1167,21 +1173,31 @@ class VespaEventIndex(
         val whole = query.copy(complete = true)
         val built = EventYql.build(whole) ?: return
         val page = minOf(HEADER_PAGE, unboundedHits)
-        val answer = headers(built) { searchRootOnce(it, page, servedWhole = false) }
+        val answer = headerPages.withPermit { headers(built) { searchRootOnce(it, page, servedWhole = false) } }
         val first = if (authorClusters.sharded) distinctHits(answer) else answer
         val counted = first.fields.totalCount.toLong()
-        if (counted <= first.children.size) {
-            val docs = first.headerDocs()
-            if (docs.isNotEmpty()) onPage(docs)
+        val firstDocs = first.headerDocs()
+        // A hit without its document is a card the fold would miss.
+        requireFound(first.children.size, firstDocs.size)
+        if (counted <= firstDocs.size) {
+            if (firstDocs.isNotEmpty()) onPage(firstDocs)
             return
         }
         IngestStats.tick(HEADERS_PAGED_STAGE)
-        for (ids in walkedIds(whole, counted).chunked(page)) {
-            val docs = hydrateRoot(ids, acceptsPartial = false, headersOnly = true).headerDocs()
-            requireFound(ids.size, docs.size)
-            onPage(docs)
+        val rest = LinkedHashSet(walkedIds(whole, counted))
+        for (doc in firstDocs) {
+            if (!rest.remove(doc.id)) throw MatchSetMoved("a read that must see everything read ${doc.id} in its first page and did not walk it: the match set moved between them")
         }
+        onPage(firstDocs)
+        rest.chunked(page).forEachBounded(
+            QUERY_FANOUT,
+            produce = { ids -> headerPages.withPermit { hydrateRoot(ids, acceptsPartial = false, headersOnly = true).headerDocs() }.also { requireFound(ids.size, it.size) } },
+            consume = onPage,
+        )
     }
+
+    /** What every [visitHeaders] of this client may have in flight together, in pages of documents. Lazy: `open()` may still pin [QUERY_FANOUT]. */
+    private val headerPages by lazy { Semaphore(QUERY_FANOUT) }
 
     /** [ask] on the body-less summary, or on the full one where the schema has none ([SchemaFallbacks.headerSummaryAvailable]). */
     private suspend fun headers(
