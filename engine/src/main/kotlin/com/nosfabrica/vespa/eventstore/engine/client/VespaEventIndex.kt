@@ -1195,21 +1195,32 @@ class VespaEventIndex(
         coroutineScope {
             val pages = Semaphore(MOVE_PAGES)
             val working = Semaphore(MOVE_WORKING)
+
+            suspend fun move(ids: List<String>) {
+                pages.acquire()
+                launch {
+                    try {
+                        met.addAndGet(ids.size.toLong())
+                        moved.addAndGet(movePage(ids, settleMillis, proceed, working).toLong())
+                    } finally {
+                        pages.release()
+                    }
+                    onMoved(met.get(), moved.get())
+                }
+            }
+            // Full pages: a visit hands over a few dozen at a time, and each page is a wait of [settleMillis] whatever it holds.
+            var waiting = ArrayList<String>(MOVE_PAGE)
             visits.pages(ID_KEYED_REPLACEABLES, "$EVENT_DOCTYPE:id") { documents ->
-                for (ids in documents.map { it.id.substringAfterLast(":") }.chunked(MOVE_PAGE)) {
-                    pages.acquire()
-                    launch {
-                        try {
-                            met.addAndGet(ids.size.toLong())
-                            moved.addAndGet(movePage(ids, settleMillis, proceed, working).toLong())
-                        } finally {
-                            pages.release()
-                        }
-                        onMoved(met.get(), moved.get())
+                for (document in documents) {
+                    waiting += document.id.substringAfterLast(":")
+                    if (waiting.size == MOVE_PAGE) {
+                        move(waiting)
+                        waiting = ArrayList(MOVE_PAGE)
                     }
                 }
                 true
             }
+            if (waiting.isNotEmpty()) move(waiting)
         }
         return met.get() to moved.get()
     }

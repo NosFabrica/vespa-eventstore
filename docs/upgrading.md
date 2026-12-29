@@ -16,8 +16,8 @@ uses it works this way from now on. One that holds events is left exactly as it 
 1. **Upgrade or stop every process that opens this Vespa, first**: relay, sync, readers. A process on an
    older version does not see the move, and would look for events, and write them, where they no longer are.
 2. Call it once, from any process that writes. The others go on serving and writing. It waits three
-   minutes for them to notice, then walks the corpus at least twice; how long that takes on hundreds of
-   millions of events has not been measured. `documents.keying.stage` goes 0, 1, 2, 3.
+   minutes for them to notice, then walks the corpus at least twice; about 1,700 events a second
+   moved where one 4-core machine held Vespa and the client, 16 hours for 100 million. A larger cluster has not been measured. `documents.keying.stage` goes 0, 1, 2, 3.
 3. If it fails or its process dies, call it again: it goes on from what is left, and until then the store
    works, reading a stored version before it writes, as before. Two at once are refused.
 
