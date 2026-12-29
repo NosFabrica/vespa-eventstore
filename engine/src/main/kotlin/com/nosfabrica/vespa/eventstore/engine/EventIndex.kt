@@ -19,6 +19,8 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 package com.nosfabrica.vespa.eventstore.engine
+import com.nosfabrica.vespa.eventstore.engine.async.PUT_FANOUT
+import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.async.retryingSweep
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -536,6 +538,13 @@ interface EventIndex : AutoCloseable {
         if (existing.isNotEmpty() && !supersedesViaPut) retryingSweep { removeDocs(existing.map { doc.versionStub(it) }) }
         return true
     }
+
+    /**
+     * [putIfNewer] for many docs AT DISTINCT ADDRESSES, in no order: the ids stored. A caller
+     * holding several versions of one address sends them in separate calls. The real client,
+     * address-keyed, sends them as batches of conditional puts; this default is a call each.
+     */
+    suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> = docs.mapBounded(PUT_FANOUT) { doc -> doc.id.takeIf { putIfNewer(doc) } }.filterNotNullTo(HashSet())
 }
 
 /**

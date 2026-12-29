@@ -19,6 +19,7 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 package com.nosfabrica.vespa.eventstore.engine
+import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
@@ -816,7 +817,7 @@ class MockVespaEngine(
                                 .getValue("put")
                                 .jsonPrimitive.content
                                 .substringAfter("::")
-                        val holds = putIfConditionHolds(docId, condition, doc) ?: return Reply(400, """{"message":"mock: unsupported test-and-set condition '$condition'"}""")
+                        val holds = putIfConditionHolds(docId, condition, doc, create = op["create"]?.jsonPrimitive?.content == "true") ?: return Reply(400, """{"message":"mock: unsupported test-and-set condition '$condition'"}""")
                         if (!holds) failed += i
                     }
                 }
@@ -925,7 +926,13 @@ class MockVespaEngine(
         return Reply(200, JsonObject(root + ("root" to JsonObject(inner + ("errors" to Json.parseToJsonElement(errors))))).toString())
     }
 
+    /** Whether the gate finds the lid-space compaction marker stored. */
+    @Volatile var compactionMarked = false
+
     private fun searchAnswer(params: Map<String, String>): Reply {
+        if ("\"${EngineGate.COMPACTION_MARKER}\"" in params["yql"].orEmpty()) {
+            return Reply(200, """{"root":{"fields":{"totalCount":${if (compactionMarked) 1 else 0}},"coverage":{"coverage":100,"documents":1,"full":true,"nodes":1}}}""")
+        }
         PROFILE_ONLY_PARAMS.firstOrNull { it in params }?.let {
             return Reply(400, """{"message":"$it must be specified in a query profile."}""")
         }
@@ -1460,11 +1467,8 @@ class MockVespaEngine(
     private val conditionalPuts = Any()
 
     /**
-     * A test-and-set put: the one condition shape the client sends,
-     * `event.id == "<id>"` ([VespaEventIndex.putAllIfStored]), held as the
-     * engine holds it. The document at [docId] must exist and hold that event,
-     * or the answer is 412 and nothing is written. A missing document fails
-     * the condition too unless [create] is set, which that path never sets.
+     * A test-and-set put, held as the engine holds it: 412 and nothing written
+     * when the condition fails. A missing document fails it unless [create].
      * Any other condition is refused outright, so a new shape cannot pass
      * here on a semantics the mock does not have.
      */
@@ -1475,8 +1479,7 @@ class MockVespaEngine(
         create: Boolean,
         doc: EventDoc,
     ): Reply {
-        if (create) return Reply(400, """{"message":"mock: create=true with a condition is not modelled"}""")
-        val holds = putIfConditionHolds(docId, condition, doc) ?: return Reply(400, """{"message":"mock: unsupported test-and-set condition '$condition'"}""")
+        val holds = putIfConditionHolds(docId, condition, doc, create) ?: return Reply(400, """{"message":"mock: unsupported test-and-set condition '$condition'"}""")
         // Vespa 8.781.11, measured: 412 for a missing document and for one holding another
         // event alike, and nothing written in either case.
         return if (holds) {
@@ -1487,15 +1490,19 @@ class MockVespaEngine(
     }
 
     /**
-     * Write [doc] at [docId] iff the stored document there holds the event [condition] names
-     * (`event.id == "<id>"`, the one shape modelled): true when written, false when the
-     * condition failed (a missing document fails it), null for a shape the mock does not model.
+     * Write [doc] at [docId] iff [condition] holds there: true when written, false when it failed,
+     * null for a shape the mock does not model. The two it does: the stored document holds the event
+     * named (`event.id == "<id>"`), and it is older than [doc] (newest-wins, over an address-keyed [inner]).
      */
     private fun putIfConditionHolds(
         docId: String,
         condition: String,
         doc: EventDoc,
+        create: Boolean,
     ): Boolean? {
+        if (inner.supersedesViaPut && condition == "event.created_at < ${doc.createdAt} or (event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")") {
+            return if (create) runBlocking { inner.putIfNewer(doc) } else null
+        }
         val wanted = Regex("""^event\.id\s*==\s*"([0-9a-f]{64})"$""").find(condition.trim())?.groupValues?.get(1) ?: return null
         return synchronized(conditionalPuts) {
             val holds = runBlocking { inner.get(docId) }?.id == wanted

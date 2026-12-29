@@ -364,5 +364,7 @@ class MeteredEventIndex(
      */
     override suspend fun putAllIfStored(docs: List<EventDoc>): Set<String> = meter(PortCall.Put, docs.size.toLong()) { inner.putAllIfStored(docs) }
 
+    override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> = meter(PortCall.Put, docs.size.toLong()) { inner.putAllIfNewer(docs) }
+
     override fun close() = inner.close()
 }

@@ -243,6 +243,9 @@ class PartialAnswer(
          * moments before ([RecoverySettle]): its buckets may not be active yet.
          */
         const val SETTLING = "settling"
+
+        /** [SETTLING]'s sibling while an operator has Vespa compacting its lid space ([EngineGate.COMPACTION_MARKER]). */
+        const val COMPACTING = "compacting"
     }
 }
 
