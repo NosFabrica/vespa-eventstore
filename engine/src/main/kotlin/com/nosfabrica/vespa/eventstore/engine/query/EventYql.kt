@@ -248,8 +248,8 @@ object EventYql {
      * search where it costs 2ms at 100 (kinds 1/7/30023 over the 300k bench corpus, 2026-11-26),
      * and a limit-1 page needs one. The headroom is the same factor the band leaves under the
      * profile depth, for the same reason: max-hits is a target the engine may undershoot, and a
-     * cut that comes back short costs an exact rerun. Exactness is unchanged — a degraded page is
-     * accepted only when [VespaEventIndex] can prove it (full, one node, no boundary tie).
+     * cut that comes back short costs an exact rerun. Exactness does not rest on it: [VespaEventIndex]
+     * serves no answer the cut touched, and reads it again exact.
      */
     fun matchPhaseMaxHitsFor(limit: Int): Int = (limit.toLong() * MATCH_PHASE_HEADROOM).coerceIn(MATCH_PHASE_MIN_HITS.toLong(), MATCH_PHASE_MAX_HITS.toLong()).toInt()
 

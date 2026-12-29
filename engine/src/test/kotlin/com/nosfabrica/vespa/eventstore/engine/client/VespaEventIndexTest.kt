@@ -1646,8 +1646,7 @@ class VespaEventIndexTest {
     /**
      * max-hits is PER CONTENT NODE: on a multi-node cluster each node cuts at
      * its own threshold, so even a FULL degraded page can silently omit
-     * mid-page docs. Full-page acceptance is single-node only — a multi-node
-     * degraded page must be rerun exact regardless of fill.
+     * mid-page docs, and must be rerun exact regardless of fill.
      */
     @Test
     fun `a full match-phase page from a multi-node cluster is rerun exact`() =
@@ -1665,6 +1664,34 @@ class VespaEventIndexTest {
             } finally {
                 mock.matchPhaseUnderdeliver = 0
                 mock.matchPhaseNodes = 1
+            }
+        }
+
+    /**
+     * ONE NODE'S FULL PAGE IS RERUN TOO. A source that holds much of the corpus and went quiet has
+     * nothing among the newest documents the cut keeps, so its page is filled from the engine's first
+     * sample: full, untied, and without its newest events (`QuietAuthorFeedIT`).
+     */
+    @Test
+    fun `a full match-phase page from one node is rerun exact`() =
+        runBlocking {
+            val stored = (1..40).map { doc(kind = 1, at = 1_000L + it) }
+            seed(*stored.toTypedArray())
+            mock.matchPhaseUnderdeliver = 1_000 // as many as asked for...
+            mock.matchPhaseMiss = stored.takeLast(20).mapTo(HashSet()) { it.id } // ...and not the newest
+            try {
+                for (strategy in listOf(RecencyStrategy.MATCH_PHASE, RecencyStrategy.SPECULATIVE)) {
+                    for (direct in listOf(0, 200)) {
+                        VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = strategy, idFirstMaxDirectHits = direct).use { one ->
+                            for (q in listOf(EventQuery(kinds = listOf(1), limit = 6), gated(EventQuery(kinds = listOf(1), limit = 6)))) {
+                                assertEquals(stored.takeLast(6).reversed().map { it.id }, one.search(q).map { it.id }, "$strategy direct=$direct ${q.ranking}")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseMiss = emptySet()
             }
         }
 
