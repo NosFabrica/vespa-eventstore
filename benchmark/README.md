@@ -2627,6 +2627,20 @@ round trips per batch), every engine stage — `write` and `remove` included,
 which neither change touches — 10–15% slower in the later run, and the stages
 summing to the lock hold (no time of the commit's own).
 
+**Address-keyed puts, 100 per request (2026-12-29).** They were one request per card. Batched, with
+each card's newest-wins still decided by the engine, address keying went from slower than the default
+to the fastest path. The third run of 40,000 cards (`N=40000 RUNS=3`) on another box than the table
+above (4 cores, Vespa 8.763.13), one run per row:
+
+| mode | cards/s | removed ids Vespa holds after the 3 runs |
+|---|---:|---:|
+| read-then-supersede (default) | 3,111 | 80,000 |
+| address-keyed, a request per card | 2,669 | 0 |
+| address-keyed, batched | **5,731** | 0 |
+
+Vespa remembers a removed document for 14 days (`pruneremoveddocumentsage`), at about 38 bytes of memory
+and 48 of disk each (300,000 events stored and removed). A put over the same document removes nothing.
+
 **Address-keyed: the per-card bracket.** The bulk path replayed each address
 through `putIfNewer`, and the trust projection reacts per CALL: every card
 paid its own crash-ledger bracket and its own cell write. Per 1000-card batch

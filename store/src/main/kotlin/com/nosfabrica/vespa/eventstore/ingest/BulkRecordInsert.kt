@@ -21,7 +21,6 @@
 package com.nosfabrica.vespa.eventstore.ingest
 
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
-import com.nosfabrica.vespa.eventstore.engine.async.PUT_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.async.mapGated
@@ -357,20 +356,36 @@ internal class BulkRecordInsert(
 
         // Stage D — supersession per replaceable address.
         if (index.supersedesViaPut) {
-            // The address-keyed engine enforces newest-wins per put: replay each
-            // address's run through putIfNewer IN ORDER, identical to the
-            // per-event path (a loser comes back false and is REPLACED).
-            // Different addresses run concurrently; a single address stays
-            // sequential. putIfNewer writes replaceable winners itself; toPut
-            // carries only the regular events.
+            // The address-keyed engine enforces newest-wins per put. The answers are those of
+            // the per-event path, which offers an address's versions in order, in as few
+            // rounds: a version that loses to an earlier one of its run loses whatever is
+            // stored, and once one is stored every newer one of the run would be too, so only
+            // the last of them is written.
             IngestStats.timed("versions") {
-                // Conditional puts are writes — fan out much wider than QUERY_FANOUT
-                // (which is capped for searches) so they pipeline like the raw feed.
-                groups.entries.toList().mapBounded(PUT_FANOUT) { (_, idxs) ->
-                    for (i in idxs) {
-                        if (!index.putIfNewer(events[i].toDoc())) {
+                val runs =
+                    groups.values.mapTo(ArrayList()) { idxs ->
+                        val contenders = ArrayDeque<Int>()
+                        for (i in idxs) {
+                            val best = contenders.lastOrNull()?.let { events[it] }
+                            val e = events[i]
+                            if (best == null || e.createdAt > best.createdAt || (e.createdAt == best.createdAt && e.id < best.id)) {
+                                contenders += i
+                            } else {
+                                outcome[i] = IEventStore.InsertOutcome.Rejected(Rejections.REPLACED)
+                            }
+                        }
+                        contenders
+                    }
+                while (runs.isNotEmpty()) {
+                    val stored = index.putAllIfNewer(runs.map { events[it.first()].toDoc() })
+                    runs.removeAll { run ->
+                        val i = run.removeFirst()
+                        if (events[i].id in stored) {
+                            while (run.size > 1) run.removeFirst()
+                        } else {
                             outcome[i] = IEventStore.InsertOutcome.Rejected(Rejections.REPLACED)
                         }
+                        run.isEmpty()
                     }
                 }
                 // The condition refuses an IDENTICAL incumbent too, so a loser
