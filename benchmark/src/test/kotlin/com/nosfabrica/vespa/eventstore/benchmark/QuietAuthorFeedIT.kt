@@ -22,6 +22,7 @@ package com.nosfabrica.vespa.eventstore.benchmark
 
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
+import com.nosfabrica.vespa.eventstore.engine.client.ClientTuning
 import com.nosfabrica.vespa.eventstore.engine.client.RecencyStrategy
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
@@ -32,7 +33,11 @@ import org.junit.jupiter.api.Tag
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.wait.strategy.Wait
+import java.io.ByteArrayOutputStream
 import java.time.Duration
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -55,24 +60,53 @@ class QuietAuthorFeedIT {
             .use { vespa ->
                 vespa.start()
                 val url = "http://${vespa.host}:${vespa.getMappedPort(8080)}"
-                SchemaDeployer("http://${vespa.host}:${vespa.getMappedPort(19071)}").deployIfAbsent(url, zip = VespaApp.zipBytes(null))
+                val deployer = SchemaDeployer("http://${vespa.host}:${vespa.getMappedPort(19071)}")
+                deployer.deployIfAbsent(url, zip = VespaApp.zipBytes(null))
                 val quiet = notes(QUIET, 20_000, NOW - 3 * DAY)
                 val feed = quiet.sortedWith(compareByDescending<EventDoc> { it.createdAt }.thenBy { it.id }).map { it.id }
                 runBlocking {
                     VespaEventIndex(url).use { it.putAll((quiet + notes(BUSY, 20_000, NOW)).shuffled(Random(3))) }
                     val wrong = ArrayList<String>()
-                    for (strategy in listOf(RecencyStrategy.SPECULATIVE, RecencyStrategy.MATCH_PHASE)) {
-                        VespaEventIndex(url, recencyStrategy = strategy).use { index ->
-                            // Twice: the first read of a shape learns what the second one plans from.
-                            for (limit in List(2) { listOf(1, 5, 20, 100, 500) }.flatten()) {
-                                val got = index.search(EventQuery(authors = listOf(QUIET), kinds = listOf(1), limit = limit)).map { it.id }
-                                if (got != feed.take(limit)) wrong += "$strategy limit $limit: ${(got - feed.take(limit).toSet()).size} rows wrong"
+
+                    suspend fun read(
+                        deployment: String,
+                        limits: List<Int>,
+                        tuning: ClientTuning,
+                    ) {
+                        for (strategy in listOf(RecencyStrategy.SPECULATIVE, RecencyStrategy.MATCH_PHASE)) {
+                            VespaEventIndex(url, recencyStrategy = strategy, tuning = tuning).use { index ->
+                                // Twice: the first read of a shape learns what the second one plans from.
+                                for (limit in List(2) { limits }.flatten()) {
+                                    val got = runCatching { index.search(EventQuery(authors = listOf(QUIET), kinds = listOf(1), limit = limit)).map { it.id } }
+                                    val rows = got.getOrNull()
+                                    if (rows != feed.take(limit)) wrong += "$deployment, $strategy, limit $limit: ${rows?.let { "${(it - feed.take(limit).toSet()).size} rows wrong" } ?: got.exceptionOrNull()}"
+                                }
                             }
                         }
                     }
+                    read("as shipped", listOf(1, 5, 20, 100, 500), ClientTuning())
+                    // A deployment that caps what a request may ask for: Vespa then cuts the exact
+                    // read's sort too, once its span holds more than the cap can.
+                    deployer.awaitConverged(SchemaDeployer.generationOf(deployer.deploy(capped(VespaApp.zipBytes(null)))))
+                    read("capped", listOf(1, 5, 20, 100), ClientTuning(unboundedHits = CAP))
                     assertEquals(emptyList(), wrong)
                 }
             }
+    }
+
+    /** The package with its query profile capped at [CAP] hits. */
+    private fun capped(zip: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { to ->
+            ZipInputStream(zip.inputStream()).use { from ->
+                for (entry in generateSequence { from.nextEntry }) {
+                    to.putNextEntry(ZipEntry(entry.name))
+                    val bytes = from.readBytes()
+                    to.write(if (entry.name.endsWith("query-profiles/default.xml")) bytes.decodeToString().replace("${Int.MAX_VALUE}", "$CAP").encodeToByteArray() else bytes)
+                }
+            }
+        }
+        return out.toByteArray()
     }
 
     private fun notes(
@@ -88,7 +122,8 @@ class QuietAuthorFeedIT {
 
     private companion object {
         const val DAY = 86_400L
-        const val NOW = 1_700_000_000L
+        const val CAP = 300
+        val NOW = System.currentTimeMillis() / 1000
         val QUIET = "a1".repeat(32)
         val BUSY = "b2".repeat(32)
     }

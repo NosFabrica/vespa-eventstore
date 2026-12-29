@@ -1649,6 +1649,13 @@ class VespaEventIndex(
         }
     }
 
+    /** Set when a page query under it was cut and read again exact ([recallRoot]). */
+    private class CutPage : AbstractCoroutineContextElement(CutPage) {
+        @Volatile var seen = false
+
+        companion object Key : CoroutineContext.Key<CutPage>
+    }
+
     /**
      * [block] with no documents rerun once a speculative read has [carried] rows from a short
      * attempt. Those rows are ids, hydrated whatever the next page reads, so a documents rerun
@@ -2253,7 +2260,16 @@ class VespaEventIndex(
             }
             if (recalled is RecencyWindowMemory.Recall.Narrow) {
                 outcome("recalled.narrow")
-                return@timed recallPage(planner.shipped(q), planned = true, idOnly = idOnly, shape = shape, coldSlack = MIN_TIE_SLACK, leased = narrowLease(firstLease))
+                val cut = CutPage()
+                val page = withContext(cut) { recallPage(planner.shipped(q), planned = true, idOnly = idOnly, shape = shape, coldSlack = MIN_TIE_SLACK, leased = narrowLease(firstLease)) }
+                // A page the engine cut cost two queries, and would each time. One that a window
+                // inside the narrow horizon proves is read from that window next time.
+                val span = if (cut.seen && page.size >= limit) minusSaturated(anchor, page[limit - 1].createdAt) else null
+                if (span != null && span <= RecencyPlanner.NARROW_HORIZON) {
+                    outcome("recalled.busy")
+                    learn(shape, RecencyWindowMemory.Recall.Window(RecencyPlanner.learnedWindow(span), limit))
+                }
+                return@timed page
             }
             // A COLD read (nothing remembered for its exact shape) of a family whose
             // cold reads vote narrow: the unwindowed read alone, as a remembered
@@ -2465,6 +2481,7 @@ class VespaEventIndex(
      * `partial` (an attempt the engine cut), `window` (past MAX_WINDOW) — and
      * `recalled.window` / `recalled.narrow` when [RecencyWindowMemory] supplied
      * the start (a remembered window) or skipped the attempts (a narrow shape),
+     * `recalled.busy` when such a skipped read was cut and its page proved a window,
      * `prior.narrow` when a cold read skipped them on its family's vote
      * ([NarrowPrior]), and `prior.busy` when that read's page proved a window.
      * With `recency.speculative` (every read, timed) and `.attempt` (every
@@ -2638,6 +2655,7 @@ class VespaEventIndex(
         val root = searchRoot(vq, hits = hitsFor(q), limitless = q.limit == null)
         val matchPhased = vq.ranking == EventYql.RANK_RECENCY || vq.ranking == EventYql.RANK_RECENCY_GATED
         if (matchPhased && root.coverage.matchPhaseDegraded) {
+            currentCoroutineContext()[CutPage]?.seen = true
             val timestamps = root.children.mapNotNull { it.fields?.createdAt }
             val oldest = timestamps.minOrNull()
             val exactRanking = if (vq.ranking == EventYql.RANK_RECENCY_GATED) EventYql.RANK_RECENCY_GATED_EXACT else EventYql.RANK_UNRANKED
@@ -2711,8 +2729,11 @@ class VespaEventIndex(
             // an old serving schema 400s — same net as search().
             fallbacks.withProfileFallback(qn) { q ->
                 val vq = EventYql.build(q) ?: return@withProfileFallback emptyList()
-                searchRoot(vq, hits = q.limit ?: DEFAULT_SCORED_HITS)
-                    .children
+                // A recency page may be cut, and [recallRoot] serves no cut one.
+                val root = if (q.limit != null && q.isRecencyOrdered()) recallRoot(q) else searchRoot(vq, hits = q.limit ?: DEFAULT_SCORED_HITS)
+                root
+                    ?.children
+                    .orEmpty()
                     .mapNotNull { hit -> hit.fields?.let { f -> f.toDoc()?.let { ScoredHit(it, hit.relevance, tierOf(f.matchfeatures)) } } }
             }
         }
