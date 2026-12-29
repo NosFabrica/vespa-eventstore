@@ -4200,6 +4200,7 @@ class VespaEventIndex(
                     if (form.newestFirst) sink.writeUtf8(",\"sorting\":\"-created_at\"")
                     sink.writeUtf8(",\"hits\":").writeJsonString((form.limit ?: hits).toString())
                 }
+                if (hits > 0) sink.writeUtf8(WHOLE_TOP_K)
                 sink.writeUtf8(",\"ranking\":").writeJsonString(vq.ranking)
                 // Vespa's own split of the time it spent. Asked for only when
                 // somebody is listening, so a store with no ledger sends the
@@ -4904,6 +4905,15 @@ class VespaEventIndex(
 
         /** The wait before each such ask, times the asks already made: the first goes at once. */
         private const val REMOVED_HIT_WAIT_MS = 10L
+
+        /**
+         * EVERY NODE IS ASKED FOR THE WHOLE PAGE. By default Vespa asks each content node only for
+         * the share of the hits it expects there if documents are spread evenly, and a node holding
+         * more than its share is cut WITHOUT A SIGN: full coverage, no error, fewer hits. Measured
+         * on two nodes: of 100 ids all on one, 75 came back. A small store is spread that unevenly
+         * by itself. What it costs is the merge of each node's page of ids, not of documents.
+         */
+        private const val WHOLE_TOP_K = ",\"dispatch.topKProbability\":\"1.0\""
 
         /** The most values [distinctTagIndexValues] answers with; a relay's lists name tens of thousands of relays. */
         internal const val MAX_DISTINCT_VALUES = 200_000

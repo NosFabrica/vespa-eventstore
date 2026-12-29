@@ -133,6 +133,20 @@ class ByteSizedReadsTest {
             assertEquals(60, parts.size)
         }
 
+    /** Without it a node holding more than its even share of the hits is cut, and nothing in the answer says so ([VespaEventIndex]). */
+    @Test
+    fun `every read asks each node for the whole page`() =
+        runBlocking {
+            unsized.putAll(List(60) { doc(content = "pizza $it") })
+            val before = mock.searchRequests.size
+            index.search(EventQuery(kinds = listOf(1), limit = 60))
+            index.searchIds(EventQuery(search = "pizza"))
+            index.visitIds(EventQuery(kinds = listOf(1))) { true }
+            val asked = mock.searchRequests.drop(before).filter { it["hits"] != "0" }
+            assertTrue(asked.size >= 5, "${asked.size}")
+            assertEquals(setOf<String?>("1.0"), asked.mapTo(HashSet()) { it["dispatch.topKProbability"] })
+        }
+
     /** What a NIP-50 snapshot and an overlapping COUNT keep of a search: they read every document it matched. */
     @Test
     fun `the ids of a search are read without a document`() =

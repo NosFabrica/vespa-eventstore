@@ -25,6 +25,10 @@ Also read without what was thrown away: a NIP-77 snapshot or an overlapping COUN
 documents; a deletion reads only the targets its author owns; readers waiting for the provider lists after a 10040
 write share one read of them; and the topical-intent cache keeps a digest of a search, not its text.
 
+- **A read across several content nodes could come back short, and no longer does.** Vespa asks each node only for
+  the hits it expects there if documents are spread evenly, and cuts the rest with full coverage and no error: 75 of
+  100 ids that all sat on one of two nodes. Every search now asks each node for the whole page
+  (`dispatch.topKProbability`). This was so before this release too, likeliest on small or unevenly spread stores.
 - **More, smaller queries** on the pulse where documents are large; `search.split` counts the reads that were split.
 - **What this does not bound**: a single huge event, read, stored or hidden among small ones. The relay's
   `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do. The bytes in flight are counted per client, not across processes.
