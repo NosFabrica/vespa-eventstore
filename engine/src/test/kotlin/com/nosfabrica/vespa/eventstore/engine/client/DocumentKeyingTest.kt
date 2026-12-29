@@ -20,13 +20,20 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.client.DocumentKeying.Stage
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /** The stage a process acts on, against the one the store's marker is at: what [AddressKeyMigration]'s notice relies on. */
@@ -74,6 +81,34 @@ class DocumentKeyingTest {
             marker = Stage.MOVING
             keying.refresh(strict = true)
             assertTrue(keying.dual && keying.writesAddresses)
+        }
+
+    @Test
+    fun `a search neither waits for another's read of the marker nor repeats one that just failed`() =
+        runBlocking<Unit> {
+            val answer = CompletableDeferred<Stage?>()
+            val slow =
+                DocumentKeying(Stage.EVENT_ID, leaseMillis = 100, clock = { now }) {
+                    reads++
+                    // Under a closed gate this read is refused, not parked with everyone behind it.
+                    assertNotNull(currentCoroutineContext()[WriterLockHeld.Key])
+                    answer.await()
+                }
+            val writer = launch(start = CoroutineStart.UNDISPATCHED) { slow.refresh(strict = true) }
+            withTimeout(5_000) { slow.refresh(strict = false) }
+            assertEquals(1, reads)
+            answer.complete(Stage.PREPARING)
+            writer.join()
+            assertEquals(Stage.PREPARING, slow.stage)
+
+            val keying = keying()
+            down = true
+            reads = 0
+            repeat(5) { keying.refresh(strict = false) }
+            assertEquals(1, reads)
+            now += DocumentKeying.RETRY_MILLIS
+            keying.refresh(strict = false)
+            assertEquals(2, reads)
         }
 
     @Test

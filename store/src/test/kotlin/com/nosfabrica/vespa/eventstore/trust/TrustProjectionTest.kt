@@ -1621,6 +1621,26 @@ class TrustProjectionTest {
             assertEquals(serviceCells(service to 87), reps.get(subject)?.influenceScores, "a kind 5 of the stale version keeps the newest card's cell")
         }
 
+    /** Address-keyed, a removal takes the version it names: another process replaced this one after the kind 5 read it. */
+    @Test
+    fun `removing a card that was replaced meanwhile keeps its successor's cell`() =
+        runBlocking {
+            val inner = InMemoryEventIndex(supersedesViaPut = true)
+            val reps = InMemoryReputationIndex()
+            val projection = TrustProjection(inner, reps)
+            val st = NostrSemanticsStore(projection, relay = RelayUrlNormalizer.normalize("ws://localhost:7779"))
+            st.insert(list10040())
+            val replaced = card(rank = 10, at = 100)
+            st.insert(replaced)
+            val newest = card(rank = 87, at = 200)
+            st.insert(newest)
+
+            projection.removeDocs(listOf(replaced.toDoc()))
+
+            assertEquals(newest.id, inner.get(newest.id)?.id)
+            assertEquals(serviceCells(service to 87), reps.get(subject)?.influenceScores)
+        }
+
     /**
      * A SERVICE WALK LANDS THE NEWEST VERSION'S CELL. The walk lists a
      * service's cards newest first and applies them a page at a time, in that

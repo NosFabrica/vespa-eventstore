@@ -44,6 +44,10 @@ class KeyingMarker(
     @Volatile
     private var mayBeEmpty = adoptsEmpty
 
+    /** Null until known: whether a store without a marker holds events at their address all the same. */
+    @Volatile
+    private var addressed: Boolean? = null
+
     suspend fun read(): DocumentKeying.Stage? = reputations.get(KEY)?.let { doc -> DocumentKeying.Stage.entries.lastOrNull { ServiceKey(it.key) in doc.influenceScores } }
 
     suspend fun write(stage: DocumentKeying.Stage) = reputations.put(ReputationDoc(KEY, mapOf(ServiceKey(stage.key) to 1)))
@@ -51,9 +55,24 @@ class KeyingMarker(
     /**
      * [read], having marked an empty store [DocumentKeying.Stage.ADDRESS] first when this process is about to write to it.
      * Not for a read: whether a store is empty is only known once all of it answers, and a read may be served before that.
+     *
+     * No marker is not proof of event ids: it may be lost, or the store was run with `VESPA_ADDRESS_KEYED=1` and no longer is.
+     * Taken for event ids, every new version would land beside the old one. Such a store is [DocumentKeying.Stage.MOVING] to
+     * this process, which is right whatever the mix, until [AddressKeyMigration] settles it.
      */
     suspend fun load(writing: Boolean): DocumentKeying.Stage? {
         read()?.let { return it }
+        if (addressed == null) {
+            try {
+                addressed = index.holdsAddressKeys()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // A read is served as before by a store that cannot answer this yet; a write is not guessed at.
+                if (writing) throw e
+            }
+        }
+        if (addressed == true) return DocumentKeying.Stage.MOVING
         if (!mayBeEmpty || !writing) return null
         if (!index.isEmpty()) {
             mayBeEmpty = false

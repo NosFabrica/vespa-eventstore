@@ -21,7 +21,6 @@
 package com.nosfabrica.vespa.eventstore.benchmark
 
 import com.nosfabrica.vespa.eventstore.VespaEventStore
-import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
 import com.nosfabrica.vespa.eventstore.engine.client.AddressKeyMigration
 import com.nosfabrica.vespa.eventstore.engine.client.DocumentKeying
@@ -150,7 +149,8 @@ class AddressKeyMigrationIT {
                                                     folds.incrementAndGet()
                                                 } catch (_: PartialAnswer) {
                                                     refusals.incrementAndGet()
-                                                } catch (_: MatchSetMoved) {
+                                                } catch (_: IllegalArgumentException) {
+                                                    // A match set that moved, or an answer Vespa itself does not call whole.
                                                     refusals.incrementAndGet()
                                                 }
                                             }
@@ -200,6 +200,21 @@ class AddressKeyMigrationIT {
                     assertNull(mover.index.get(doc.id))
                     assertEquals(0, mover.migration().run(), "and a second run has nothing to do")
                     assertNull(mover.reputations.get(AddressKeyMigration.CLAIM))
+
+                    // Its marker lost, or never written by a store run with the setting: a new process still does not take
+                    // the replaceables for id-keyed, whose new versions would land beside the old.
+                    mover.reputations.remove(KeyingMarker.KEY)
+                    Process(url).use { late ->
+                        val (i, held) = expected.entries.last().toPair()
+                        assertEquals(held.id, late.index.get(held.id)?.id)
+                        assertEquals(Stage.MOVING, late.keying.stage)
+                        val next = held.copy(id = version(i, 9_999).id, createdAt = held.createdAt + 1)
+                        assertTrue(late.index.putIfNewer(next))
+                        assertNull(mover.index.get(held.id))
+                        assertEquals(0, late.migration().run())
+                        assertEquals(Stage.ADDRESS, late.marker.read())
+                        assertEquals(expected.size - 1 + folded.size + notes.size, documentIds(url).size)
+                    }
                 }
             }
         }

@@ -20,11 +20,11 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -77,6 +77,10 @@ class DocumentKeying(
 
     private val refreshing = Mutex()
 
+    /** Until when, after a marker that could not be read, a search does not ask again. */
+    @Volatile
+    private var quietUntil = Long.MIN_VALUE
+
     val stage: Stage get() = read.stage
 
     /** A stored event may be at its event id, at its address or, for a moment, at both. */
@@ -88,7 +92,10 @@ class DocumentKeying(
     /**
      * Read the marker again if the lease on the last answer is up. [strict], for whatever writes, or decides by document
      * id: a marker that cannot be read fails the call, since the stage may have moved on. A search finds an event under
-     * either id, so it goes on with the stage it has. [writing] before a put.
+     * either id, so it goes on with the stage it has: at once while another call is asking, and for [RETRY_MILLIS] after one
+     * failed, or every search would wait in turn for a marker that does not answer. [writing] before a put.
+     *
+     * [load] runs as under a writer lock ([WriterLockHeld]): others wait for it, so a closed gate has to fail it, not park it.
      */
     suspend fun refresh(
         strict: Boolean,
@@ -96,17 +103,23 @@ class DocumentKeying(
     ) {
         val load = load ?: return
         // [load] may itself ask the index it is loading for.
-        if (current(writing) || currentCoroutineContext()[LoadingKey] != null) return
-        refreshing.withLock {
-            if (current(writing)) return
+        if (isCurrent(writing) || currentCoroutineContext()[LoadingKey] != null) return
+        if (strict) {
+            refreshing.lock()
+        } else if (clock() < quietUntil || !refreshing.tryLock()) {
+            return
+        }
+        try {
+            if (isCurrent(writing)) return
             // Before the read: the lease runs from when the answer can still have been true.
             val asked = clock()
             val marker =
                 try {
-                    withContext(Loading) { load(writing) }
+                    withContext(Loading + WriterLockHeld) { load(writing) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    quietUntil = clock() + RETRY_MILLIS
                     if (strict) throw e
                     return
                 }
@@ -114,6 +127,8 @@ class DocumentKeying(
             // Never back: a marker gone missing is a lost document, and the events have not moved back with it.
             val stage = if (marker == null || (before.marked && marker < before.stage)) before.stage else marker
             read = Read(stage, asked, before.marked || marker != null, before.writing || writing)
+        } finally {
+            refreshing.unlock()
         }
     }
 
@@ -121,13 +136,16 @@ class DocumentKeying(
 
     private object LoadingKey : CoroutineContext.Key<Loading>
 
-    private fun current(writing: Boolean): Boolean {
+    /** Whether [refresh] would ask nothing. */
+    internal fun isCurrent(writing: Boolean): Boolean {
         val r = read
         return (r.marked && r.stage == Stage.ADDRESS) || (r.at != null && clock() - r.at < leaseMillis && (r.writing || !writing))
     }
 
     companion object {
         const val LEASE_MILLIS = 10_000L
+
+        const val RETRY_MILLIS = 1_000L
 
         /** The stage [addressKeyed] names, and no marker: a store whose keying nothing coordinates. */
         fun fixed(addressKeyed: Boolean) = DocumentKeying(if (addressKeyed) Stage.ADDRESS else Stage.EVENT_ID)

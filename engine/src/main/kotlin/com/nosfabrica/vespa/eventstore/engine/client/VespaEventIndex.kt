@@ -500,6 +500,16 @@ class VespaEventIndex(
     /** The document id [doc] is WRITTEN under: its address when replaceables are stored there, else its event id. */
     private fun docIdOf(doc: EventDoc): String = if (keying.writesAddresses) doc.addressDocId() ?: doc.id else doc.id
 
+    /**
+     * [DocumentKeying.refresh] for what depends on the answer. A closed gate is waited out, or refused, HERE, as the
+     * operation itself would be, and not by the one asking the marker for everybody.
+     */
+    private suspend fun askKeying(writing: Boolean = false) {
+        if (keying.isCurrent(writing)) return
+        gate?.admitRead(whole = false)
+        keying.refresh(strict = true, writing)
+    }
+
     // ---- get / put / remove -------------------------------------------------
 
     init {
@@ -548,17 +558,21 @@ class VespaEventIndex(
         // never reaches a url: kind-5 targets arrive here having passed only
         // quartz's length check.
         if (!Hex.isHexKey(id)) return null
-        keying.refresh(strict = true)
+        askKeying()
         // Not at its event id: a replaceable is at its address, and the id attribute says which.
         return getAt(id) ?: if (idKeyed) null else searchById(id)
     }
 
     /** The document whose id is the event id [id], or null when there is none there. */
-    private suspend fun getAt(id: String): EventDoc? {
+    private suspend fun getAt(
+        id: String,
+        onBytes: (Long) -> Unit = {},
+    ): EventDoc? {
         gate?.admitRead(whole = false)
         val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
+        onBytes(resp.size)
         return resp.decode(VESPA_JSON, DocEnvelope.serializer()).fields?.toDoc(withNearState = true)
     }
 
@@ -568,7 +582,7 @@ class VespaEventIndex(
      * for a read that drops them. Counted against [documentBytes], like any document read.
      */
     private suspend fun getEvent(id: String): EventDoc? {
-        keying.refresh(strict = true)
+        askKeying()
         return getEventAt(id) ?: if (idKeyed) null else searchById(id)
     }
 
@@ -624,14 +638,19 @@ class VespaEventIndex(
      * thousands of tags are neither read, sent nor parsed. The answers are [get]'s: a real 404 is
      * absent, a 200 is stored, anything else is refused.
      *
-     * Address-keyed, an id is not a docid, so each is resolved by the id attribute as [get]
-     * resolves it, whole, and stripped: no attribute-only summary carries kind and author.
+     * Address-keyed, a replaceable is not at its event id: those not found there are read together by
+     * the id attribute, without their bodies, and stripped: no attribute-only summary carries kind and author.
      */
     override suspend fun stubs(ids: List<String>): List<EventDoc> {
         val hexes = ids.distinct().filter(Hex::isHexKey)
-        keying.refresh(strict = true)
-        if (!idKeyed) return hexes.mapBounded(STUB_GET_FANOUT) { searchById(it)?.removalStub(withDTag = true) }.filterNotNull()
-        return hexes.mapBounded(STUB_GET_FANOUT) { stub(it) }.filterNotNull()
+        askKeying()
+        val at = hexes.mapBounded(STUB_GET_FANOUT) { stub(it) }.filterNotNull()
+        if (idKeyed) return at
+        // One found at its event id with a `d` tag to it is being moved: read again below, since a removal needs the tag.
+        val whole = at.filterNot { it.kind.isAddressable() }
+        val found = whole.mapTo(HashSet()) { it.id }
+        val elsewhere = hexes.filter { it !in found }.chunked(HYDRATE_CHUNK)
+        return whole + elsewhere.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.flatten().mapNotNull { it.toDoc()?.removalStub(withDTag = true) }
     }
 
     /** One id's [removalStub] off the document API, or null when it is not stored. */
@@ -749,7 +768,7 @@ class VespaEventIndex(
     private fun putsConditionally(doc: EventDoc) = keying.writesAddresses && doc.addressOrNull() != null && Hex.isHexKey(doc.id)
 
     override suspend fun put(doc: EventDoc) {
-        keying.refresh(strict = true, writing = true)
+        askKeying(writing = true)
         if (putsConditionally(doc)) return putAll(listOf(doc))
         if (putDirect(doc)) return
         awaitPuts(listOf(doc), listOf(feed.send { putOp(doc) }))
@@ -853,7 +872,7 @@ class VespaEventIndex(
      * is why every operation here is handed over through [VespaFeed.sendAll].
      */
     override suspend fun putAll(docs: List<EventDoc>) {
-        keying.refresh(strict = true, writing = true)
+        askKeying(writing = true)
         val (contested, plain) = docs.partition(::putsConditionally)
         // One version of each address: what the newest-wins puts of them all would leave.
         contested
@@ -908,7 +927,7 @@ class VespaEventIndex(
      * address-keying is off or the doc is not replaceable.
      */
     override suspend fun putIfNewer(doc: EventDoc): Boolean {
-        keying.refresh(strict = true, writing = true)
+        askKeying(writing = true)
         val address = doc.addressDocId()
         if (!supersedesViaPut || address == null) return super.putIfNewer(doc)
         // The id is interpolated into the engine condition, so it obeys the
@@ -964,7 +983,7 @@ class VespaEventIndex(
      * lost, and then the second put finds itself stored and loses: still stored by this call, so it is counted.
      */
     override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> {
-        keying.refresh(strict = true, writing = true)
+        askKeying(writing = true)
         if (!supersedesViaPut || batchFeed == null || docs.size < 2) return super.putAllIfNewer(docs)
         val (addressed, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
         return putAtAddresses(addressed) + if (others.isEmpty()) emptySet() else super.putAllIfNewer(others)
@@ -1020,7 +1039,7 @@ class VespaEventIndex(
      * drops with a success, as it does for [putAll]. It was about to be swept.
      */
     override suspend fun putAllIfStored(docs: List<EventDoc>): Set<String> {
-        keying.refresh(strict = true)
+        askKeying()
         if (!keying.dual) return putAllIfStoredAt(docs, ::docIdOf)
         // Not moved yet, or moved: the address first, then the event id for what is not there.
         val (addressed, others) = docs.partition { it.addressOrNull() != null }
@@ -1104,7 +1123,7 @@ class VespaEventIndex(
     private fun storedCondition(doc: EventDoc): String = "event.id == \"${doc.id}\""
 
     override suspend fun remove(id: String) {
-        keying.refresh(strict = true)
+        askKeying()
         // At its address, a document is found by the event it holds.
         if (!idKeyed) return removeAll(listOf(id))
         feed.send { removeOp(id) }.await()
@@ -1122,7 +1141,7 @@ class VespaEventIndex(
         // summary carries kind, pubkey and the d tag, which an address needs.
         // An id that is no longer stored resolves to nothing, as a removeOp of
         // a missing docid does nothing.
-        keying.refresh(strict = true)
+        askKeying()
         if (!idKeyed) {
             val chunks = ids.distinct().chunked(HYDRATE_CHUNK)
             val docs = chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.flatten().mapNotNull { it.toDoc() }
@@ -1140,7 +1159,7 @@ class VespaEventIndex(
      * event id goes FIRST: the mover, finding it gone, takes its own copy back ([moveToAddresses]).
      */
     override suspend fun removeDocs(docs: List<EventDoc>) {
-        keying.refresh(strict = true)
+        askKeying()
         if (idKeyed) return removeDocIds(docs.map { it.id })
         val (addressed, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
         removeDocIds(if (keying.dual) docs.map { it.id } else others.map { it.addressDocId() ?: it.id })
@@ -1195,6 +1214,9 @@ class VespaEventIndex(
         return met.get() to moved.get()
     }
 
+    /** [getAt], counted against [documentBytes]: whole follow lists, up to [MOVE_WORKING] times [ID_GET_FANOUT] at once. */
+    private suspend fun getToMove(id: String): EventDoc? = documentBytes.inFlight(MOVE_GET_KEY, 1) { getAt(id) { bytes -> documentBytes.learn(MOVE_GET_KEY, 1, bytes) } }
+
     /** How many of [ids] this took from their event ids. */
     private suspend fun movePage(
         ids: List<String>,
@@ -1208,7 +1230,7 @@ class VespaEventIndex(
         gate?.awaitWrites()
         working.withPermit {
             // Read now, not off the visit: what it says is as old as the page, and the event may be gone since.
-            val docs = ids.mapBounded(ID_GET_FANOUT) { getAt(it) }.filterNotNull().filter { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+            val docs = ids.mapBounded(ID_GET_FANOUT) { getToMove(it) }.filterNotNull().filter { it.addressOrNull() != null && Hex.isHexKey(it.id) }
             docs.mapTo(moving) { it.removalStub(withDTag = true) }
             // An older version of an address in the same page has nothing to win: only its old document goes.
             val newest = docs.groupBy { it.addressDocId() }.values.map { versions -> versions.minWith(EventDoc.NEWEST_FIRST) }
@@ -1225,6 +1247,16 @@ class VespaEventIndex(
             removeDocIds(still.toList())
             still.size
         }
+    }
+
+    /**
+     * Whether an event is stored at its address, asked of the newest few of the common replaceable kinds; null when there
+     * are none to ask. Only a document FOUND there says yes: one missing at its event id may just have been replaced.
+     */
+    internal suspend fun holdsAddressKeys(): Boolean? {
+        val newest = search(EventQuery(kinds = COMMON_REPLACEABLES, limit = KEYING_SAMPLE, headersOnly = true))
+        if (newest.isEmpty()) return null
+        return newest.any { doc -> doc.addressDocId()?.let { docIdSegment(it) }?.let { http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/$it?fieldSet=$EVENT_DOCTYPE:id").statusCode() == 200 } == true }
     }
 
     /** Whether nothing is stored: a visit, which stops at the first document, then a complete count, which asks the index too. */
@@ -1257,7 +1289,7 @@ class VespaEventIndex(
     override suspend fun existingIds(ids: List<String>): Set<String> {
         // ONE id is a key lookup, whoever asks: the per-event insert's dup probe under the
         // writer lock, a bulk chunk of one, Deletions.sweepWalk's survivor check of one id.
-        keying.refresh(strict = true)
+        askKeying()
         if (ids.size == 1 && idKeyed) return if (stored(ids[0])) setOf(ids[0]) else emptySet()
         // Demotion first: a demoted client must not build (and discard) the
         // ~35KB YQL per chunk — super rides search(), which handles the
@@ -3021,7 +3053,7 @@ class VespaEventIndex(
                 }
 
                 else -> {
-                    keying.refresh(strict = true)
+                    askKeying()
                     val at = hexes.mapBounded(ID_GET_FANOUT) { getEventAt(it) }.filterNotNull()
                     val found = at.mapTo(HashSet()) { it.id }
                     val elsewhere = if (idKeyed) emptyList() else hexes.filter { it !in found }
@@ -5157,6 +5189,13 @@ class VespaEventIndex(
 
         /** Concurrent document-API gets for a pure-id lookup. Gets are light (no summary stage to overrun), so this floats above QUERY_FANOUT. */
         const val ID_GET_FANOUT = 32
+
+        /** What [holdsAddressKeys] asks about: profiles, follow, relay and mute lists, trust cards, articles. */
+        private val COMMON_REPLACEABLES = listOf(0, 3, 10_000, 10_002, 30_023, 30_382)
+        private const val KEYING_SAMPLE = 5
+
+        /** What [documentBytes] knows [getToMove]'s documents by, beside [EVENT_GET_KEY]. */
+        private const val MOVE_GET_KEY = 5
 
         /** Documents [moveToAddresses] copies, waits for and removes as one step. */
         private const val MOVE_PAGE = 500

@@ -27,7 +27,7 @@ uses it works this way from now on. One that holds events is left exactly as it 
   to 2.5 ms, a GET and then a search; a regular event's lookup is unchanged.
 - **Each event moved leaves one removed id behind**, ~38 bytes of memory and ~48 of disk per copy for 14 days
   (measured on 300,000): about 4 GB of memory across the cluster for 100 million moved. Have it free first.
-- **While it runs**, a count can include an event twice for about two seconds as it moves. Pages do not.
+- **While it runs**, a count can include an event twice for about two seconds as it moves, or until the move is run again if it died there. Pages do not.
 - Run a full-text reindex before or after it, not during: a document rewritten as it is copied can keep its old search columns.
 - `VESPA_ADDRESS_KEYED=0` keeps an empty store on event ids. `=1` is only for a store that always ran with it;
   `migrateToAddressKeys` settles one that did not.

@@ -2462,6 +2462,27 @@ class VespaEventIndexTest {
         }
 
     @Test
+    fun `address-keyed stubs search only for what is not at its event id, once for them all`() =
+        runBlocking<Unit> {
+            val keyed = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true))
+            VespaEventIndex(keyed.url, addressKeyed = true).use { idx ->
+                val notes = List(5) { doc(kind = 1) }
+                val cards = List(5) { doc(kind = 30382, tags = listOf(listOf("d", "s$it"), listOf("rank", "1"))) }
+                idx.putAll(notes + cards)
+                val reads = keyed.searchRequests.size
+
+                assertEquals(notes.map { it.id }.toSet(), idx.stubs(notes.map { it.id }).map { it.id }.toSet())
+                assertEquals(0, keyed.searchRequests.size - reads, "notes are at their event ids")
+
+                val both = idx.stubs((notes + cards).map { it.id }).associateBy { it.id }
+                assertEquals(1, keyed.searchRequests.size - reads, "the cards, together")
+                assertEquals((notes + cards).map { it.id }.toSet(), both.keys)
+                cards.forEach { assertEquals(listOf(it.tags[0]), both.getValue(it.id).tags, "the tag its document id is made of") }
+            }
+            keyed.stop()
+        }
+
+    @Test
     fun `many address-keyed supersessions are one batch request, each decided by the engine`() =
         runBlocking<Unit> {
             val stored = InMemoryEventIndex(supersedesViaPut = true)
