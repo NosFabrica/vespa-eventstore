@@ -24,6 +24,7 @@ import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -64,9 +65,9 @@ import kotlin.random.Random
  *       prod-new    VespaEventIndex.existingIds — the shipped path
  *       full        the same wire query as prod, raw (EventYql.build)
  *       idonly      `select id` only, still the default summary class
- *       dedup-cls   `select id` + presentation.summary=dedup — the attribute-
+ *       dedup-cls   `select *` + presentation.summary=dedup — the attribute-
  *                   only class event.sd ships (the shipped wire shape, raw)
- *       grouping    `limit 0 | all(group(id) each(output(count())))` — matched
+ *       grouping    `limit 0 | all(group(id_hi) each(… id_3 …))` — matched
  *                   ids as group values, NO summary stage at all
  *       doc-gets    N parallel document-API gets (the sub-32-id fast path
  *                   scaled up — expected to lose at 500, and WRONG under
@@ -153,7 +154,7 @@ object DedupProbe {
                     "prod-new" to { ids -> Answer(index.existingIds(ids), -1, -1.0, -1.0) },
                     "full" to { ids -> rawSearch(url, fullYql(ids), summaryClass = null) },
                     "idonly" to { ids -> rawSearch(url, idOnlyYql(ids), summaryClass = null) },
-                    "dedup-cls" to { ids -> rawSearch(url, idOnlyYql(ids), summaryClass = "dedup") },
+                    "dedup-cls" to { ids -> rawSearch(url, dedupYql(ids), summaryClass = "dedup") },
                     "grouping" to { ids -> rawGrouping(url, ids) },
                     "doc-gets" to { ids -> docGets(url, ids) },
                 )
@@ -274,7 +275,22 @@ object DedupProbe {
 
     private fun idOnlyYql(ids: List<String>): String = "select id from event where ${idIn(ids)}"
 
-    private fun idIn(ids: List<String>): String = "id in (${ids.joinToString(", ") { "\"$it\"" }})"
+    private fun dedupYql(ids: List<String>): String = "select * from event where ${idIn(ids)}"
+
+    private fun idIn(ids: List<String>): String =
+        EventYql
+            .buildExistence(ids)!!
+            .let { IdWords.onWords(it) }!!
+            .yql
+            .substringAfter(" where ")
+
+    /** The id a hit carries: the string from the document store, or the four words an attribute-only class has. */
+    private fun idOf(fields: JsonObject): String? =
+        fields["id"]?.jsonPrimitive?.content
+            ?: IdWords.FIELDS
+                .mapNotNull { fields[it]?.jsonPrimitive?.content?.toLong() }
+                .takeIf { it.size == 4 }
+                ?.let { (a, b, c, d) -> IdWords.hex(a, b, c, d) }
 
     /** Blocking JDK send moved OFF the caller's thread — see the harness note in the class KDoc. */
     private suspend fun post(
@@ -315,13 +331,8 @@ object DedupProbe {
             root["root"]!!
                 .jsonObject["children"]
                 ?.jsonArray
-                ?.mapNotNullTo(HashSet()) {
-                    it.jsonObject["fields"]
-                        ?.jsonObject
-                        ?.get("id")
-                        ?.jsonPrimitive
-                        ?.content
-                }.orEmpty()
+                ?.mapNotNullTo(HashSet()) { hit -> hit.jsonObject["fields"]?.jsonObject?.let(::idOf) }
+                .orEmpty()
         return Answer(
             present,
             text.length,
@@ -349,7 +360,7 @@ object DedupProbe {
     ): Answer {
         val body =
             buildJsonObject {
-                put("yql", "select * from event where ${idIn(ids)} limit 0 | all(group(id) each(output(count())))")
+                put("yql", "select * from event where ${idIn(ids)} limit 0 | all(group(id_hi) each(all(group(id_1) each(all(group(id_2) each(all(group(id_3) each(output(count()))))))))")
                 put("hits", "0")
                 put("ranking", EventYql.RANK_UNRANKED)
                 put("presentation.timing", "true")
@@ -362,23 +373,34 @@ object DedupProbe {
         val timing = root["timing"]?.jsonObject
         val present = HashSet<String>()
 
-        fun collect(node: JsonElement) {
+        fun collect(
+            node: JsonElement,
+            words: List<Long>,
+        ) {
             when (node) {
                 is JsonObject -> {
-                    if ((node["id"] as? JsonPrimitive)?.content?.startsWith("group:string:") == true) {
-                        node["value"]?.jsonPrimitive?.content?.let { present += it }
-                    }
-                    node["children"]?.let { collect(it) }
+                    val grouped = (node["id"] as? JsonPrimitive)?.content?.startsWith("group:long:") == true
+                    val under =
+                        if (grouped) {
+                            words +
+                                node
+                                    .getValue("value")
+                                    .jsonPrimitive.content
+                                    .toLong()
+                        } else {
+                            words
+                        }
+                    if (under.size == 4) present += IdWords.hex(under[0], under[1], under[2], under[3]) else node["children"]?.let { collect(it, under) }
                 }
 
                 is JsonArray -> {
-                    node.forEach { collect(it) }
+                    node.forEach { collect(it, words) }
                 }
 
                 else -> {}
             }
         }
-        collect(root["root"]!!)
+        collect(root["root"]!!, emptyList())
         return Answer(
             present,
             text.length,

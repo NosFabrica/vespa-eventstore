@@ -126,25 +126,22 @@ class VespaCoverageTest {
     /**
      * The ONE accepted degradation: a limit'd unranked query rides the
      * `recency` match-phase profile, which ASKS the engine to cut the match
-     * phase — that cut arriving as match-phase-degraded coverage is the
-     * optimization working, not a partial answer.
+     * phase — that cut arriving as match-phase-degraded coverage is not
+     * refused as a partial answer: the recall reads the page again, exact.
      */
     @Test
     fun `match-phase degradation is accepted for the limit'd recency shape`() =
         runBlocking {
             // The client overfetches limit + its tie slack (a cold shape's
             // TIE_SLACK: 65 hits for this limit of 1), so "full
-            // degraded page" means the OVERFETCHED page: seed past it, with
-            // unique timestamps so no boundary tie demotes the acceptance.
+            // degraded page" means the OVERFETCHED page: seed past it.
             repeat(70) { i ->
                 index.put(doc(i.toString(16).padStart(64, '0')).copy(createdAt = 1_700_000_000L + i))
             }
-            mock.degradeCoverage = "match-phase"
+            mock.matchPhaseUnderdeliver = 1_000
 
-            // A FULL degraded page is provably the exact top-limit and is
-            // served as-is (a SHORT one is rerun exact — separate test).
             val hits = index.search(EventQuery(limit = 1))
-            assertEquals(1, hits.size, "the opted-in match-phase cut must be served, not refused")
+            assertEquals(1, hits.size, "the opted-in match-phase cut must not refuse the read")
             assertEquals(1_700_000_069L, hits.single().createdAt, "and it must be the newest doc")
         }
 
@@ -417,12 +414,12 @@ class VespaCoverageTest {
             assertFalse(marked { index.search(EventQuery(limit = 10)) }, "a refused page reached nobody")
         }
 
-    /** A recency profile's own match-phase cut is proven or rerun by the recall, so it is not partial. */
+    /** A recency profile's own match-phase cut is rerun by the recall, so it is not partial. */
     @Test
     fun `a match-phase cut the profile asked for does not mark ServedDegraded`() =
         runBlocking {
             repeat(70) { i -> index.put(doc(i.toString(16).padStart(64, '0')).copy(createdAt = 1_700_000_000L + i)) }
-            mock.degradeCoverage = "match-phase"
+            mock.matchPhaseUnderdeliver = 1_000
 
             val tracker = ServedDegraded()
             withContext(tracker) { assertEquals(1, index.search(EventQuery(limit = 1, acceptsPartial = true)).size) }

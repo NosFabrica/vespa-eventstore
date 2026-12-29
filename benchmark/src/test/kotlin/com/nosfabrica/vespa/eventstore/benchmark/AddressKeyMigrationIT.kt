@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.wait.strategy.Wait
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -340,10 +341,11 @@ class AddressKeyMigrationIT {
 
     private fun note(n: Int) = EventDoc(id = hex(n.toLong(), 0xffff), pubkey = "f".repeat(64), createdAt = 1_700_000_000L + n, kind = 1, tags = emptyList(), content = "note $n", sig = "e".repeat(128))
 
+    /** Hashes, as real ids are: Vespa matches one by its first and last 64 bits. */
     private fun hex(
         a: Long,
         b: Int,
-    ) = a.toString(16).padStart(32, '0') + (b + 16).toString(16).padStart(32, '0')
+    ) = MessageDigest.getInstance("SHA-256").digest("$a:$b".encodeToByteArray()).joinToString("") { "%02x".format(it) }
 
     private fun vespa(test: suspend (url: String) -> Unit) {
         assumeTrue(runCatching { DockerClientFactory.instance().isDockerAvailable }.getOrDefault(false), "Docker not available")

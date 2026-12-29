@@ -515,6 +515,9 @@ class SelectForm private constructor(
     /** The same query in whatever order the engine serves it, sharing one rendering of [where]. */
     fun unordered(): SelectForm = SelectForm(rendered, fields, false, limit)
 
+    /** The same query with its where passed through [rewrite] ([IdWords]), rendered when first asked like [where] itself. */
+    internal fun rewritten(rewrite: (String) -> String): SelectForm = SelectForm(lazy(LazyThreadSafetyMode.PUBLICATION) { rendered.value?.let(rewrite) }, fields, newestFirst, limit)
+
     override fun equals(other: Any?): Boolean = other is SelectForm && where == other.where && fields == other.fields && newestFirst == other.newestFirst && limit == other.limit
 
     override fun hashCode(): Int = ((where.hashCode() * 31 + fields.hashCode()) * 31 + newestFirst.hashCode()) * 31 + (limit ?: 0)

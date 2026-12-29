@@ -19,6 +19,7 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 package com.nosfabrica.vespa.eventstore.engine.query
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.text.IndexableChars
 import com.nosfabrica.vespa.eventstore.engine.text.WHITESPACE
 import com.nosfabrica.vespa.eventstore.engine.tuning.ProcessKnobs
@@ -248,8 +249,8 @@ object EventYql {
      * search where it costs 2ms at 100 (kinds 1/7/30023 over the 300k bench corpus, 2026-11-26),
      * and a limit-1 page needs one. The headroom is the same factor the band leaves under the
      * profile depth, for the same reason: max-hits is a target the engine may undershoot, and a
-     * cut that comes back short costs an exact rerun. Exactness is unchanged — a degraded page is
-     * accepted only when [VespaEventIndex] can prove it (full, one node, no boundary tie).
+     * cut that comes back short costs an exact rerun. Exactness does not rest on it: [VespaEventIndex]
+     * serves no answer the cut touched, and reads it again exact.
      */
     fun matchPhaseMaxHitsFor(limit: Int): Int = (limit.toLong() * MATCH_PHASE_HEADROOM).coerceIn(MATCH_PHASE_MIN_HITS.toLong(), MATCH_PHASE_MAX_HITS.toLong()).toInt()
 
@@ -415,7 +416,7 @@ object EventYql {
     /** [SUMMARY_FIELDS] as a list, the `fields` of a [SelectForm] that names them. */
     val SUMMARY_FIELD_LIST: List<String> = SUMMARY_FIELDS.split(", ")
 
-    /** The two attributes an [idTimeOnly] read names. */
+    /** What an [idTimeOnly] read names. */
     val ID_TIME_FIELDS: List<String> = listOf("id", "created_at")
 
     /** The `select …` a read built here starts with, naming [SUMMARY_FIELDS]. */
@@ -425,14 +426,19 @@ object EventYql {
      * [vq] as it goes on the wire: a read naming its fields in YQL becomes `select *` on the
      * summary class holding exactly those fields, which the query container neither parses a
      * field list for nor filters each hit by (event.sd, `nip01`). The answer's fields are the
-     * same. [eventSummary] false (a schema predating `nip01`) leaves a full read as built. An
-     * [idTimeOnly] read keeps its two-attribute list: filtering two attributes costs next to
-     * nothing, and walks are told apart from full reads by it. Any other query is sent as it is.
+     * same. [eventSummary] false (a schema predating `nip01`) leaves a full read as built.
+     *
+     * A read of an ID class ([ID_CLASSES]) goes as `select *` too, whatever the schema: the class
+     * holds the id as one string or as its four words ([IdWords]), and a field list would have to
+     * know which. Any other query is sent as it is.
      */
     fun onSummaryClass(
         vq: VespaQuery,
         eventSummary: Boolean,
     ): VespaQuery {
+        if (vq.params["presentation.summary"] in ID_CLASSES && vq.yql.startsWith("select id")) {
+            return vq.copy(yql = "select *" + vq.yql.substring(vq.yql.indexOf(" from ")), select = vq.select?.withFields(null))
+        }
         if (!eventSummary || "presentation.summary" in vq.params || !vq.yql.startsWith(SELECT_EVENT)) return vq
         return vq.copy(
             yql = "select * from " + vq.yql.substring(SELECT_EVENT.length),
@@ -532,6 +538,9 @@ object EventYql {
     // Attribute-only projections for snapshot walks — see buildIdTime.
     const val SUMMARY_IDTIME = "idtime"
     const val SUMMARY_IDTIME_TAG = "idtimetag"
+
+    /** The attribute-only classes whose id is the form the schema keeps in memory ([onSummaryClass]). */
+    private val ID_CLASSES = setOf(SUMMARY_DEDUP, SUMMARY_IDTIME, SUMMARY_IDTIME_TAG)
 
     /**
      * The (id, created_at[, tag_index]) projection a snapshot walk pages on:
@@ -633,7 +642,7 @@ object EventYql {
 
     /**
      * Existence-only recall for the bulk-dedup preload: `select id` under
-     * [SUMMARY_DEDUP], answered from the id ATTRIBUTE in memory — the disk
+     * [SUMMARY_DEDUP], answered from the id ATTRIBUTES in memory — the disk
      * summary store never runs. No `order by` (membership is unordered), no
      * `limit` (an existence answer must be complete: a short page would be a
      * wrong write upstream). Null when no valid 64-hex id remains — the
@@ -643,6 +652,42 @@ object EventYql {
         val clause = hexIn("id", ids) ?: return null
         return VespaQuery(
             yql = "select id from event where $clause",
+            params = mapOf("presentation.summary" to SUMMARY_DEDUP, MATCH_THREADS to SINGLE_MATCH_THREAD, LANGUAGE to TEXT_FREE_LANGUAGE),
+            ranking = RANK_UNRANKED,
+            shape = "ids",
+        )
+    }
+
+    /**
+     * How many documents have no id words ([IdWords]): the ones written before the schema derived
+     * them. By `id_hi` itself, since the schema this is asked of has no [IdWords.KEY] yet; one
+     * without the words at all answers 400. The deploy guard asks the same (`SchemaDeployer`).
+     */
+    fun buildWithoutIdWords(): VespaQuery =
+        VespaQuery(
+            yql = "select * from event where ${IdForm.WITHOUT_WORDS} limit 0 | all(output(count()))",
+            params = mapOf(MATCH_THREADS to SINGLE_MATCH_THREAD, LANGUAGE to TEXT_FREE_LANGUAGE),
+            ranking = RANK_UNRANKED,
+            shape = "idWordsMissing",
+        )
+
+    /** The first of [buildWithoutIdWords]'s documents, with their docids: only Vespa's own `default` class carries those. */
+    fun buildIdsWithoutWords(): VespaQuery =
+        VespaQuery(
+            yql = "select * from event where ${IdForm.WITHOUT_WORDS}",
+            params = mapOf("presentation.summary" to "default", MATCH_THREADS to SINGLE_MATCH_THREAD, LANGUAGE to TEXT_FREE_LANGUAGE),
+            ranking = RANK_UNRANKED,
+            shape = "idWordsMissing",
+        )
+
+    /** Which of [ids] are stored WITH their words, on a schema carrying both forms: matched by the words, answered as `id`. Null when none is hex. */
+    fun buildWithIdWords(ids: List<String>): VespaQuery? {
+        val hexes = ids.filter(Hex::isHexKey)
+        if (hexes.isEmpty()) return null
+
+        fun word(i: Int) = hexes.joinToString(", ", "${IdWords.FIELDS[i]} in (", ")") { "${IdWords.word(it, i)}L" }
+        return VespaQuery(
+            yql = "select id from event where ${word(0)} and ${word(IdWords.FIELDS.lastIndex)}",
             params = mapOf("presentation.summary" to SUMMARY_DEDUP, MATCH_THREADS to SINGLE_MATCH_THREAD, LANGUAGE to TEXT_FREE_LANGUAGE),
             ranking = RANK_UNRANKED,
             shape = "ids",
@@ -1009,9 +1054,16 @@ object EventYql {
         if (authors.isEmpty()) return null
         return grouping(
             EventQuery(kinds = listOf(kind), authors = authors),
-            "all(group(pubkey) each(all(group(created_at) max(1) order(-max(created_at)) each(all(group(id) each(output(count())))))))",
+            NEWEST_VERSIONS,
         )
     }
+
+    private const val NEWEST_VERSIONS = "all(group(pubkey) each(all(group(created_at) max(1) order(-max(created_at)) each(${IdWords.GROUP_ID}))))"
+
+    private const val VERSION_CENSUS = "all(group(pubkey) each(output(count()) all(group(created_at) max(1) order(-max(created_at)) each(${IdWords.GROUP_ID}))))"
+
+    /** The two groupings whose ids [IdWords.onWords] groups by word. */
+    internal val VERSION_PIPELINES = listOf(NEWEST_VERSIONS, VERSION_CENSUS)
 
     /**
      * [buildNewestVersions] and each author's version COUNT in the same
@@ -1028,7 +1080,7 @@ object EventYql {
         if (authors.isEmpty()) return null
         return grouping(
             EventQuery(kinds = listOf(kind), authors = authors),
-            "all(group(pubkey) each(output(count()) all(group(created_at) max(1) order(-max(created_at)) each(all(group(id) each(output(count())))))))",
+            VERSION_CENSUS,
         )
     }
 
@@ -1591,12 +1643,13 @@ object EventYql {
 
         if (q.ids.isNotEmpty()) clauses += hexIn("id", q.ids) ?: return null
         if (q.idWeights.isNotEmpty()) clauses += hexDotProduct("id", q.idWeights) ?: return null
-        // A PREFIX TERM on the `id` attribute — `dictionary { hash }` cannot
-        // seek a prefix, so this reads every id the REST of the query left
-        // standing, which is why its one caller pins `created_at` to a single
-        // second first (measured on the live corpus: ~13 ms a bucket of a
-        // 223k-card second, summing exactly to the group). Validated hex, so the
-        // literal needs no escaping.
+        // A PREFIX TERM on `id`. Sent as a range of the first id word ([IdWords]),
+        // or, on a schema matching ids as strings, as written: its hash
+        // dictionary cannot seek a prefix, so that reads every id the REST of
+        // the query left standing, which is why its one caller pins `created_at`
+        // to a single second first (measured on the live corpus: ~13 ms a bucket
+        // of a 223k-card second, summing exactly to the group). Validated hex, so
+        // the literal needs no escaping.
         if (q.idPrefix != null) clauses += "id contains ({prefix:true}\"${q.idPrefixHex() ?: return null}\")"
         if (q.kinds.isNotEmpty()) clauses += "kind in (${q.kinds.joinToString(", ")})"
         if (q.authors.isNotEmpty()) clauses += hexIn("pubkey", q.authors) ?: return null

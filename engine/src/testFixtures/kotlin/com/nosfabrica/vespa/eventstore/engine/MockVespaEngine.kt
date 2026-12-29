@@ -19,6 +19,7 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 package com.nosfabrica.vespa.eventstore.engine
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
@@ -27,6 +28,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventSelection
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import com.nosfabrica.vespa.eventstore.engine.text.StemText
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -454,6 +456,19 @@ class MockVespaEngine(
      */
     @Volatile var rejectDedupSummary: Boolean = false
 
+    /**
+     * How the schema this mock serves keeps event ids ([IdForm]). On [IdForm.LONGS], the shipped one,
+     * a match on the string id is refused outright: real Vespa answers it with no hits and no error,
+     * which a test would read as "not stored". A match by a name the form does not declare is the
+     * 400 real Vespa gives a field it does not have.
+     */
+    @Volatile var idForm: IdForm = IdForm.LONGS
+
+    /** On [IdForm.BOTH]: the ids whose documents were stored before the schema derived the words, so have none. */
+    val withoutIdWords: MutableSet<String> =
+        java.util.concurrent.ConcurrentHashMap
+            .newKeySet()
+
     /** The same for the attribute-only `idtime` and `idtimetag` summaries: the id-first fetch's pages, and every id walk. */
     @Volatile var rejectIdTimeSummary: Boolean = false
 
@@ -476,16 +491,14 @@ class MockVespaEngine(
 
     /**
      * Ids a match-phased answer (`ranking=recency` or `recency_gated`) silently leaves out, as a
-     * content node that cut early would on a multi-node cluster: the answer looks whole, and only
-     * the exact rerun sees them. Pair with [matchPhaseUnderdeliver] and [matchPhaseNodes] to mark
-     * the answer degraded and unprovable. Empty = off.
+     * content node that cut early does, on one node or many: the answer looks whole, and only
+     * the exact rerun sees them. Pair with [matchPhaseUnderdeliver] to mark the answer degraded. Empty = off.
      */
     @Volatile var matchPhaseMiss: Set<String> = emptySet()
 
     /**
-     * Nodes reported in [matchPhaseUnderdeliver]'s coverage block. max-hits is
-     * per content node, so a FULL degraded page proves exactness only on ONE
-     * node — with more, the client must rerun exact even when the page is full.
+     * Nodes reported in [matchPhaseUnderdeliver]'s coverage block. A FULL degraded page proves
+     * nothing on any number of them, and the client must rerun it exact.
      */
     @Volatile var matchPhaseNodes: Int = 1
 
@@ -763,6 +776,17 @@ class MockVespaEngine(
             return Reply(status, reply)
         }
         return when {
+            // The one event update the store sends: a document's own id assigned to it again, which
+            // is what makes Vespa derive its words (IdWordsBackfill).
+            method == "PUT" && path.startsWith(docPrefix) -> {
+                val docId = URLDecoder.decode(path.removePrefix(docPrefix), Charsets.UTF_8)
+                val id = Regex("""^\{"fields":\{"id":\{"assign":"([0-9a-f]{64})"}}}$""").find(body)?.groupValues?.get(1)
+                if (id == null || rawQuery?.let { params(it)["condition"] } != "event.id == \"$id\"") return Reply(400, """{"message":"mock: unmodelled event update $body"}""")
+                val holds = runBlocking { inner.get(docId) }?.id == id
+                if (holds) withoutIdWords -= id
+                if (holds) Reply(200, """{"id":"$path"}""") else Reply(412, """{"message":"TEST_AND_SET_CONDITION_FAILED"}""")
+            }
+
             method == "POST" && path.startsWith(docPrefix) -> {
                 documentPutAttempts.incrementAndGet()
                 documentPutMicros.takeIf { it > 0 }?.let { micros -> synchronized(documentPutLane) { TimeUnit.MICROSECONDS.sleep(micros) } }
@@ -950,10 +974,15 @@ class MockVespaEngine(
     /** Whether the gate finds the lid-space compaction marker stored. */
     @Volatile var compactionMarked = false
 
-    private fun searchAnswer(params: Map<String, String>): Reply {
-        if ("\"${EngineGate.COMPACTION_MARKER}\"" in params["yql"].orEmpty()) {
+    private fun searchAnswer(sent: Map<String, String>): Reply {
+        if ("\"${EngineGate.COMPACTION_MARKER}\"" in sent["yql"].orEmpty()) {
             return Reply(200, """{"root":{"fields":{"totalCount":${if (compactionMarked) 1 else 0}},"coverage":{"coverage":100,"documents":1,"full":true,"nodes":1}}}""")
         }
+        val raw = sent["yql"] ?: return Reply(400, """{"message":"missing yql"}""")
+        if (idForm == IdForm.LONGS && MockIdWords.matchesByString(raw)) return Reply(500, """{"message":"mock: the string id is no attribute here, so this matches nothing: $raw"}""")
+        MockIdWords.undeclared(raw, idForm)?.let { return Reply(400, """{"message":"Could not create query from YQL: Field '$it' does not exist."}""") }
+        idWordsAnswer(raw)?.let { return it }
+        val params = sent + ("yql" to MockIdWords.selecting(MockIdWords.toHex(raw) { runBlocking { inner.search(EventQuery()) }.map { it.id } }, sent["presentation.summary"]))
         PROFILE_ONLY_PARAMS.firstOrNull { it in params }?.let {
             return Reply(400, """{"message":"$it must be specified in a query profile."}""")
         }
@@ -968,7 +997,7 @@ class MockVespaEngine(
         if (rejectGatedProfile && (params["ranking"] == "recency_gated" || params["ranking"] == "recency_gated_exact")) {
             return Reply(400, """{"message":"Requested rank profile '${params["ranking"]}' is undefined for document type 'event'"}""")
         }
-        val yql = params["yql"] ?: return Reply(400, """{"message":"missing yql"}""")
+        val yql = params.getValue("yql")
         if (holdIdLookupsMs > 0 && " where id in (" in yql) {
             idLookupsPeak.accumulateAndGet(idLookupsInFlight.incrementAndGet(), ::maxOf)
             try {
@@ -1106,7 +1135,7 @@ class MockVespaEngine(
         val children =
             when {
                 isNewestVersions -> {
-                    newestVersionChildren(matches)
+                    newestVersionChildren(matches, byWord = "group(id_hi)" in raw)
                 }
 
                 isAuthorHistogram -> {
@@ -1147,7 +1176,7 @@ class MockVespaEngine(
                 // The dedup summary class carries ONLY the id attribute — the
                 // client must resolve membership from that alone.
                 dedupSummary -> {
-                    JsonArray(matches.take(served).map { doc -> buildJsonObject { put("fields", buildJsonObject { put("id", JsonPrimitive(doc.id)) }) } })
+                    JsonArray(matches.take(served).map { doc -> buildJsonObject { put("fields", MockIdWords.stored(buildJsonObject { put("id", JsonPrimitive(doc.id)) }, idForm)) } })
                 }
 
                 else -> {
@@ -1155,7 +1184,7 @@ class MockVespaEngine(
                         (if (depthCut) ordered.filterIndexed { i, _ -> i % 3 != 1 }.take(query.limit ?: hits) else matches).take(served).map { doc ->
                             buildJsonObject {
                                 put("relevance", JsonPrimitive(relevanceOf?.invoke(doc) ?: 0.0))
-                                put("fields", doc.indexFields().let { all -> if (summaryKeys == null) all else JsonObject(all.filterKeys { it in summaryKeys }) })
+                                put("fields", doc.indexFields().let { all -> if (summaryKeys == null) all else JsonObject(all.filterKeys { it in summaryKeys }).let { if (summaryClass in ID_CLASSES) MockIdWords.stored(it, idForm) else it } })
                             }
                         },
                     )
@@ -1181,6 +1210,52 @@ class MockVespaEngine(
             }
         if (!grouped) matchCounts += Triple(yql, matched.size, children.size)
         return Reply(200, root.toString())
+    }
+
+    /** The three reads of the id move (IdWordsBackfill), which name `id_hi` itself; null for any other query. */
+    private fun idWordsAnswer(yql: String): Reply? {
+        if ("id_key" in yql || "id_hi" !in yql) return null
+        if (idForm == IdForm.STRING) return Reply(400, """{"message":"Could not create query from YQL: Field 'id_hi' does not exist."}""")
+        val docs = runBlocking { inner.search(EventQuery()) }
+        val children =
+            if (yql == "select * from event where ${IdForm.WITHOUT_WORDS} limit 0 | all(output(count()))") {
+                countChildren(docs.count { it.id in withoutIdWords })
+            } else if (yql == "select * from event where ${IdForm.WITHOUT_WORDS}") {
+                JsonArray(
+                    docs.filter { it.id in withoutIdWords }.map { doc ->
+                        buildJsonObject {
+                            put(
+                                "fields",
+                                buildJsonObject {
+                                    put("id", doc.id)
+                                    put("documentid", "id:event:event::${doc.id}")
+                                },
+                            )
+                        }
+                    },
+                )
+            } else {
+                val asked = Regex("""^select \* from event where id_hi in \(([-0-9L, ]+)\) and id_3 in \([-0-9L, ]+\)$""").find(yql) ?: error("unmodelled id word query: $yql")
+                val words = asked.groupValues[1].split(", ").mapTo(HashSet()) { it.removeSuffix("L").toLong() }
+                JsonArray(
+                    docs
+                        .filter { it.id !in withoutIdWords && IdWords.word(it.id, 0) in words }
+                        .map { buildJsonObject { put("fields", buildJsonObject { put("id", it.id) }) } },
+                )
+            }
+        return Reply(
+            200,
+            buildJsonObject {
+                put(
+                    "root",
+                    buildJsonObject {
+                        put("fields", buildJsonObject { put("totalCount", children.size) })
+                        put("coverage", coverage(inner.size()))
+                        put("children", children)
+                    },
+                )
+            }.toString(),
+        )
     }
 
     /** Real Vespa's match-phase coverage: full=false, all flags listed, only match-phase set. */
@@ -1255,7 +1330,10 @@ class MockVespaEngine(
         )
 
     /** The nested answer real Vespa gives the newest-version groupings, built from [matches]. */
-    private fun newestVersionChildren(matches: List<EventDoc>): JsonArray {
+    private fun newestVersionChildren(
+        matches: List<EventDoc>,
+        byWord: Boolean,
+    ): JsonArray {
         fun grouplist(
             label: String,
             groups: List<JsonObject>,
@@ -1287,16 +1365,20 @@ class MockVespaEngine(
                                                 "children",
                                                 JsonArray(
                                                     listOf(
-                                                        grouplist(
-                                                            "id",
-                                                            ids.map { id ->
-                                                                buildJsonObject {
-                                                                    put("id", JsonPrimitive("group:string:$id"))
-                                                                    put("value", JsonPrimitive(id))
-                                                                    put("fields", buildJsonObject { put("count()", JsonPrimitive(1)) })
-                                                                }
-                                                            },
-                                                        ),
+                                                        if (byWord) {
+                                                            MockIdWords.grouped(ids)
+                                                        } else {
+                                                            grouplist(
+                                                                "id",
+                                                                ids.map { id ->
+                                                                    buildJsonObject {
+                                                                        put("id", JsonPrimitive("group:string:$id"))
+                                                                        put("value", JsonPrimitive(id))
+                                                                        put("fields", buildJsonObject { put("count()", JsonPrimitive(1)) })
+                                                                    }
+                                                                },
+                                                            )
+                                                        },
                                                     ),
                                                 ),
                                             )
@@ -1382,6 +1464,7 @@ class MockVespaEngine(
         // `tags` (the stored JSON string) and NOT `tag_index`, and vice versa.
         val withTagIndex = "tag_index" in projected
         val withTags = "tags" in projected
+        val withId = "id" in projected
         val query = MockSelection.parse(selection)
         if (nodeDiesOnNextVisit) {
             nodeDiesOnNextVisit = false
@@ -1405,7 +1488,7 @@ class MockVespaEngine(
                 .let { found -> if (nodeGone) found.filterIndexed { i, _ -> i % 2 == 0 } else found }
         val offset = params["continuation"]?.toIntOrNull() ?: 0
         if (params["stream"] == "true" && !ignoreStreamedVisits) {
-            return streamedVisit(all, offset, withTagIndex, withTags)
+            return streamedVisit(all, offset, withTagIndex, withTags, withId)
         }
         val wanted = params["wantedDocumentCount"]?.toIntOrNull() ?: 1
         val page = all.drop(offset).take(minOf(wanted, VISIT_PAGE_CAP))
@@ -1424,6 +1507,7 @@ class MockVespaEngine(
                                         doc.indexFields()
                                     } else {
                                         buildJsonObject {
+                                            if (withId) put("id", JsonPrimitive(doc.id))
                                             put("created_at", JsonPrimitive(doc.createdAt))
                                             if (withTagIndex) put("tag_index", JsonArray(doc.tagIndex().map(::JsonPrimitive)))
                                             if (withTags) put("tags", JsonPrimitive(tagsJson(doc)))
@@ -1455,6 +1539,7 @@ class MockVespaEngine(
         offset: Int,
         withTagIndex: Boolean,
         withTags: Boolean,
+        withId: Boolean,
     ): Reply {
         val out = StringBuilder()
         val cut = cutStreamedVisitAfterDocs
@@ -1466,7 +1551,7 @@ class MockVespaEngine(
                     cutStreamedVisitAfterDocs = 0
                     return Reply(200, out.toString(), "application/jsonl")
                 }
-                out.append(putLine(doc, withTagIndex, withTags)).append('\n')
+                out.append(putLine(doc, withTagIndex, withTags, withId)).append('\n')
                 emitted++
             }
             pos += bucket.size
@@ -1482,12 +1567,14 @@ class MockVespaEngine(
         doc: EventDoc,
         withTagIndex: Boolean,
         withTags: Boolean,
+        withId: Boolean,
     ): String =
         buildJsonObject {
             put("put", JsonPrimitive("id:event:event::${doc.id}"))
             put(
                 "fields",
                 buildJsonObject {
+                    if (withId) put("id", JsonPrimitive(doc.id))
                     put("created_at", JsonPrimitive(doc.createdAt))
                     if (withTagIndex) put("tag_index", JsonArray(doc.tagIndex().map(::JsonPrimitive)))
                     if (withTags) put("tags", JsonPrimitive(tagsJson(doc)))
@@ -1720,6 +1807,9 @@ object MockSelection {
         return s.substring(1, s.length - 1)
     }
 }
+
+/** The attribute-only classes, whose id is the form the schema keeps in memory. */
+private val ID_CLASSES = setOf("dedup", "idtime", "idtimetag")
 
 /** The fields each document-summary class in event.sd carries; a class not listed is the default summary, everything. */
 private val SUMMARY_CLASS_FIELDS: Map<String, Set<String>> =

@@ -83,6 +83,9 @@ object VespaApp {
     const val LEAN_CHAIN = "lean"
 
     private const val SERVICES = "services.xml"
+
+    /** The event schema inside the package. */
+    internal const val EVENT_SCHEMA = "schemas/event.sd"
     private const val CONTAINER = "container"
     private const val ACCESSLOG = "accesslog"
     private const val CONTENT = "content"
@@ -90,9 +93,11 @@ object VespaApp {
 
     /**
      * The zipped application package bytes, ready to POST to a Vespa config
-     * server. Honors [ACCESS_LOG_ENV]; unset ships it with the access log off.
+     * server. Honors [ACCESS_LOG_ENV]; unset ships it with the access log off. Honors [IdForm.ENV]
+     * too, and UNSET IS [IdForm.LONGS], which must not reach a Vespa holding documents that have not
+     * been moved to it (docs/upgrading.md): a caller that posts these bytes itself has no guard.
      */
-    fun zipBytes(): ByteArray = zipBytes(System.getenv(ACCESS_LOG_ENV))
+    fun zipBytes(): ByteArray = zipBytes(System.getenv(ACCESS_LOG_ENV), idForm = IdForm.ofEnv(System.getenv(IdForm.ENV)) ?: IdForm.LONGS)
 
     /**
      * An author-shard count parsed STRICTLY: unset or blank is one shard, the package as built,
@@ -118,19 +123,23 @@ object VespaApp {
     fun zipBytes(
         accessLog: String?,
         authorShards: Int = 1,
+        idForm: IdForm = IdForm.LONGS,
     ): ByteArray {
         require(authorShards in 1..AuthorShards.MAX) { "authorShards $authorShards is outside 1..${AuthorShards.MAX}" }
-        return zipBytes(accessLog, AuthorShards.BucketMap.even(authorShards))
+        return zipBytes(accessLog, AuthorShards.BucketMap.even(authorShards), idForm)
     }
 
-    /** [zipBytes] with the authors split by an explicit [buckets] map ([AuthorShards.BucketMap]); a one-cluster map ships the package as built. */
+    /** [zipBytes] with the authors split by an explicit [buckets] map ([AuthorShards.BucketMap]); a one-cluster map ships the package as built. [idForm] is how the schema keeps the event id ([IdForm]). */
     fun zipBytes(
         accessLog: String?,
         buckets: AuthorShards.BucketMap,
+        idForm: IdForm = IdForm.LONGS,
     ): ByteArray {
-        val raw =
+        val shipped =
             VespaApp::class.java.getResourceAsStream(RESOURCE)?.use { it.readBytes() }
                 ?: error("bundled Vespa application package not found on the classpath ($RESOURCE) - is :engine on the runtime classpath?")
+
+        val raw = if (idForm == IdForm.LONGS) shipped else rewrite(shipped, EVENT_SCHEMA, idForm::on)
 
         val value = accessLog?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         value?.let {
