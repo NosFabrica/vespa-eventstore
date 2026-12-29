@@ -347,11 +347,91 @@ class RecoveryCoverageTest {
         assertTrue(lost(1, 45_100), "the short answer did not become the measure")
         assertTrue(lost(1, 89_990))
         assertFalse(lost(1, 90_000))
-        // One node answers for itself, and a big delete is spread over many answers or a long silence.
-        assertFalse(lost(1, 10_000), "a single node")
+        // A big delete is spread over many answers or a long silence.
         assertFalse(lost(2, 90_000))
         nanos += 60_000_000_000L
         assertFalse(lost(2, 45_000), "a minute since the last answer")
+    }
+
+    @Test
+    fun `a node that was always alone answers for itself`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+        for (documents in listOf(90_000L, 10_000L)) {
+            nanos += 100_000_000L
+            val answer = SearchCoverage(nodes = 1, documents = documents)
+            recovery.observe(answer, emptyList())
+            assertFalse(recovery.lost(answer))
+        }
+    }
+
+    /** As below, but Vespa went on reporting the node for longer than a big delete is told from a node going. */
+    @Test
+    fun `a loss reported for long is still measured against what was there before it`() {
+        val recovery = RecoverySettle(30_000_000_000L) { nanos }
+
+        fun lost(
+            nodes: Int,
+            documents: Long,
+            errors: List<SearchError> = emptyList(),
+        ): Boolean {
+            nanos += 2_000_000_000L
+            val answer = SearchCoverage(nodes = nodes, documents = documents)
+            recovery.observe(answer, errors)
+            return recovery.lost(answer)
+        }
+        assertFalse(lost(2, 33_778))
+        repeat(5) { assertTrue(lost(1, 33_774, listOf(SearchError(SearchError.BACKEND_COMMUNICATION_ERROR, "Backend communication error")))) }
+        repeat(4) { assertTrue(lost(1, 33_774)) }
+        assertTrue(lost(1, 16_782), "the short wait ends as the other node comes back")
+    }
+
+    /** Ten nodes, made three: what one more would take of them is a quarter, not a tenth. */
+    @Test
+    fun `a delete on a cluster made smaller is no node going`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+
+        fun lost(
+            nodes: Int,
+            documents: Long,
+        ): Boolean {
+            nanos += 1_000_000_000L
+            val answer = SearchCoverage(nodes = nodes, documents = documents)
+            recovery.observe(answer, emptyList())
+            return recovery.lost(answer)
+        }
+        assertFalse(lost(10, 100_000))
+        lost(3, 100_000)
+        assertFalse(lost(3, 100_000))
+        assertFalse(lost(3, 93_000), "a delete")
+        assertTrue(lost(3, 70_000), "a node coming back")
+    }
+
+    /** Two nodes, two copies, one killed: as measured on 8.763.13, the first answer over half of it before the short wait was up, or just after. */
+    @Test
+    fun `the node left alone is not whole while the one that comes back takes its share`() {
+        for (openedBetween in listOf(true, false)) {
+            val recovery = RecoverySettle(30_000_000_000L) { nanos }
+
+            fun lost(
+                afterMillis: Long,
+                nodes: Int,
+                documents: Long,
+                errors: List<SearchError> = emptyList(),
+            ): Boolean {
+                nanos += afterMillis * 1_000_000L
+                val answer = SearchCoverage(nodes = nodes, documents = documents)
+                recovery.observe(answer, errors)
+                return recovery.lost(answer)
+            }
+            assertFalse(lost(100, 2, 33_778))
+            assertTrue(lost(24, 1, 16_783, listOf(SearchError(SearchError.BACKEND_COMMUNICATION_ERROR, "Backend communication error"))))
+            assertTrue(lost(9_000, 1, 33_774))
+            if (openedBetween) assertFalse(lost(1_040, 1, 33_774), "the copies took over")
+            assertTrue(lost(1_100, 1, 16_782), "it handed half of them over")
+            assertTrue(lost(500, 1, 16_783))
+            assertFalse(lost(120, 2, 33_769))
+            assertTrue(recovery.settling(), "the other one is back")
+        }
     }
 
     /** Cut pages alone, from a cluster made smaller: with no whole answer to say so, only time does. */

@@ -855,7 +855,7 @@ class MockVespaEngine(
                         if (!holds) failed += i
                     }
                 }
-                Reply(200, """{"count":${ops.size},"failed":[${failed.joinToString(",") { """{"index":$it,"outcome":"CONDITION_FAILED","message":"TEST_AND_SET_CONDITION_FAILED"}""" }}]}""")
+                Reply(200, """{"count":${ops.size},"failed":[${failed.joinToString(",") { """{"index":$it,"outcome":"CONDITION_FAILED","message":"${refusedAt(all[it])}"}""" }}]}""")
             }
 
             method == "DELETE" && path.startsWith(docPrefix) -> {
@@ -1625,13 +1625,27 @@ class MockVespaEngine(
     ): Reply {
         val holds = putIfConditionHolds(docId, condition, doc, create) ?: return Reply(400, """{"message":"mock: unsupported test-and-set condition '$condition'"}""")
         // Vespa 8.781.11, measured: 412 for a missing document and for one holding another
-        // event alike, and nothing written in either case.
+        // event alike, and nothing written in either case. Only the message tells them apart.
         return if (holds) {
             Reply(200, """{"id":"$path"}""")
         } else {
-            Reply(412, """{"pathId":"$path","id":"id:event:event::$docId","message":"[UNKNOWN(251013) @ mock]: ReturnCode(TEST_AND_SET_CONDITION_FAILED, Condition did not match document)"}""")
+            Reply(412, """{"pathId":"$path","id":"id:event:event::$docId","message":"${refusedAt(docId)}"}""")
         }
     }
+
+    /** What Vespa (8.763.13) says of a test-and-set put it refused at [docId]. */
+    private fun refusedAt(docId: String): String {
+        val there = runBlocking { inner.get(docId) != null || (':' in docId && inner.search(EventQuery()).any { it.addressOrNull() == docId }) }
+        return "[UNKNOWN(251013) @ mock]: ReturnCode(TEST_AND_SET_CONDITION_FAILED, ${if (there) "Condition did not match document" else "Document does not exist"})"
+    }
+
+    private fun refusedAt(op: JsonObject): String =
+        refusedAt(
+            op
+                .getValue("put")
+                .jsonPrimitive.content
+                .substringAfter("::"),
+        )
 
     /**
      * Write [doc] at [docId] iff [condition] holds there: true when written, false when it failed,

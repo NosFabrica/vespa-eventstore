@@ -613,6 +613,12 @@ class EngineGateTest {
         }
     }
 
+    /** [write] refused as a caller knows to send again: by its own proof, or before it by a gate that has already noticed (`isStoreRefusingWrites`). */
+    private suspend fun assertHeld(write: suspend () -> Unit) {
+        val refusal = assertNotNull(runCatching { write() }.exceptionOrNull(), "it was answered")
+        assertTrue(refusal is EngineRefusesWrites || (refusal is PartialAnswer && refusal.degradation == PartialAnswer.NOT_READY), "$refusal")
+    }
+
     /** The older version meets an address whose document is there, then one that seems empty because its node is gone. */
     @Test
     fun `at an address nothing is created while a node is gone`() {
@@ -629,15 +635,50 @@ class EngineGateTest {
                 assertEquals(setOf(docs[1].moved(1).id), index.putAllIfNewer(listOf(docs[1].moved(1), docs[0].moved(-2))))
 
                 mock.contentUnreachable = true
-                assertFailsWith<EngineRefusesWrites> { index.putAllIfNewer(docs.drop(2)) }
+                assertHeld { index.putAllIfNewer(docs.drop(2)) }
                 mock.contentUnreachable = false
                 withTimeout(20_000) { index.gate!!.awaitWrites() }
                 mock.contentUnreachable = true
-                assertFailsWith<EngineRefusesWrites> { index.putIfNewer(docs[2]) }
+                assertHeld { index.putIfNewer(docs[2]) }
                 mock.contentUnreachable = false
                 withTimeout(20_000) { index.gate!!.awaitWrites() }
                 assertEquals(2, index.count(EventQuery(kinds = listOf(30_382))), "neither was stored")
                 assertTrue(index.putIfNewer(docs[2]))
+            }
+        }
+        mock.stop()
+    }
+
+    /** Vespa says when it met a newer version, so nothing is looked up, and nothing need be proven, to refuse an older one. */
+    @Test
+    fun `an older version is refused without a search`() {
+        val mock = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true)).also { it.contentNodes = 6 }
+        VespaEventIndex(mock.url, addressKeyed = true, recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+            runBlocking {
+                assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
+                val docs = List(20) { i -> EventDoc("%064x".format(i + 100), "a1".repeat(32), 1_700_000_001L, 30_382, listOf(listOf("d", "$i")), "", "b2".repeat(32)) }
+                assertEquals(20, index.putAllIfNewer(docs).size)
+                val searches = mock.searchRequests.size
+                val older = docs.mapIndexed { i, doc -> doc.copy(id = "%064x".format(i + 1), createdAt = doc.createdAt - 1) }
+                assertEquals(emptySet(), index.putAllIfNewer(older))
+                assertFalse(index.putIfNewer(older[0]))
+                assertEquals(searches, mock.searchRequests.size)
+            }
+        }
+        mock.stop()
+    }
+
+    /** The caller read before it, and that read may have missed the newer version that is there. */
+    @Test
+    fun `while a store is moved, no version is answered as stored while a node is gone`() {
+        val mock = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true)).also { it.contentNodes = 6 }
+        VespaEventIndex(mock.url, keying = DocumentKeying(DocumentKeying.Stage.MOVING), recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+            runBlocking {
+                assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
+                val newer = EventDoc("2".repeat(64), "a1".repeat(32), 1_700_000_001L, 30_382, listOf(listOf("d", "x")), "", "b2".repeat(32))
+                index.put(newer)
+                mock.contentUnreachable = true
+                assertHeld { index.put(newer.copy(id = "1".repeat(64), createdAt = newer.createdAt - 1)) }
             }
         }
         mock.stop()
