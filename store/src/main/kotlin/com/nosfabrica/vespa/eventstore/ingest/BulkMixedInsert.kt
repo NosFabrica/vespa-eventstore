@@ -254,7 +254,15 @@ internal class BulkMixedInsert(
             buildList {
                 // Existing docs by id: batch ids + every deletion's e-tag targets. No body:
                 // the replay matches, removes and reacts on the rest, and rewrites none of them.
-                (batchIds + deletions.flatMap { it.deleteEventIds() }).distinct().chunked(PRELOAD_CHUNK).forEach { add(EventQuery(ids = it, headersOnly = true)) }
+                batchIds.distinct().chunked(PRELOAD_CHUNK).forEach { add(EventQuery(ids = it, headersOnly = true)) }
+                // The targets only as far as a deletion's author OWNS them, which is all the replay
+                // may touch: one kind 5 naming 2,000 other people's follow lists had every one of
+                // them read here, tags and all, under both locks, to delete none.
+                deletions
+                    .flatMap { del -> del.deleteEventIds().map { it to del.pubKey } }
+                    .distinct()
+                    .chunked(PRELOAD_CHUNK)
+                    .forEach { named -> add(EventQuery(ids = named.map { it.first }.distinct(), owners = named.map { it.second }.distinct(), headersOnly = true)) }
 
                 // Guards: the flagged owners' stored tombstones targeting THEIR
                 // OWN records in this batch (NIP-09 is same-owner-only, and a
@@ -266,7 +274,7 @@ internal class BulkMixedInsert(
                 val flagged = flaggedDeleters.toHashSet()
                 addAll(tombstoneQueries(records.filter { it.owner() in flagged }.groupBy { it.owner() }, PRELOAD_CHUNK))
                 flaggedVanishers.chunked(PRELOAD_CHUNK).forEach { auth ->
-                    add(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = auth))
+                    add(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = auth, headersOnly = true))
                 }
 
                 // Supersession: existing versions of every record address (same
@@ -295,7 +303,7 @@ internal class BulkMixedInsert(
                 // the same pushdown the per-event path and putIfNewer apply;
                 // and no newer than the deletion itself, which is the replay's
                 // own `until`. Grouped by kind and chunked by author like the
-                // other preload shapes — never one query per (kind, author).
+                // other preload shapes, save the empty-d ones below.
                 val ownAddresses =
                     deletions.flatMap { del ->
                         del
@@ -312,7 +320,10 @@ internal class BulkMixedInsert(
                     .entries
                     .groupBy({ it.key.first }, { it.key.second to it.value.max() })
                     .forEach { (kind, authorsAt) ->
-                        authorsAt.chunked(PRELOAD_CHUNK).forEach { chunk ->
+                        // An addressable kind an author at a time: their versions are read as stubs
+                        // off an id walk, which names one author ([VersionReads.addressable]). Two in
+                        // one query fell through to every document of the kind both ever wrote.
+                        authorsAt.chunked(if (kind.isAddressable()) 1 else PRELOAD_CHUNK).forEach { chunk ->
                             versions(EventQuery(kinds = listOf(kind), authors = chunk.map { it.first }, until = chunk.maxOf { it.second }), kind)
                         }
                     }

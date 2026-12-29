@@ -163,11 +163,11 @@ internal class TrustExplain(
         servedPartial: () -> Boolean,
     ): Explanation {
         fun read(q: EventQuery) = if (acceptsPartial) q.copy(acceptsPartial = true) else q
-        val profiles = index.search(read(EventQuery(kinds = listOf(0), authors = listOf(pubkey), limit = 1))).size
+        val profiles = index.search(read(EventQuery(kinds = listOf(0), authors = listOf(pubkey), limit = 1, headersOnly = true))).size
         // Live lists only, as the pass reads them: an expired 10040 not yet swept
         // would otherwise read as a pass that disagrees with it, which no
         // refresh can ever fix.
-        val lists = index.search(read(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(pubkey), notExpiredAt = nowSecs(), limit = 1)))
+        val lists = index.search(read(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(pubkey), notExpiredAt = nowSecs(), limit = 1, headersOnly = true)))
         // The pass a served read resolves through: strict when it can be built, else (under
         // AcceptPartial, a node down, the cache cold) the one read from the lists that answered.
         val providers = if (acceptsPartial) recompute.servingProviderMap() else recompute.providerMap()
@@ -214,13 +214,13 @@ internal class TrustExplain(
      * AUTH; the explanation is an operator's page.
      */
     suspend fun lens(pubkey: String): Lens {
-        val lists = index.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(pubkey), notExpiredAt = nowSecs(), limit = 1))
+        val lists = index.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(pubkey), notExpiredAt = nowSecs(), limit = 1, headersOnly = true))
         val cached = recompute.providerMap().lensOf(pubkey)
         val stored = ProviderMap.providersOf(lists).lensOf(pubkey)
         // The service the reads WILL use once the pass catches up: the stored
         // list's first rank provider, which is what [ProviderMap] resolves.
         val service = stored.rank ?: cached.rank
-        val hasCards = service?.let { index.search(EventQuery(kinds = listOf(UserAssertionEvent.KIND), authors = listOf(it), limit = 1)).isNotEmpty() }
+        val hasCards = service?.let { index.search(EventQuery(kinds = listOf(UserAssertionEvent.KIND), authors = listOf(it), limit = 1, headersOnly = true)).isNotEmpty() }
         return Lens(
             hasProviderList = lists.isNotEmpty(),
             rankService = cached.rank,

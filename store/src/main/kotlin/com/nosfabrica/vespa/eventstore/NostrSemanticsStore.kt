@@ -1121,7 +1121,7 @@ class NostrSemanticsStore(
             require(Hex.isHexKey(key)) { "pubkey must be 64-hex" }
             val trust = index as? TrustProjection
             if (trust == null) {
-                val listed = index.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(key), notExpiredAt = nowSecs(), limit = 1)).isNotEmpty()
+                val listed = index.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), authors = listOf(key), notExpiredAt = nowSecs(), limit = 1, headersOnly = true)).isNotEmpty()
                 return@withActivity TrustChain(key, listed, null, null, null, null, null, null)
             }
             val l = TrustExplain(index, trust.reputations, trust.recompute, nowSecs).lens(key)
@@ -1418,7 +1418,9 @@ class NostrSemanticsStore(
                     cap == null || count < cap
                 }
             } else {
-                index.search(q).forEach { collect(it.id, it.createdAt) }
+                // Ids alone, and no more than settle the overflow: whole documents were read here,
+                // every match of the words, before anything compared their number to the cap.
+                index.searchIds(if (cap == null) q else q.copy(limit = minOf(q.limit ?: cap, cap))).forEach { collect(it.id, it.createdAt) }
                 onProgress?.invoke(count)
             }
         }
@@ -1660,7 +1662,7 @@ class NostrSemanticsStore(
         (index as? TrustProjection)?.let { return it.removeAllButTrust(ids) }
         val spared =
             index
-                .search(EventQuery(ids = ids, kinds = TrustProjection.TRUST_KINDS, limit = ids.size, complete = true, ranking = EventYql.RANK_UNRANKED))
+                .search(EventQuery(ids = ids, kinds = TrustProjection.TRUST_KINDS, limit = ids.size, complete = true, ranking = EventYql.RANK_UNRANKED, headersOnly = true))
                 .mapTo(HashSet()) { it.id }
         val doomed = if (spared.isEmpty()) ids else ids.filterNot { it in spared }
         if (doomed.isNotEmpty()) index.removeAll(doomed)
