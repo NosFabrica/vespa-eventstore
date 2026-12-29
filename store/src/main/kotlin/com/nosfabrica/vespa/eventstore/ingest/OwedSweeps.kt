@@ -107,16 +107,16 @@ internal class OwedSweeps(
     }
 
     /**
-     * One address's sweep. FULL documents, as every removal the trust
+     * One address's sweep. Documents with their tags, as every removal the trust
      * projection reacts to needs them (a 10040's services, a card's subject),
-     * and because this runs only after a failure.
+     * but not their bodies.
      */
     private suspend fun sweep(
         index: EventIndex,
         address: Address,
     ) {
         val (kind, author, d) = address
-        val base = EventQuery(kinds = listOf(kind), authors = listOf(author))
+        val base = EventQuery(kinds = listOf(kind), authors = listOf(author), headersOnly = true)
         val q = if (d.isNullOrEmpty()) base else base.copy(tags = mapOf("d" to listOf(d)))
         val versions = index.search(q).filter { addressOf(it) == address }
         val newest = versions.minWithOrNull(EventDoc.NEWEST_FIRST) ?: return

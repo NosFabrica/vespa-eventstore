@@ -3431,6 +3431,8 @@ class VespaEventIndexTest {
                     whole.copy(complete = false, acceptsPartial = true),
                     whole.copy(complete = false, limit = 20),
                     EventQuery(ids = cards.take(9).map { it.id }, kinds = listOf(30382), headersOnly = true),
+                    // Ids alone are a key lookup for a document, which reads the whole of it.
+                    EventQuery(ids = cards.take(9).map { it.id }, headersOnly = true),
                 )
             for (q in asked) {
                 val before = mock.searchRequests.size
@@ -3440,6 +3442,15 @@ class VespaEventIndexTest {
                 assertTrue(got.isNotEmpty() && got.all { it.content.isEmpty() && it.sig.isEmpty() && it.dTag() == about }, "$q")
                 assertTrue(sent.filterNot { it.isIdTime() }.all { it["presentation.summary"] == EventYql.SUMMARY_HEADER }, "$q sent $sent")
                 if (q.limit == null) assertEquals(1, sent.size, "one answer")
+            }
+            // A page read as ids first and hydrated by id hydrates the headers alone.
+            VespaEventIndex(mock.url, tuning = ClientTuning(idFirst = true, idFirstMaxDirectHits = 0), dataBounds = false).use { idFirst ->
+                val q = whole.copy(complete = false, limit = 20)
+                val before = mock.searchRequests.size
+                assertEquals(reference.search(q), idFirst.search(q))
+                val sent = mock.searchRequests.drop(before)
+                assertTrue(sent.any { it.isIdTime() }, "ids first: $sent")
+                assertTrue(sent.filterNot { it.isIdTime() }.all { it["presentation.summary"] == EventYql.SUMMARY_HEADER }, "$sent")
             }
             VespaEventIndex(mock.url, tuning = ClientTuning(unboundedHits = 48), dataBounds = false).use { capped ->
                 mock.refuseHitsAbove = 48
@@ -5537,7 +5548,7 @@ class VespaEventIndexTest {
             seedStrategyCorpus(now)
             val q = EventQuery(kinds = listOf(1), authors = listOf(BUSY), limit = 10, nowSecs = now)
             val expected = reference.search(q).map { it.id }
-            VespaEventIndex(mock.url, tuning = ClientTuning(idFirstMaxDirectHits = 0)).use { zero ->
+            VespaEventIndex(mock.url, tuning = ClientTuning(idFirst = true, idFirstMaxDirectHits = 0)).use { zero ->
                 val modes = fetchModes()
                 val before = mock.searchRequests.size
                 assertEquals(expected, zero.search(q).map { it.id })

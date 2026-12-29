@@ -27,6 +27,9 @@ import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
+import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.store.IEventStore
+import com.vitorpamplona.quartz.utils.EventFactory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -43,6 +46,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /**
  * NO TRUST READ CARRIES AN EVENT'S BODY, on a real Vespa of two content nodes (#257).
@@ -52,14 +56,15 @@ import kotlin.test.assertEquals
  * never does: a few cards of that answer had bodies of megabytes. Anyone can publish such a card,
  * or such a provider list (kind 10040), and every process reads every list again after each
  * 10040 write. [EVENTS] of each, [BODY] bytes a body, is more than a [HEAP] container holds either
- * way: the provider pass and the derive must both be served by the container that started.
+ * way: the provider pass, the derive and the batch replacing them all must be served by the
+ * container that started.
  *
  * Tagged `integration`; skips without Docker.
  */
 @Tag("integration")
 class LargeBodyTrustReadsIT {
     @Test
-    fun `a rebuild over cards and lists with large bodies fits a small query container`() {
+    fun `a rebuild and a replacement of cards and lists with large bodies fit a small query container`() {
         assumeTrue(dockerAvailable(), "Docker not available — skipping the large-body IT")
 
         GenericContainer("vespaengine/vespa:latest")
@@ -81,6 +86,16 @@ class LargeBodyTrustReadsIT {
                     val serving = containerPid(vespa)
                     VespaEventStore.open(url = queryUrl, autoDeploy = false, configUrl = configUrl).use { store ->
                         store.rebuildTrust()
+                        assertEquals(serving, containerPid(vespa), "the rebuild never restarted the query container")
+                        // Every stored version replaced in one batch: each is read for the projection's reaction.
+                        // One large body at a time in this JVM too, hence no list of them.
+                        val newer = (0 until EVENTS).flatMap { listOf(replacing(list(it)), replacing(card(it))) }
+                        val outcomes = store.batchInsert(newer)
+                        assertTrue(outcomes.all { it is IEventStore.InsertOutcome.Accepted }, "$outcomes")
+                    }
+                    VespaEventIndex(queryUrl).use { index ->
+                        val left = index.search(EventQuery(kinds = listOf(CARD, LIST), headersOnly = true))
+                        assertEquals(2 * EVENTS to setOf(AT + 1), left.size to left.mapTo(HashSet()) { it.createdAt }, "every large version replaced")
                     }
                     VespaReputationIndex(queryUrl).use { reputations ->
                         assertEquals(EVENTS, reputations.get(SUBJECT)?.influenceScores?.size, "every service's cell")
@@ -100,6 +115,9 @@ class LargeBodyTrustReadsIT {
 
     /** One observer's provider list naming [service], so its cards are projected. */
     private fun list(n: Int): EventDoc = event("list $n", sha256("observer $n"), LIST, listOf(listOf("30382:rank", service(n), "wss://scores.test/")))
+
+    /** [old]'s next version, with no body. */
+    private fun replacing(old: EventDoc): Event = EventFactory.create(sha256("newer ${old.id}"), old.pubkey, old.createdAt + 1, old.kind, old.tags.map { it.toTypedArray() }.toTypedArray(), "", old.sig)
 
     private fun event(
         name: String,

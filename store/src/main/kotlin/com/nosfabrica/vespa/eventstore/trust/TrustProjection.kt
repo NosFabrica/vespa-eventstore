@@ -347,9 +347,9 @@ class TrustProjection(
         val dTag = doc.dTagOrEmpty()
         val q =
             if (doc.kind.isAddressable() && dTag.isNotEmpty()) {
-                EventQuery(kinds = listOf(doc.kind), authors = listOf(doc.pubkey), tags = mapOf("d" to listOf(dTag)))
+                EventQuery(kinds = listOf(doc.kind), authors = listOf(doc.pubkey), tags = mapOf("d" to listOf(dTag)), headersOnly = true)
             } else {
-                EventQuery(kinds = listOf(doc.kind), authors = listOf(doc.pubkey))
+                EventQuery(kinds = listOf(doc.kind), authors = listOf(doc.pubkey), headersOnly = true)
             }
         val existing = inner.search(q).filter { it.addressOrNull() == address }
         val incumbent = existing.minWithOrNull(EventDoc.NEWEST_FIRST)
@@ -789,7 +789,7 @@ class TrustProjection(
                 // `complete`, like every read that feeds a write: a short answer
                 // here is a removed card whose subject is never re-derived, so its
                 // cells linger after a kind-5 — refusing beats silent drift.
-                .mapBounded(QUERY_FANOUT) { chunk -> inner.search(EventQuery(ids = chunk, kinds = TRUST_KINDS, complete = true)) }
+                .mapBounded(QUERY_FANOUT) { chunk -> inner.search(EventQuery(ids = chunk, kinds = TRUST_KINDS, complete = true, headersOnly = true)) }
                 .flatten()
         if (docs.isEmpty()) return inner.removeAll(ids)
         val byId = docs.associateBy { it.id }
