@@ -579,8 +579,8 @@ data class DocRef(
 
 /**
  * The most documents one [EventIndex.visitHeaders] request reads. A count bounds memory only as
- * far as documents are small, so it is kept well under what the container holds: at the ~24 KB a
- * hit #257's heap dump works out to, a page is ~48 MB.
+ * far as documents are small, which is why these reads leave the body out: an ordinary card is
+ * ~520 bytes, a page of them ~1 MB, and a body may be megabytes.
  */
 const val HEADER_PAGE = 2_000
 

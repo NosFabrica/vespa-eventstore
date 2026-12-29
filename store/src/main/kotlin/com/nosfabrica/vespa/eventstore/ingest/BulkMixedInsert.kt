@@ -237,7 +237,7 @@ internal class BulkMixedInsert(
                 reads += block
             }
             when {
-                kind in BulkRecordInsert.WHOLE_DOC_KINDS -> read { gate.withPermit { index.search(q) } }
+                kind in BulkRecordInsert.WHOLE_DOC_KINDS -> read { gate.withPermit { index.search(q.copy(headersOnly = true)) } }
 
                 kind.isAddressable() && author != null -> read { versionReads.addressable(q, kind, author, gate) }
 
@@ -252,8 +252,9 @@ internal class BulkMixedInsert(
 
         val queries =
             buildList {
-                // Existing docs by id: batch ids + every deletion's e-tag targets.
-                (batchIds + deletions.flatMap { it.deleteEventIds() }).distinct().chunked(PRELOAD_CHUNK).forEach { add(EventQuery(ids = it)) }
+                // Existing docs by id: batch ids + every deletion's e-tag targets. No body:
+                // the replay matches, removes and reacts on the rest, and rewrites none of them.
+                (batchIds + deletions.flatMap { it.deleteEventIds() }).distinct().chunked(PRELOAD_CHUNK).forEach { add(EventQuery(ids = it, headersOnly = true)) }
 
                 // Guards: the flagged owners' stored tombstones targeting THEIR
                 // OWN records in this batch (NIP-09 is same-owner-only, and a

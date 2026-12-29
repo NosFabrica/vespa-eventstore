@@ -97,6 +97,76 @@ class TrustProjectionTest {
 
     private fun next() = t++
 
+    /**
+     * REPLACING OR REMOVING A CARD OR A LIST READS NO BODY, whatever the path: the projection reacts
+     * to the removed version's tags, and its body is as large as its author liked. A batch
+     * replacing 150 lists of 3 MB failed on a 512 MB query container (LargeBodyTrustReadsIT). The
+     * cells still follow every one of them.
+     */
+    @Test
+    fun `replacing and removing trust events reads none of their bodies`() =
+        runBlocking {
+            val stored = InMemoryEventIndex()
+            val bodies = mutableListOf<String>()
+            val engine =
+                object : EventIndex by stored {
+                    override suspend fun search(query: EventQuery): List<EventDoc> = stored.search(query).onEach { if (it.kind in TrustProjection.TRUST_KINDS && it.content.isNotEmpty()) bodies += "$query" }
+
+                    override suspend fun get(id: String): EventDoc? = stored.get(id)?.also { if (it.kind in TrustProjection.TRUST_KINDS && it.content.isNotEmpty()) bodies += "get $id" }
+                }
+            val reps = InMemoryReputationIndex()
+            val projected = TrustProjection(engine, reps)
+            val store = NostrSemanticsStore(projected, relay = RelayUrlNormalizer.normalize("ws://localhost:7777"))
+
+            fun UserAssertionEvent.large() = UserAssertionEvent(id, pubKey, createdAt, tags, "a large body", sig)
+
+            fun TrustProviderListEvent.large() = TrustProviderListEvent(id, pubKey, createdAt, tags, "a large body", sig)
+
+            suspend fun rank(about: String) = reps.get(about)?.influenceScores?.get(ServiceKey(service))
+            val subjects = (1..6).map { "%064x".format(0xabc0 + it) }
+
+            suspend fun step(
+                name: String,
+                block: suspend () -> Unit,
+            ) {
+                block()
+                assertEquals(emptyList(), bodies, name)
+            }
+            step("stored") { store.batchInsert(listOf(list10040().large(), list10040(author = observer2).large()) + subjects.map { card(about = it, rank = 10).large() }) }
+            assertEquals(10, rank(subjects[0]))
+            step("replaced in a batch") { store.batchInsert(listOf(list10040().large(), list10040(author = observer2).large()) + subjects.map { card(about = it, rank = 20).large() }) }
+            assertEquals(20, rank(subjects[0]))
+            step("replaced one by one") {
+                store.insert(list10040().large())
+                store.insert(card(about = subjects[0], rank = 30).large())
+            }
+            assertEquals(30, rank(subjects[0]))
+
+            suspend fun idOf(about: String) = stored.search(EventQuery(kinds = listOf(UserAssertionEvent.KIND), tags = mapOf("d" to listOf(about)))).single().id
+            val byId = idOf(subjects[0])
+            step("deleted by id and by address") {
+                store.insert(DeletionRequestEvent(id(), service, next(), arrayOf(arrayOf("e", byId), arrayOf("a", "30382:$service:${subjects[1]}")), "", ""))
+            }
+            val batched = idOf(subjects[2])
+            step("deleted in a batch") {
+                store.batchInsert(
+                    listOf(
+                        DeletionRequestEvent(id(), service, next(), arrayOf(arrayOf("e", batched)), "", ""),
+                        card(about = subjects[3], rank = 40).large(),
+                    ),
+                )
+            }
+            assertEquals(40, rank(subjects[3]))
+            val removed = idOf(subjects[4])
+            step("removed by id") { projected.removeAll(listOf(removed)) }
+            step("erased by filter") { store.delete(Filter(kinds = listOf(UserAssertionEvent.KIND), authors = listOf(service))) }
+            for (about in subjects) assertNoCells(reps, about)
+            step("the orphans swept") {
+                store.batchInsert(subjects.map { card(signer = "7e".repeat(32), about = it).large() })
+                store.delete(Filter(kinds = listOf(TrustProviderListEvent.KIND)))
+            }
+        }
+
     private var seq = 0
 
     private fun id() = (++seq).toString(16).padStart(64, '0')
