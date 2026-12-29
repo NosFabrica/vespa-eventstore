@@ -53,17 +53,10 @@ import kotlin.time.Duration.Companion.minutes
 /**
  * [AddressKeyMigration] on two content nodes, one of which crashes, comes back, and is then gone for longer than Vespa
  * waits before it gives its buckets to the other; and the process that moves the store dies too. With one copy of a
- * document, as production keeps, what a node held is simply not there while it is down, and a deletion sent before
- * anyone knows is lost ([NOTICED_NANOS]): those are counted, and any other event that comes back fails.
+ * document, as production keeps, what a node held is simply not there while it is down.
  */
 @Tag("integration")
 class AddressKeyMigrationNodeFailureIT {
-    private class Deletion(
-        val asked: Long,
-        val answered: Long,
-        val words: String,
-    )
-
     private class Process(
         url: String,
     ) : AutoCloseable {
@@ -92,7 +85,7 @@ class AddressKeyMigrationNodeFailureIT {
 
     private fun survives(copies: Int) =
         SmallVespa.onSmallVespa(redundancy = copies) { vespa, url, _ ->
-            Process(url).use { a -> Process(url).use { b -> withContext(Dispatchers.Default) { withTimeout(15.minutes) { moveUnderFailures(vespa, url, a, b, copies) } } } }
+            Process(url).use { a -> Process(url).use { b -> withContext(Dispatchers.Default) { withTimeout(15.minutes) { moveUnderFailures(vespa, url, a, b) } } } }
         }
 
     private suspend fun moveUnderFailures(
@@ -100,7 +93,6 @@ class AddressKeyMigrationNodeFailureIT {
         url: String,
         a: Process,
         b: Process,
-        copies: Int,
     ) {
         a.index.gate!!.awaitWrites()
         b.index.gate!!.awaitWrites()
@@ -112,8 +104,7 @@ class AddressKeyMigrationNodeFailureIT {
         val expected = ConcurrentHashMap<Int, EventDoc>()
         stored.forEachIndexed { i, doc -> expected[i] = doc }
         val wrong = ConcurrentLinkedQueue<String>()
-        val deleted = ConcurrentHashMap<String, Deletion>()
-        val left = ConcurrentLinkedQueue<Long>()
+        val deleted = ConcurrentHashMap<String, String>()
         val started = System.nanoTime()
         val writes = AtomicInteger()
         val failed = AtomicInteger()
@@ -139,11 +130,9 @@ class AddressKeyMigrationNodeFailureIT {
                 launch {
                     while (moved.get() < ADDRESSES / 8) delay(20)
                     at("crash")
-                    left += System.nanoTime()
                     SmallVespa.crashSecondNode(vespa)
                     while (movedByNext.get() < ADDRESSES / 8) delay(20)
                     at("gone")
-                    left += System.nanoTime()
                     SmallVespa.secondNode(vespa, run = false)
                     delay(GONE_MILLIS)
                     at("back")
@@ -180,14 +169,9 @@ class AddressKeyMigrationNodeFailureIT {
         val held = b.index.search(EventQuery(kinds = listOf(CARD), complete = true)).associateBy { it.addressOrNull()!! }
         val want = expected.values.associateBy { it.addressOrNull()!! }
         assertEquals(emptyList(), (want.keys - held.keys).take(20), "lost")
-        val (unheard, back) =
-            (held.keys - want.keys).partition { address ->
-                copies == 1 && deleted[address]?.let { d -> left.any { d.answered >= it && d.asked <= it + NOTICED_NANOS } } == true
-            }
-        println("NODE ${unheard.size} of ${deleted.size} deleted addresses are back: deleted in the moment a node left with their only copy")
-        assertEquals(emptyList(), back.map { "$it ${held.getValue(it).createdAt}: ${deleted[it]?.words}" }.take(20), "back from the dead")
+        assertEquals(emptyList(), (held.keys - want.keys).map { "$it ${held.getValue(it).createdAt}: ${deleted[it]}" }.take(20), "back from the dead")
         assertEquals(emptyList(), want.filter { (address, doc) -> held.getValue(address).id != doc.id }.map { (address, doc) -> "$address holds ${held.getValue(address).createdAt}, not ${doc.createdAt}" }.take(20))
-        assertEquals(want.keys + unheard, AddressKeyMigrationIT.documentIds(url).toSet(), "every one at its address, and no other document")
+        assertEquals(want.keys, AddressKeyMigrationIT.documentIds(url).toSet(), "every one at its address, and no other document")
         assertTrue(writes.get() > 200)
     }
 
@@ -200,7 +184,7 @@ class AddressKeyMigrationNodeFailureIT {
         wrong: ConcurrentLinkedQueue<String>,
         writes: AtomicInteger,
         failed: AtomicInteger,
-        deleted: ConcurrentHashMap<String, Deletion>,
+        deleted: ConcurrentHashMap<String, String>,
         where: () -> String,
     ) {
         val random = Random(worker)
@@ -238,11 +222,10 @@ class AddressKeyMigrationNodeFailureIT {
 
                 else -> {
                     if (held != null) {
-                        val from = System.nanoTime()
-                        val during = where()
+                        val from = where()
                         untilAnswered { index.removeDocs(listOf(held)) }
                         expected.remove(i)
-                        deleted[held.addressOrNull()!!] = Deletion(from, System.nanoTime(), "${held.createdAt} deleted from $during to ${where()}")
+                        deleted[held.addressOrNull()!!] = "${held.createdAt} deleted from $from to ${where()}"
                     }
                 }
             }
@@ -270,13 +253,6 @@ class AddressKeyMigrationNodeFailureIT {
 
         /** Past the 30 s a copy sent to a node that is down may still land after. */
         const val NOTICE = 35_000L
-
-        /**
-         * How long the gate may take to see that a node left: it asks every 5 s. Until then Vespa answers 200 to the
-         * removal of a document whose only copy was on that node, and the document is back when the node is. Moved or
-         * not, and by event id as at an address (measured on both: 2,306 of 6,303 removals sent without a gate).
-         */
-        const val NOTICED_NANOS = 8_000_000_000L
 
         /** Past the minute Vespa leaves a node's buckets to it (`transition-time`). */
         const val GONE_MILLIS = 80_000L

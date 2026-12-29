@@ -166,7 +166,14 @@ class AddressKeyMigrationIT {
                                                 val doc = stored[random.nextInt(ADDRESSES * 3 / 4, ADDRESSES)]
                                                 if (other.index.get(doc.id)?.id != doc.id) missing.merge("get", 1, Int::plus)
                                                 if (other.index.existingIds(listOf(doc.id)).isEmpty()) missing.merge("existingIds", 1, Int::plus)
-                                                val page = other.index.search(EventQuery(kinds = listOf(CARD), authors = listOf(doc.pubkey)))
+                                                val page =
+                                                    try {
+                                                        other.index.search(EventQuery(kinds = listOf(CARD), authors = listOf(doc.pubkey)))
+                                                    } catch (_: PartialAnswer) {
+                                                        // Its hits were removed as it read them, under every ask: refused, not wrong.
+                                                        refusals.incrementAndGet()
+                                                        continue
+                                                    }
                                                 if (page.none { it.id == doc.id }) missing.merge("search", 1, Int::plus)
                                                 if (page.distinctBy { it.id }.size != page.size) twice.incrementAndGet()
                                             }

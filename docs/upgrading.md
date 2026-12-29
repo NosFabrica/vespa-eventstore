@@ -4,6 +4,32 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A delete, or a version at its address, is confirmed only once no content node was missing (2026-12)
+
+With one copy of each document, Vespa answers 200 to a delete whose document is on a node that has just gone, and
+the event is back when the node is: of 6,303 sent in the 6 s after a node stopped, 2,306 came back (8.763.13). In a
+store keyed by address, an OLDER version offered then finds nothing at its address, is stored, and stays in place of the
+newer one when the node returns: 599 of 1,998 offered. Now, in a store opened **with a gate** (`StoreGateSettings`):
+
+- **Every removal** is followed by the gate's own small query, and refused if a node was missing
+  (`isStoreRefusingWrites()`). A refused kind 5, vanish or `delete` is sent again whole: the request is stored only
+  after what it erases. A replaced version left behind is swept when its address is next written.
+- **A version at its address** first replaces only. Where that is refused, one is created only if a lookup finds nothing
+  there and no node was missing after it; otherwise it is refused the same way.
+
+| p50, one machine, 8.763.13 | without a gate | with one |
+|---|---|---|
+| a lone delete | 3.4 to 4.3 ms | 5.9 to 6.2 ms |
+| a replacement, keyed by event id | 12 to 13 ms | 15.6 to 16 ms |
+| a replacement, keyed by address | 4.5 to 4.6 ms | 4.5 to 4.8 ms |
+| the first version at an address | 4.3 to 4.7 ms | 12 to 13 ms |
+| an older version, refused | 2.5 to 3.2 ms | 4.3 to 4.5 ms |
+| 10,000 replacements in bulk, by address | 1.1 to 1.4 s | 1.2 to 1.4 s |
+| 10,000 first versions in bulk | 0.9 to 1.1 s | 2.0 to 2.6 s |
+
+**Without a gate nothing changes**: such a delete is still confirmed, and lost, and so is such a newer version. With one,
+a node that goes in the milliseconds between the check and the put can still let an older version in.
+
 ## A new store is address-keyed, and an existing one can be moved (2026-12)
 
 A replaceable or addressable event is stored under its NIP-01 address instead of its event id, so a new

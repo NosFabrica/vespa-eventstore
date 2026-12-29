@@ -878,7 +878,13 @@ class MockVespaEngine(
 
             method == "GET" && path.startsWith(docPrefix) -> {
                 // Address-keyed, a replaceable is not at its event id.
-                val doc = runBlocking { inner.get(path.removePrefix(docPrefix)) }?.takeUnless { inner.supersedesViaPut && it.addressOrNull() != null }
+                val docId = URLDecoder.decode(path.removePrefix(docPrefix), Charsets.UTF_8)
+                val doc =
+                    if (inner.supersedesViaPut && ':' in docId) {
+                        runBlocking { inner.search(EventQuery()) }.firstOrNull { it.addressOrNull() == docId }
+                    } else {
+                        runBlocking { inner.get(docId) }?.takeUnless { inner.supersedesViaPut && it.addressOrNull() != null }
+                    }
                 val fieldSet = rawQuery?.let { params(it)["fieldSet"] }
                 documentGetFieldSets += fieldSet
                 if (doc == null) {
@@ -1639,7 +1645,7 @@ class MockVespaEngine(
         create: Boolean,
     ): Boolean? {
         if (inner.supersedesViaPut && condition == "event.created_at < ${doc.createdAt} or (event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")") {
-            return if (create) runBlocking { inner.putIfNewer(doc) } else null
+            return runBlocking { (create || inner.search(EventQuery(authors = listOf(doc.pubkey))).any { it.addressOrNull() == docId }) && inner.putIfNewer(doc) }
         }
         val wanted = Regex("""^event\.id\s*==\s*"([0-9a-f]{64})"$""").find(condition.trim())?.groupValues?.get(1) ?: return null
         return synchronized(conditionalPuts) {
