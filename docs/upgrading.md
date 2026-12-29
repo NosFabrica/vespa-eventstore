@@ -16,6 +16,8 @@ newer one when the node returns: 599 of 1,998 offered. Now, in a store opened **
   after what it erases. A replaced version left behind is swept when its address is next written.
 - **A version at its address** first replaces only. Where that is refused, one is created only if a lookup finds nothing
   there and no node was missing after it; otherwise it is refused the same way.
+- **While a store is moved to address keys**, a version is written only once no node was missing after the read that chose
+  it: one small query more for each write, until the move is done.
 
 | p50, one machine, 8.763.13 | without a gate | with one |
 |---|---|---|

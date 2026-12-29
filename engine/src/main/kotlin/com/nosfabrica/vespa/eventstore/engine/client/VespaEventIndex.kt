@@ -880,6 +880,9 @@ class VespaEventIndex(
     override suspend fun putAll(docs: List<EventDoc>) {
         askKeying(writing = true)
         val (contested, plain) = docs.partition(::putsConditionally)
+        // While a store is moved the caller decided by a read, which misses documents, and does not say so, for seconds after
+        // a node is back: an older version was then answered as stored. No node was missing after that read, or it is refused.
+        if (contested.isNotEmpty() && keying.dual) gate?.proveAbsent()
         // One version of each address: what the newest-wins puts of them all would leave.
         contested
             .groupBy { it.addressDocId() }

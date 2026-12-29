@@ -643,6 +643,22 @@ class EngineGateTest {
         mock.stop()
     }
 
+    /** The caller read before it, and that read may have missed the newer version that is there. */
+    @Test
+    fun `while a store is moved, no version is answered as stored while a node is gone`() {
+        val mock = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true)).also { it.contentNodes = 6 }
+        VespaEventIndex(mock.url, keying = DocumentKeying(DocumentKeying.Stage.MOVING), recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+            runBlocking {
+                assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
+                val newer = EventDoc("2".repeat(64), "a1".repeat(32), 1_700_000_001L, 30_382, listOf(listOf("d", "x")), "", "b2".repeat(32))
+                index.put(newer)
+                mock.contentUnreachable = true
+                assertFailsWith<EngineRefusesWrites> { index.put(newer.copy(id = "1".repeat(64), createdAt = newer.createdAt - 1)) }
+            }
+        }
+        mock.stop()
+    }
+
     @Test
     fun `under a writer lock an engine that cannot prove a removal refuses it in bounded time`() =
         runBlocking {
