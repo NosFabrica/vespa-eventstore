@@ -84,6 +84,19 @@ class AddressKeyMigrationIT {
         }
     }
 
+    /** [read]'s answer, asked again for a minute while it is refused: Vespa may move or remove what a read has just matched, and refused is not wrong. */
+    private suspend fun <T> answered(read: suspend () -> T): T {
+        val until = System.nanoTime() + 60_000_000_000L
+        while (true) {
+            try {
+                return read()
+            } catch (e: PartialAnswer) {
+                if (System.nanoTime() > until) throw e
+                delay(200)
+            }
+        }
+    }
+
     @Test
     fun `a store is moved to address keys while two processes write, delete and read it`() =
         vespa { url ->
@@ -164,8 +177,8 @@ class AddressKeyMigrationIT {
                                             val random = Random(99)
                                             while (writing.get()) {
                                                 val doc = stored[random.nextInt(ADDRESSES * 3 / 4, ADDRESSES)]
-                                                if (other.index.get(doc.id)?.id != doc.id) missing.merge("get", 1, Int::plus)
-                                                if (other.index.existingIds(listOf(doc.id)).isEmpty()) missing.merge("existingIds", 1, Int::plus)
+                                                if (answered { other.index.get(doc.id) }?.id != doc.id) missing.merge("get", 1, Int::plus)
+                                                if (answered { other.index.existingIds(listOf(doc.id)) }.isEmpty()) missing.merge("existingIds", 1, Int::plus)
                                                 val page =
                                                     try {
                                                         other.index.search(EventQuery(kinds = listOf(CARD), authors = listOf(doc.pubkey)))
@@ -195,7 +208,7 @@ class AddressKeyMigrationIT {
                     assertEquals(0, twice.get(), "and never twice in one answer")
                     for (process in listOf(mover, other)) {
                         assertEquals(Stage.ADDRESS, process.keying.stage)
-                        val held = process.index.search(EventQuery(kinds = listOf(CARD)))
+                        val held = answered { process.index.search(EventQuery(kinds = listOf(CARD))) }
                         assertEquals(expected.values.map { it.id }.sorted(), held.map { it.id }.sorted(), "one version of each address, the one last written")
                     }
                     // By document id: nothing is left under an event id but the notes.
