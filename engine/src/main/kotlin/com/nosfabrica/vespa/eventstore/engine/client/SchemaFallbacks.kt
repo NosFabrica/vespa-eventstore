@@ -23,6 +23,7 @@ package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import com.nosfabrica.vespa.eventstore.engine.text.StemText
 import java.util.concurrent.atomic.AtomicLong
 
@@ -63,6 +64,12 @@ internal class SchemaFallbacks(
          * request per interval and an upgraded one has it back within one.
          */
         const val SELECT_RETRY_AFTER_MS = 300_000L
+
+        /**
+         * How long id reads stay on the string id after a schema refused the words ([idMatches]):
+         * the price of asking again is one refused query a minute.
+         */
+        const val ID_WORDS_RETRY_AFTER_MS = 60_000L
 
         /** A park slot's value while nothing is parked (an `AtomicLong` has no null). */
         private const val NOT_PARKED = Long.MIN_VALUE
@@ -162,6 +169,48 @@ internal class SchemaFallbacks(
         if (current != NOT_PARKED && clock() - current < 0) return false
         return leanChainParkedUntil.compareAndSet(current, clock() + SELECT_RETRY_AFTER_MS)
     }
+
+    /** How a query names ids: by [IdWords.onWords], by [IdWords.onString], or as built. */
+    enum class IdMatch(
+        /** The field whose absence refuses it; null for the one no schema refuses. */
+        val key: String?,
+    ) {
+        WORDS(IdWords.KEY),
+        STRING(IdWords.STRING_KEY),
+        BUILT(null),
+    }
+
+    /**
+     * The ways to name ids, in the order to try them until the schema refuses one no more. The schema
+     * is expected to change under a running client, so what it took last ([markIdMatch]) goes first
+     * for [ID_WORDS_RETRY_AFTER_MS] only, and a refusal of that goes round again.
+     *
+     * [IdMatch.BUILT] LAST, after the words were refused a second time: a schema without the string id
+     * answers it with no hits and no error. A schema that dropped it between two of these attempts
+     * refuses the alias and then takes the words. What refuses both holds string ids alone, and
+     * cannot drop them over documents before a deploy that adds the words (`SchemaDeployer`).
+     */
+    fun idMatches(): List<IdMatch> =
+        when (if (clock() - idMatchParkedUntil.get() < 0) idMatch else IdMatch.WORDS) {
+            IdMatch.WORDS -> listOf(IdMatch.WORDS, IdMatch.STRING, IdMatch.WORDS, IdMatch.BUILT)
+            IdMatch.STRING -> listOf(IdMatch.STRING, IdMatch.WORDS, IdMatch.STRING, IdMatch.WORDS, IdMatch.BUILT)
+            IdMatch.BUILT -> listOf(IdMatch.BUILT)
+        }
+
+    @Volatile private var idMatch = IdMatch.WORDS
+
+    private val idMatchParkedUntil = AtomicLong(0)
+
+    /** The schema took [match] after refusing what [idMatches] put before it. */
+    fun markIdMatch(match: IdMatch) {
+        idMatch = match
+        idMatchParkedUntil.set(clock() + ID_WORDS_RETRY_AFTER_MS)
+    }
+
+    fun refusesIdMatch(
+        e: IllegalArgumentException,
+        match: IdMatch,
+    ): Boolean = match.key != null && e.message?.contains("400") == true && e.message?.contains(missingFieldPhrase(match.key)) == true
 
     fun isMissingEventSummary(e: IllegalArgumentException): Boolean = e.message?.contains("400") == true && e.message?.contains(EventYql.SUMMARY_EVENT) == true
 

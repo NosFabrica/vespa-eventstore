@@ -37,6 +37,7 @@ import com.nosfabrica.vespa.eventstore.engine.ScoredHit
 import com.nosfabrica.vespa.eventstore.engine.ServedDegraded
 import com.nosfabrica.vespa.eventstore.engine.VersionCensus
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.forEachBounded
@@ -51,6 +52,7 @@ import com.nosfabrica.vespa.eventstore.engine.metrics.currentActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventSelection
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import com.nosfabrica.vespa.eventstore.engine.query.SelectForm
 import com.nosfabrica.vespa.eventstore.engine.query.VespaQuery
 import com.nosfabrica.vespa.eventstore.engine.removalStub
@@ -533,7 +535,8 @@ class VespaEventIndex(
      * tree (a stored kind 3 is 50-500 KB of them), all to answer one bit. Not for an
      * address-keyed index, whose replaceables are not at the id docid.
      *
-     * Proton skips the document-store read for it: `id` is an attribute, and a field set held
+     * Proton skips the document-store read for it: `pubkey` is an attribute (`id` no longer is,
+     * [IdWords]; the measurement below was taken on it when it was), and a field set held
      * wholly in attributes is filled from them (`DocumentRetriever::need_fetch_from_doc_store`,
      * Vespa 8.788.13). So does the built-in `[id]` set (a 200 with no fields), and the two measured
      * alike: `BENCH_INSERT_PROBE`, five interleaved rounds per arm on a 62k-document single node,
@@ -545,14 +548,14 @@ class VespaEventIndex(
     private suspend fun stored(id: String): Boolean {
         if (!Hex.isHexKey(id)) return false
         gate?.admitRead(whole = false)
-        val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}?fieldSet=$EVENT_DOCTYPE:id")
+        val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}?fieldSet=$EVENT_DOCTYPE:pubkey")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return false
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
-        // [get]'s null for a 200: no fields, or an empty id field ([VespaSummary.toDoc]).
+        // [get]'s null for a 200 with no document in it: every stored event has an author.
         return !resp
             .decode(VESPA_JSON, DocEnvelope.serializer())
             .fields
-            ?.id
+            ?.pubkey
             .isNullOrEmpty()
     }
 
@@ -582,7 +585,9 @@ class VespaEventIndex(
         return resp
             .decode(VESPA_JSON, DocEnvelope.serializer())
             .fields
-            ?.toDoc()
+            ?.takeIf { it.pubkey.isNotEmpty() }
+            // Keyed by its id here, so the docid asked for is the id: no field of the answer says it.
+            ?.toDoc(id = id)
             ?.removalStub(withDTag = false)
     }
 
@@ -1386,7 +1391,7 @@ class VespaEventIndex(
                 // on the moment it and every chunk before it are back.
                 val chunks =
                     page.chunked(HYDRATE_CHUNK).map { refs ->
-                        async { permits.withPermit { hydrate(refs.map { VespaSummary(id = it.id, createdAt = it.createdAt) }, walk.acceptsPartial) } }
+                        async { permits.withPermit { hydrate(refs.map { VespaSummary(storedId = it.id, createdAt = it.createdAt) }, walk.acceptsPartial) } }
                     }
                 for (chunk in chunks) {
                     for (doc in chunk.await()) emit(doc.toRaw() ?: continue)
@@ -1969,7 +1974,7 @@ class VespaEventIndex(
             lowest += page
             lowest.size < need
         }
-        val kept = lowest.sortedWith(DOCREF_NEWEST_FIRST).take(need).map { VespaSummary(id = it.id, createdAt = it.createdAt) }
+        val kept = lowest.sortedWith(DOCREF_NEWEST_FIRST).take(need).map { VespaSummary(storedId = it.id, createdAt = it.createdAt) }
         val members = if (idsOnly) kept else hydrate(kept, second.acceptsPartial)
         return TieGroup(members, maxOf(ties.size, total, lowest.size))
     }
@@ -3390,13 +3395,14 @@ class VespaEventIndex(
                 ?: return IngestStats.timed("walk.scan.unselectable") { super.visitIds(query, withDTag, onPage) }
         // Vespa fieldSet syntax is "<doctype>:<field>,<field>,…" — the doctype
         // prefixes the list ONCE (else: ILLEGAL_PARAMETERS).
-        // `id` is PROJECTED, not parsed off the docid: under address-keying a
+        // `id` is PROJECTED, not parsed off the docid, where the two differ: under address-keying a
         // replaceable's docid is its address (`<kind>:<pubkey>[:<d>]`), and the
         // tail of that is the d-tag or the author — every NIP-77 snapshot of a
         // provider's cards, which all sit on one timestamp and so take this
-        // walk, offered a peer ids that exist nowhere. The cursor walk reads
-        // the attribute; this one now does too.
-        val fieldSet = "$EVENT_DOCTYPE:id,created_at" + if (withDTag) ",tag_index" else ""
+        // walk, offered a peer ids that exist nowhere. It comes off the
+        // document store (`id` is no attribute, [IdWords]), so a store keyed
+        // by id, whose docid IS the id, does not ask for it.
+        val fieldSet = "$EVENT_DOCTYPE:" + (if (addressKeyed) "id," else "") + "created_at" + if (withDTag) ",tag_index" else ""
         // THE ONE WALK NOTHING COULD SEE. Every other branch here is timed, and
         // this — the most expensive of them — was not: a document-API visit is
         // not a query, so it books no engine time against any caller on the
@@ -3761,6 +3767,44 @@ class VespaEventIndex(
         return out
     }
 
+    /** How many stored documents have no id words yet ([IdWordsBackfill]); refused on a schema that derives none. */
+    suspend fun missingIdWords(): Long {
+        val root =
+            try {
+                queryRoot(EventYql.buildWithoutIdWords(), hits = 0)
+            } catch (e: IllegalArgumentException) {
+                if (e.message?.contains(SchemaFallbacks.missingFieldPhrase(IdWords.FIELDS[0])) != true) throw e
+                throw IllegalStateException("the serving schema has no id words: deploy it with ${IdForm.ENV}=both first (docs/upgrading.md)", e)
+            }
+        return (GroupingResults.firstCount(root ?: error("vespa answered a count with no root")) ?: 0).toLong()
+    }
+
+    /**
+     * Writes the id words of every document stored before the schema derived them ([IdWordsBackfill]):
+     * the step between deploying `VESPA_ID_FORM=both` and `=longs`. Returns how many still have none;
+     * 0 is what the deploy guard asks for. Safe beside live writes and on more than one process, and
+     * run again it only writes what is left.
+     */
+    suspend fun backfillIdWords(progress: IdWordsProgress = IdWordsProgress()): Long =
+        IdWordsBackfill(
+            pages = { each ->
+                visits.pages("true", "$EVENT_DOCTYPE:id") { docs -> each(docs.mapNotNull { d -> d.fields?.id?.let { IdWordsBackfill.IdAt(d.id, it) } }) }
+            },
+            written = { ids ->
+                ids
+                    .chunked(ID_WORDS_CHUNK)
+                    .flatMap { chunk -> EventYql.buildWithIdWords(chunk)?.let { searchRoot(it, hits = chunk.size).children }.orEmpty() }
+                    .mapNotNullTo(HashSet()) { it.fields?.id }
+            },
+            assign = { docs ->
+                feed
+                    .sendAll(docs) { d ->
+                        feed.client.update(DocumentId.of(d.docId), """{"fields":{"id":{"assign":"${d.id}"}}}""", feedParams().testAndSetCondition("event.id == \"${d.id}\""))
+                    }.forEach { op -> val _ = op.await() }
+            },
+            missing = ::missingIdWords,
+        ).run(progress)
+
     /**
      * [EventIndex.scoreLinks] in three reads, two of them concurrent:
      *
@@ -3902,6 +3946,31 @@ class VespaEventIndex(
         hits: Int,
     ): VespaHttp.HttpResp {
         val built = asked.withDeadline(currentCoroutineContext()[EngineDeadline])
+        // Ids are matched by their words (IdWords); a schema matching them as strings refuses that by name.
+        val words = IdWords.onWords(built) ?: return queryBodyOnClass(built, hits)
+        val ways = fallbacks.idMatches()
+        ways.forEachIndexed { i, way ->
+            val vq =
+                when (way) {
+                    SchemaFallbacks.IdMatch.WORDS -> words
+                    SchemaFallbacks.IdMatch.STRING -> IdWords.onString(built) ?: built
+                    SchemaFallbacks.IdMatch.BUILT -> built
+                }
+            try {
+                return queryBodyOnClass(vq, hits).also { if (i > 0) fallbacks.markIdMatch(way) }
+            } catch (e: IllegalArgumentException) {
+                if (!fallbacks.refusesIdMatch(e, way)) throw e
+                IngestStats.timed(ID_WORDS_REFUSED_STAGE) { }
+            }
+        }
+        error("no schema refuses ids asked as built")
+    }
+
+    /** [queryBody]'s read on its summary class ([EventYql.onSummaryClass]), and as built on a schema without the class. */
+    private suspend fun queryBodyOnClass(
+        built: VespaQuery,
+        hits: Int,
+    ): VespaHttp.HttpResp {
         val vq = EventYql.onSummaryClass(built, fallbacks.eventSummaryAvailable)
         if (vq === built || vq.params["presentation.summary"] != EventYql.SUMMARY_EVENT) return queryBodyAsIs(vq, hits)
         return try {
@@ -4658,7 +4727,7 @@ class VespaEventIndex(
         const val STUB_GET_FANOUT = 16
 
         /** The fields a [stubs] GET asks for: what a [removalStub] holds, every one an attribute (`event.sd`). */
-        const val STUB_FIELDS = "$EVENT_DOCTYPE:id,pubkey,kind,created_at,owner"
+        const val STUB_FIELDS = "$EVENT_DOCTYPE:pubkey,kind,created_at,owner"
 
         /**
          * Authors per [newestVersions] grouping. The width the store's own
@@ -4781,6 +4850,12 @@ class VespaEventIndex(
 
         /** Booked once each time a package without the lean chain parks it ([SchemaFallbacks.leanChainAvailable]). */
         const val LEAN_CHAIN_REFUSED_STAGE = "query.leanchain.refused"
+
+        /** Ids per "which have their words" lookup of [backfillIdWords]. */
+        const val ID_WORDS_CHUNK = 1_000
+
+        /** Booked each time a schema still matching ids as strings refuses their words ([SchemaFallbacks.idMatches]): about once a minute until its ids are moved. */
+        const val ID_WORDS_REFUSED_STAGE = "query.idwords.refused"
 
         /** The [IngestStats] stage under which each read eligible for id-first books the mode it took ([recallSummaries]). */
         const val FETCH_STAGE = "recency.fetch"

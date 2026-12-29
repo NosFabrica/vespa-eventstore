@@ -278,7 +278,7 @@ class DeletionsTest {
             assertEquals(setOf(follows.id, note.id, wrap.id, card.id), removed.mapTo(HashSet()) { it.id }, "what alice owns, and no other")
             assertEquals(setOf(bobs.id, tombstone.id, sibling.id), index.search(EventQuery()).mapTo(HashSet()) { it.id })
             val sets = mock.documentGetFieldSets.toList()
-            assertEquals(targets.size, sets.count { it == "event:id,pubkey,kind,created_at,owner" }, "one stub GET per target: $sets")
+            assertEquals(targets.size, sets.count { it == "event:pubkey,kind,created_at,owner" }, "one stub GET per target: $sets")
             assertEquals(1, sets.count { it == null }, "and only the card read whole: $sets")
             assertEquals(card.tags.map { it.toList() }, removed.single { it.id == card.id }.tags, "handed over whole, for the projection to react to")
             val stub = removed.single { it.id == wrap.id }

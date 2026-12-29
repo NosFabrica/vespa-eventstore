@@ -21,8 +21,10 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
 import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
+import com.nosfabrica.vespa.eventstore.engine.client.IdWordsProgress
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
@@ -52,6 +54,7 @@ import com.vitorpamplona.quartz.nip01Core.store.IEventStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -100,6 +103,9 @@ class VespaEventStore internal constructor(
     private val keyingProgress: TrustKeyingProgress = TrustKeyingProgress(),
     /** Opened with `readOnly = true`: the trust repairs below refuse too, as the store's own writes do. */
     private val readOnly: Boolean = false,
+    /** The background move of stored ids to their words; null unless opened with `VESPA_ID_FORM=both`. */
+    private val idWords: Job? = null,
+    private val idWordsProgress: IdWordsProgress = IdWordsProgress(),
 ) : LensedEventStore by store {
     private fun checkWritable(operation: String) {
         if (readOnly) readOnlyRefusal(operation)
@@ -126,6 +132,17 @@ class VespaEventStore internal constructor(
     /** [awaitCorpus], for a store that takes writes. */
     suspend fun awaitWritable(heavy: Boolean = false) {
         eventIndex.gate?.awaitWrites(heavy)
+    }
+
+    /**
+     * Write the id words of every document stored before the schema derived them, and return how
+     * many still have none: the step between deploying `VESPA_ID_FORM=both` and `=longs`, which the
+     * second deploy is refused without (docs/upgrading.md). A store opened with `both` runs it by
+     * itself in the background; this is the same work for a tool that wants to wait for it.
+     */
+    suspend fun backfillIdWords(progress: IdWordsProgress = idWordsProgress): Long {
+        checkWritable("backfillIdWords")
+        return withActivity(Activity.Reconcile) { eventIndex.backfillIdWords(progress) }
     }
 
     /** The engine's feed-health status line (bulk-ingest backpressure), for progress/status output. */
@@ -209,7 +226,7 @@ class VespaEventStore internal constructor(
      */
     fun backgroundStatus(): String =
         // A reader runs no migration; "notstarted" there would read as one still owed.
-        listOf(if (readOnly) "read-only (the writer migrates)" else keyingProgress.line(), TrustProgress.line(), TrustCoverage.line(), DegradedReads.line(), BackgroundFailures.statusLine())
+        listOf(if (readOnly) "read-only (the writer migrates)" else keyingProgress.line(), TrustProgress.line(), TrustCoverage.line(), DegradedReads.line(), idWordsProgress.line(), BackgroundFailures.statusLine())
             .filter { it.isNotBlank() }
             .joinToString("; ")
 
@@ -355,6 +372,7 @@ class VespaEventStore internal constructor(
         // BackgroundFailures.TRUST_KEYING — one such loop per opened-and-closed
         // store, for the life of the process.
         keying?.cancel()
+        idWords?.cancel()
         store.close()
     }
 
@@ -610,8 +628,32 @@ class VespaEventStore internal constructor(
             ledger.gauge("trust.keying.visited") { keyingMigration.progress.visited.get() }
             ledger.gauge("trust.keying.total") { keyingMigration.progress.total.get() }
             ledger.gauge("trust.keying.keys.removed") { keyingMigration.progress.keysRemoved.get() }
-            return VespaEventStore(store, eventIndex, metered, reconciler, trust, drainScope, keying, keyingMigration.progress, readOnly)
+            val idWordsProgress = IdWordsProgress()
+            val idWords = if (!readOnly && tuning.idFormOrEnv() == IdForm.BOTH) moveIdWords(eventIndex, idWordsProgress) else null
+            ledger.gauge("idwords.missing") { idWordsProgress.left.get() }
+            ledger.gauge("idwords.written") { idWordsProgress.moved.get() }
+            return VespaEventStore(store, eventIndex, metered, reconciler, trust, drainScope, keying, keyingMigration.progress, readOnly, idWords, idWordsProgress)
         }
+
+        /** [VespaEventIndex.backfillIdWords] until no document is left without its words, retried on failure: what is written stays written. */
+        private fun moveIdWords(
+            index: VespaEventIndex,
+            progress: IdWordsProgress,
+        ): Job =
+            CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+                while (true) {
+                    try {
+                        val left = withActivity(Activity.Reconcile) { index.backfillIdWords(progress) }
+                        BackgroundFailures.succeeded(BackgroundFailures.ID_WORDS)
+                        if (left == 0L) return@launch
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        BackgroundFailures.record(BackgroundFailures.ID_WORDS, t)
+                    }
+                    delay(ID_WORDS_RETRY_MILLIS)
+                }
+            }
 
         /**
          * The deferred-mode drain worker: a CONFLATED signal (a burst of writes
@@ -668,13 +710,16 @@ class VespaEventStore internal constructor(
             mode: SchemaDeploy = SchemaDeploy.IF_CHANGED,
             tuning: EngineTuning = EngineTuning(),
             awaitTimeout: Duration = Duration.ofMinutes(10),
-        ): SchemaDeployment = runSchemaDeploy(SchemaDeployer(configUrl), url, mode, tuning.accessLogOrEnv(), awaitTimeout, tuning.bucketMap())
+        ): SchemaDeployment = runSchemaDeploy(SchemaDeployer(configUrl), url, mode, tuning.accessLogOrEnv(), awaitTimeout, tuning.bucketMap(), tuning.idFormOrEnv())
 
         /** Backoff between drain retries after an engine failure. */
         private const val DRAIN_RETRY_MILLIS = 5_000L
 
         /** Backoff between background walk attempts after an engine failure — the same cadence as the drain's, for the same reason. */
         private const val BACKFILL_RETRY_MILLIS = 5_000L
+
+        /** Between walks of [moveIdWords]: a second walk is the whole corpus again, for the few documents the first one missed. */
+        private const val ID_WORDS_RETRY_MILLIS = 60_000L
 
         /**
          * The config server for the Vespa whose query endpoint is [queryUrl]:

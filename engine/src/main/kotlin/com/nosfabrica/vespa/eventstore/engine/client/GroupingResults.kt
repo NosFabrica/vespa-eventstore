@@ -23,6 +23,7 @@ package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.DocRef
 import com.nosfabrica.vespa.eventstore.engine.VersionCensus
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -99,10 +100,17 @@ internal object GroupingResults {
                 val node = child as? JsonObject ?: return@filter true
                 if (node.isGroupingRoot()) return@filter true
                 val fields = node["fields"] as? JsonObject ?: return@filter true
-                val key = ((fields["id"] ?: fields["pubkey"]) as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() } ?: return@filter true
+                val key = keyOf(fields) ?: return@filter true
                 seen.add(key)
             }
         return if (kept.size == children.size) root else JsonObject(root + ("children" to JsonArray(kept)))
+    }
+
+    private fun keyOf(fields: JsonObject): String? {
+        // An id class carries the id as its four words instead ([IdWords]).
+        val words = IdWords.FIELDS.mapNotNull { (fields[it] as? JsonPrimitive)?.content }
+        if (words.size == IdWords.FIELDS.size) return words.joinToString(",")
+        return ((fields["id"] ?: fields["pubkey"]) as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
     }
 
     private fun JsonObject.isGroupingRoot(): Boolean = idOf()?.startsWith("group:root") == true
@@ -310,10 +318,29 @@ internal object GroupingResults {
                 .mapNotNull { g -> (g["value"] as? JsonPrimitive)?.content?.toLongOrNull()?.let { it to g } }
                 .maxByOrNull { it.first } ?: return null
         val id =
-            groupsUnder(newest.second, "id")
-                .mapNotNull { (it["value"] as? JsonPrimitive)?.content }
-                .minOrNull() ?: return null
+            idsUnder(newest.second).minOrNull() ?: return null
         return DocRef(id, newest.first)
+    }
+
+    /** Every id grouped under [node]: one `group(id)`, or one group per word nested in [IdWords.FIELDS] order. */
+    private fun idsUnder(node: JsonObject): List<String> {
+        fun value(g: JsonObject) = (g["value"] as? JsonPrimitive)?.content
+        val whole = groupsUnder(node, "id").mapNotNull(::value)
+        if (whole.isNotEmpty()) return whole
+        val out = ArrayList<String>()
+
+        fun descend(
+            at: JsonObject,
+            words: List<Long>,
+        ) {
+            if (words.size == IdWords.FIELDS.size) {
+                out += IdWords.hex(words[0], words[1], words[2], words[3])
+                return
+            }
+            for (g in groupsUnder(at, IdWords.FIELDS[words.size])) value(g)?.toLongOrNull()?.let { descend(g, words + it) }
+        }
+        descend(node, emptyList())
+        return out
     }
 
     /** The groups of the first grouplist labelled [label] at or below [node]'s children. */

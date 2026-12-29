@@ -60,7 +60,7 @@ schema event {
             indexing: "en" | set_language
         }
 
-        # The exact-match filter attributes (id/pubkey/owner/tag_index) share two
+        # The exact-match filter attributes (pubkey/owner/tag_index) share two
         # settings beyond fast-search:
         #  - `match: cased`. Vespa string attributes match UNCASED by default,
         #    which silently diverged from NIP-01/SQLite semantics (tag values and
@@ -75,20 +75,21 @@ schema event {
         #    default B-tree dictionary buys nothing; a hash dictionary makes
         #    each term lookup O(1) instead of O(log #unique-terms). Measured
         #    noise-level at a 30k corpus (B-tree depth is tiny); the headroom is
-        #    for real corpora, where unique terms grow with every event (each id
-        #    is unique). A/B'd against the B-tree default and `rank: filter`
-        #    (rejected: no read win, slower feeds) — see benchmark/README.md.
-        #    ONE exception, on `id`: the id walk splits a created_at second too
-        #    dense for its cursor by id PREFIX (VespaEventIndex.visitTieByIdPrefix).
-        #    The hash dictionary cannot seek a prefix, so that term filters
-        #    what `created_at = T` left standing, which is why it is only ever
-        #    sent inside one second — measured ~13 ms a bucket of a 223k-card
-        #    second (2026-10-28). Not a reason to give `id` a B-tree.
+        #    for real corpora, where unique terms grow with the corpus. A/B'd
+        #    against the B-tree default and `rank: filter` (rejected: no read win,
+        #    slower feeds) — see benchmark/README.md.
+
+        # The event id, KEPT IN THE DOCUMENT STORE ONLY. It is matched, sorted out
+        # of ties and walked by its four words (id_hi, id_1, id_2, id_3, below),
+        # which hold the same 32 bytes for a little over half the RAM. What reads
+        # this field reads the document anyway: the nip01, eventheader and default
+        # summaries, a document GET, a visit, a test-and-set condition.
+        #
+        # NEVER MATCH OR GROUP ON IT IN A QUERY. Without an attribute behind it,
+        # `id in ("...")` answers no hits and no error.
         field id type string {
-            indexing: attribute | summary
-            attribute: fast-search
+            indexing: summary
             match { cased }
-            dictionary { hash }
         }
 
         field pubkey type string {
@@ -579,8 +580,47 @@ schema event {
         }
     }
 
-    # Existence-only summary for the bulk-dedup preload: `id` alone. Every
-    # field here is an ATTRIBUTE, so Vespa serves this class straight from
+    # id-words-begin
+    # THE EVENT ID AS FOUR SIGNED LONGS, most significant first, derived here from
+    # the fed `id`: no writer sends them, so none can leave them out or get them
+    # wrong. As a 64-character string attribute the id cost ~104 bytes a document,
+    # the largest cost any event paid; these cost ~59 (docs/attribute-memory.md
+    # §4.2). The client turns every id it matches or reads into them and back
+    # (IdWords.kt). A feed whose id is not hex is refused.
+    #
+    # Matched on the first and the last: id_hi through its dictionary, id_3 as a
+    # filter on what that left. One would not do: two events agreeing on 64 bits
+    # of id take 2^32 hashes to make.
+    #
+    # id_hi keeps the default B-TREE dictionary, not `hash`: the id walk splits a
+    # created_at second too dense for its cursor by id prefix
+    # (VespaEventIndex.visitTieByIdPrefix), which is a range here. It is also the
+    # smaller of the two for a column of unique values (35.1 B/doc against 39.7,
+    # 1.17M documents), at the same lookup time.
+    #
+    # `alias: id_key` is how a client tells this schema from one still matching
+    # ids as strings: it asks by that name, and a schema without it answers 400
+    # (IdWords.KEY). Declare it only where every document has its words: IdForm
+    # writes the older forms of this file by replacing the marked
+    # passages, so keep their text and IdForm.kt in step.
+    field id_hi type long {
+        indexing: input id | substring 0 16 | hexdecode | attribute
+        attribute: fast-search
+        alias: id_key
+    }
+    field id_1 type long {
+        indexing: input id | substring 16 32 | hexdecode | attribute
+    }
+    field id_2 type long {
+        indexing: input id | substring 32 48 | hexdecode | attribute
+    }
+    field id_3 type long {
+        indexing: input id | substring 48 64 | hexdecode | attribute
+    }
+    # id-words-end
+
+    # Existence-only summary for the bulk-dedup preload: the id alone, as its
+    # words. Every field here is an ATTRIBUTE, so Vespa serves this class straight from
     # memory (the docsum "attribute combiner") — the disk summary store is
     # never touched and content-node summary threads stay free for real REQs.
     # The dedup stage asks "which of these 500 ids do I hold" and reads
@@ -589,7 +629,10 @@ schema event {
     # benchmark/README.md, "Dedup / existence-check A/B"). Adding a summary
     # class is a deploy-only change: no re-feed, no reindex.
     document-summary dedup {
-        summary id {}
+        summary id_hi {}
+        summary id_1 {}
+        summary id_2 {}
+        summary id_3 {}
     }
 
     # The served event, whole: the NIP-01 fields and the owner, exactly what a
@@ -626,16 +669,22 @@ schema event {
 
     # The negentropy/sync snapshot projection. Attributes only, so a walk of
     # millions of matches never touches the document store or disk summaries —
-    # the id comes from the attribute, not the docid, and created_at is what
+    # the id comes from its words, not the docid, and created_at is what
     # the cursor pages on. See VespaEventIndex.visitIds.
     document-summary idtime {
-        summary id {}
+        summary id_hi {}
+        summary id_1 {}
+        summary id_2 {}
+        summary id_3 {}
         summary created_at {}
     }
 
     # Same, plus the tag_index an addressable-corpus walk keys its `d` tag on.
     document-summary idtimetag {
-        summary id {}
+        summary id_hi {}
+        summary id_1 {}
+        summary id_2 {}
+        summary id_3 {}
         summary created_at {}
         summary tag_index {}
     }
@@ -2730,7 +2779,7 @@ schema event {
         }
         # 0..1, per document when the recall carried weights — see query(doc_conf).
         function member_confidence() {
-            expression: if (query(doc_conf) > 0, (rawScore(pubkey) + rawScore(id)) / 100, query(member_conf))
+            expression: if (query(doc_conf) > 0, (rawScore(pubkey) + rawScore(id_hi)) / 100, query(member_conf))
         }
 
         # ---- §13.1 WHOSE TRUST PLACES A MEMBER ------------------------------
@@ -2763,7 +2812,7 @@ schema event {
         # (see query(doc_conf)) and must place at the bottom, not fall through
         # to a fallback that would promote it.
         function member_trust() {
-            expression: if (query(doc_conf) > 0, rawScore(pubkey) + rawScore(id), if (user_score() > 0, user_score(), -1))
+            expression: if (query(doc_conf) > 0, rawScore(pubkey) + rawScore(id_hi), if (user_score() > 0, user_score(), -1))
         }
 
         # WHERE A MEMBER SITS when somebody scored it: the band the POINTER
@@ -2912,7 +2961,7 @@ schema event {
             delegated_place
             wot_mult
             rawScore(pubkey)
-            rawScore(id)
+            rawScore(id_hi)
         }
     }
 

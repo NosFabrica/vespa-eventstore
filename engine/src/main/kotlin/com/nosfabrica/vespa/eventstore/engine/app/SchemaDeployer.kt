@@ -128,13 +128,18 @@ class SchemaDeployer(
      * redundancy 1 it is the only copy of what it holds. With no application deployed it passes; with an active one that cannot be read
      * it is judged by the document count alone, so it passes only over an empty deployment.
      * Throws [IllegalStateException]; deploys nothing either way.
+     *
+     * Refused the same way, and never excused: a schema that stops matching event ids the way the
+     * stored documents can be found by ([checkIdForm]).
      */
     fun checkShardChange(
         queryUrl: String,
         zip: ByteArray,
         allowNarrowing: Boolean = false,
     ) {
-        val wantedXml = files(zip)[SERVICES]?.decodeToString() ?: return
+        val wantedFiles = files(zip)
+        checkIdForm(queryUrl, wantedFiles)
+        val wantedXml = wantedFiles[SERVICES]?.decodeToString() ?: return
         val activeXml =
             when (val read = activePackage()) {
                 // Nothing deployed: no cluster keeps anything, so no package can drop it.
@@ -201,6 +206,80 @@ class SchemaDeployer(
         error("refusing to deploy: ${reasons.joinToString("; ")} while the deployment holds ${stored ?: "an unknown number of"} documents. ${why.joinToString(". ")}")
     }
 
+    /**
+     * How the ACTIVE schema keeps event ids, for a deploy that was not told ([IdForm.ENV]): the form
+     * is kept while the deployment holds documents, since changing it takes a backfill. Null when no
+     * schema is active, or it cannot be read, or nothing is stored: the shipped form then.
+     */
+    fun idFormToKeep(queryUrl: String): IdForm? = activeIdForm()?.takeIf { it == IdForm.LONGS || storedDocuments(queryUrl) != 0L }
+
+    private fun activeIdForm(): IdForm? = runCatching { IdForm.of(get("$root$INSTANCE/content/${VespaApp.EVENT_SCHEMA}").decodeToString()) }.getOrNull()
+
+    /**
+     * Refuse a package whose schema would lose the ids of stored documents: a step of [IdForm]'s move
+     * out of order, or one taken while a document still lacks its words. Such a document is found by
+     * its string id alone, and without that an id read answers "not stored", with no error. BACK from
+     * the words there is no way: the string id comes up empty until the content nodes restart, and
+     * answers the same meanwhile.
+     */
+    private fun checkIdForm(
+        queryUrl: String,
+        wantedFiles: Map<String, ByteArray>,
+    ) {
+        val wanted = wantedFiles[VespaApp.EVENT_SCHEMA]?.decodeToString()?.let(IdForm::of) ?: return
+        val active = activeIdForm()
+        val forward = wanted == IdForm.READY || wanted == IdForm.LONGS
+        when (active) {
+            wanted -> return
+            null -> if (!forward || activePackage() == ActivePackage.None) return
+            IdForm.STRING -> if (wanted == IdForm.BOTH) return
+            IdForm.BOTH -> if (wanted == IdForm.STRING) return
+            IdForm.READY -> if (wanted != IdForm.STRING) return
+            IdForm.LONGS -> Unit
+        }
+        val stored = storedDocuments(queryUrl)
+        if (stored == 0L) return
+        val holding = "the deployment holds ${stored ?: "an unknown number of"} documents"
+        check(forward) {
+            "refusing to deploy: the serving schema matches event ids by their words and this one as strings, which it cannot do until every " +
+                "content node has restarted. Until then an id read answers 'not stored', and $holding"
+        }
+        check(active != IdForm.STRING) {
+            "refusing to deploy: this schema matches event ids by words the stored documents do not have, and $holding. " +
+                "Deploy with ${IdForm.ENV}=both first and let the backfill finish (docs/upgrading.md)"
+        }
+        // An unreadable active schema is asked the same: one without the words refuses the count.
+        val without = count(queryUrl, "select * from event where ${IdForm.WITHOUT_WORDS}", Duration.ofMinutes(2))
+        check(without == 0L) {
+            "refusing to deploy: ${without ?: "an unknown number of"} documents have no id words yet, and this schema finds a document by nothing else. " +
+                "Let the backfill finish with ${IdForm.ENV}=both (docs/upgrading.md)"
+        }
+        check(active != IdForm.BOTH || wanted == IdForm.READY) {
+            "refusing to deploy: clients still ask for event ids as strings. Deploy with ${IdForm.ENV}=ready first, and this ${ID_WORDS_SETTLE.toSeconds()} s later"
+        }
+    }
+
+    /**
+     * The step before a deploy of [IdForm.LONGS] over documents that still have string ids
+     * ([IdForm.READY]): deploys [ready] unless it is active, then waits [settle], after which no
+     * client asks by string. Does nothing in any other state.
+     */
+    fun readyIdWords(
+        queryUrl: String,
+        ready: () -> ByteArray,
+        settle: Duration = ID_WORDS_SETTLE,
+    ) {
+        val active = activeIdForm()
+        if ((active != IdForm.BOTH && active != IdForm.READY) || storedDocuments(queryUrl) == 0L) return
+        if (active == IdForm.BOTH) {
+            val zip = ready()
+            checkShardChange(queryUrl, zip)
+            // A service still on the old schema has its clients asking by string for longer than the wait.
+            check(awaitConverged(generationOf(deploy(zip)))) { "the services did not all take the ${IdForm.ENV}=ready schema, which the longs one waits for" }
+        }
+        Thread.sleep(settle.toMillis())
+    }
+
     /** What each content cluster of [servicesXml] keeps, by author bucket; null when the package is not laid out by this store. */
     private fun keptBy(servicesXml: String): Map<String, Set<Int>>? {
         val ids = VespaApp.contentClusters(servicesXml)
@@ -261,12 +340,19 @@ class SchemaDeployer(
     fun activeContentClusters(): List<String>? = runCatching { VespaApp.contentClusters(get("$root$INSTANCE/content/$SERVICES").decodeToString()) }.getOrNull()
 
     /** Every document [queryUrl] serves, of every type in every cluster; null when the count cannot be read, or not from every node. */
-    fun storedDocuments(queryUrl: String): Long? =
+    fun storedDocuments(queryUrl: String): Long? = count(queryUrl, "select * from sources * where true", Duration.ofSeconds(10))
+
+    /** How many documents [yql] matches; null as [storedDocuments] is. */
+    private fun count(
+        queryUrl: String,
+        yql: String,
+        timeout: Duration,
+    ): Long? =
         runCatching {
             val req =
                 HttpRequest
-                    .newBuilder(URI.create("$queryUrl/search/?yql=${java.net.URLEncoder.encode("select * from sources * where true", "UTF-8")}&hits=0&timeout=10s"))
-                    .timeout(Duration.ofSeconds(15))
+                    .newBuilder(URI.create("$queryUrl/search/?yql=${java.net.URLEncoder.encode(yql, "UTF-8")}&hits=0&timeout=${timeout.seconds}s"))
+                    .timeout(timeout.plusSeconds(5))
                     .GET()
                     .build()
             val res = http.send(req, HttpResponse.BodyHandlers.ofString())
@@ -375,6 +461,13 @@ class SchemaDeployer(
     }
 
     companion object {
+        /**
+         * How long after [IdForm.READY] serves a client may still ask for ids as strings: the minute it
+         * remembers what the schema took (`SchemaFallbacks.ID_WORDS_RETRY_AFTER_MS`), and time for a
+         * query already sent to end.
+         */
+        val ID_WORDS_SETTLE: Duration = Duration.ofSeconds(90)
+
         private const val SERVICES = "services.xml"
 
         /** A cluster name no package of this store declares, for [servedContentClusters]. */

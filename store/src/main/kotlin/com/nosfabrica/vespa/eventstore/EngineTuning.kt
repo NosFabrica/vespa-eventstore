@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.app.AuthorShards
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.nosfabrica.vespa.eventstore.engine.client.ClientTuning
 import com.nosfabrica.vespa.eventstore.engine.client.FeedCompression
@@ -61,7 +62,7 @@ import com.nosfabrica.vespa.eventstore.runtime.DEFAULT_DEDUP_CHUNK as STORE_DEFA
  *    ([com.nosfabrica.vespa.eventstore.engine.tuning.ProcessKnob]); a second
  *    `open()` asking for a different value fails rather than silently
  *    re-tuning the first store.
- *  - PER DEPLOY: [accessLog], which rewrites the application package `open()`
+ *  - PER DEPLOY: [accessLog] and [idForm], which rewrite the application package `open()`
  *    deploys; and [authorShards], which both rewrites it and tells the engine
  *    client how many content clusters a visit walks.
  *
@@ -168,6 +169,13 @@ class EngineTuning(
      * (`RecoverySettle`, which holds what was measured).
      */
     val recoverySettleSecs: Int? = null,
+    /**
+     * `VESPA_ID_FORM` — `string`, `both`, `ready` or `longs`: how the schema `open()` deploys keeps event ids
+     * in memory ([IdForm]). PER DEPLOY, like [accessLog]. Unset keeps the form a Vespa holding
+     * documents already serves, and is `longs` on an empty one. With `both`, a store that writes also
+     * moves the stored ids in the background (docs/upgrading.md).
+     */
+    val idForm: IdForm? = null,
 ) {
     init {
         feedBatch?.let { require(it in 0..MAX_FEED_BATCH) { "feedBatch $it is outside 0..$MAX_FEED_BATCH" } }
@@ -250,6 +258,12 @@ class EngineTuning(
     /** The access-log choice for the deployed package: this tuning's, else `VESPA_ACCESS_LOG` as before. */
     internal fun accessLogOrEnv(): String? = accessLog ?: System.getenv(VespaApp.ACCESS_LOG_ENV)
 
+    /** [idForm], else `VESPA_ID_FORM`; a value naming no form is refused either way, since it decides what a deploy drops. */
+    internal fun idFormOrEnv(): IdForm? =
+        idForm ?: System.getenv(IdForm.ENV)?.takeIf { it.isNotBlank() }?.let { raw ->
+            requireNotNull(IdForm.parse(raw)) { "${IdForm.ENV}='$raw' is not one of string, both, ready, longs" }
+        }
+
     /**
      * The author bucket map for the deployed package and the client alike: [authorBuckets], else an
      * even split of [authorShards], else one cluster. Read from the environment only by [fromEnv].
@@ -300,6 +314,7 @@ class EngineTuning(
             "authorShards" to authorShards,
             "authorBuckets" to authorBuckets,
             "recoverySettleSecs" to recoverySettleSecs,
+            "idForm" to idForm,
         ).filter { it.second != null }
             .joinToString(", ", prefix = "EngineTuning(", postfix = ")") { (k, v) -> "$k=$v" }
 
@@ -371,6 +386,7 @@ class EngineTuning(
                 AuthorShards.ENV,
                 AuthorShards.BUCKETS_ENV,
                 ClientTuning.RECOVERY_SETTLE_SECS,
+                IdForm.ENV,
             )
 
         private val PIN_LOCK = Any()
@@ -469,6 +485,7 @@ class EngineTuning(
                     authorShards = shards,
                     authorBuckets = bucketsRaw.takeIf { buckets != null && agreeing },
                     recoverySettleSecs = int(ClientTuning.RECOVERY_SETTLE_SECS, 0..Int.MAX_VALUE),
+                    idForm = choice(IdForm.ENV, IdForm::parse, "string, both, ready, longs"),
                 )
             require(problems.isEmpty()) { "the store's environment has ${problems.size} bad setting(s): ${problems.joinToString("; ")}" }
             return tuning

@@ -23,9 +23,11 @@ package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.DocRef
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import com.vitorpamplona.quartz.nip01Core.store.RawEvent
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -589,7 +591,12 @@ internal class DocVisitDoc(
  */
 @Serializable
 internal class VespaSummary(
-    val id: String = "",
+    /** The `id` field as sent, "" from a class that carries the four words in its place. Read [id]. */
+    @SerialName("id") val storedId: String = "",
+    @SerialName("id_hi") val idWord0: Long? = null,
+    @SerialName("id_1") val idWord1: Long = 0,
+    @SerialName("id_2") val idWord2: Long = 0,
+    @SerialName("id_3") val idWord3: Long = 0,
     val pubkey: String = "",
     @SerialName("created_at") val createdAt: Long = 0,
     val kind: Int = 0,
@@ -620,6 +627,11 @@ internal class VespaSummary(
     /** The rank profile's declared match-features, when the profile has any (see event.sd). */
     val matchfeatures: JsonObject? = null,
 ) {
+    /** The event id, from whichever form the answer carried ([IdWords]); "" when it carried neither (a reputation hit). */
+    @Transient
+    val id: String =
+        if (storedId.isNotEmpty() || idWord0 == null) storedId else IdWords.hex(idWord0, idWord1, idWord2, idWord3)
+
     /**
      * Rebuild a doc from the decoded summary. `tags` is the one field still
      * parsed per hit — the store keeps it as a JSON string.
@@ -630,7 +642,11 @@ internal class VespaSummary(
      * the near fields, so stamping there would claim every doc predates the
      * near tier.
      */
-    fun toDoc(withNearState: Boolean = false): EventDoc? {
+    fun toDoc(
+        withNearState: Boolean = false,
+        /** The event id, for an answer that leaves it out because the caller asked by it. */
+        id: String = this.id,
+    ): EventDoc? {
         if (id.isEmpty()) return null
         return EventDoc(
             id = id,

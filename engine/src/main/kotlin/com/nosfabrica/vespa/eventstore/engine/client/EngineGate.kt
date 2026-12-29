@@ -411,8 +411,8 @@ class EngineGate internal constructor(
     internal fun close() = scope.cancel()
 
     internal companion object {
-        /** An id nothing can have: an attribute lookup that touches every node and matches nothing. */
-        val PROBE_YQL = "select * from event where id in (\"${"0".repeat(64)}\") limit 0"
+        /** An author nothing can have: an attribute lookup that touches every node and matches nothing. */
+        val PROBE_YQL = "select * from event where pubkey in (\"${"0".repeat(64)}\") limit 0"
 
         const val PROBE_TIMEOUT = "3s"
 

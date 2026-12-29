@@ -20,6 +20,7 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.client
 
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -51,7 +52,7 @@ class FastSearchDecoderTest {
             root.children.forEach { h ->
                 append("\n hit rel=").append(h.relevance)
                 h.fields?.let { f ->
-                    append(" id=${f.id} pk=${f.pubkey} at=${f.createdAt} k=${f.kind} sig=${f.sig} owner=${f.owner}")
+                    append(" id=${f.id} words=${f.idWord0}/${f.idWord1}/${f.idWord2}/${f.idWord3} pk=${f.pubkey} at=${f.createdAt} k=${f.kind} sig=${f.sig} owner=${f.owner}")
                     append(" tags=").append(f.tags.codes()).append(" content=").append(f.content.codes())
                     append(" rest=${f.tagIndex}/${f.name}/${f.matchfeatures}")
                 } ?: append(" fields=null")
@@ -71,6 +72,16 @@ class FastSearchDecoderTest {
     private fun assertSame(text: String) {
         val fast = assertNotNull(FastSearchDecoder.decode(text), "the hand decoder reads this shape:\n$text")
         assertEquals(kotlinx(text).canon(), fast.canon(), text)
+    }
+
+    /** Ids kept as four longs: up to 19 digits and a sign, which a double would round. */
+    @Test
+    fun `an id in four words reads as its hex, whole`() {
+        val ids = listOf("0".repeat(64), "f".repeat(64), "8000000000000000".repeat(4), "7fffffffffffffff".repeat(4)) + List(200) { Random(it).nextBytes(32).joinToString("") { b -> "%02x".format(b) } }
+        val hits = ids.joinToString(",") { id -> """{"relevance":0.0,"fields":{"sddocname":"event",${IdWords.FIELDS.withIndex().joinToString(",") { (i, f) -> "\"$f\":${IdWords.word(id, i)}" }},"created_at":7}}""" }
+        val text = """{"root":{"id":"toplevel","relevance":1.0,"fields":{"totalCount":${ids.size}},"coverage":{"coverage":100,"documents":9,"full":true,"nodes":1,"results":1,"resultsFull":1},"children":[$hits]}}"""
+        assertSame(text)
+        assertEquals(ids, assertNotNull(FastSearchDecoder.decode(text)).root.children.map { it.fields?.id })
     }
 
     // ---- generated responses ---------------------------------------------------

@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.client.FeedCompression
 import com.nosfabrica.vespa.eventstore.engine.client.RecencyStrategy
 import com.nosfabrica.vespa.eventstore.engine.tuning.ProcessKnob
@@ -159,10 +160,17 @@ class EngineTuningTest {
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
         assertEquals(120, EngineTuning.DEFAULT_RECOVERY_SETTLE_SECS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(32, EngineTuning.VARIABLES.size)
+        assertEquals(33, EngineTuning.VARIABLES.size)
     }
 
     /** 0 turns the window off, so it is in range; a negative or unparseable one is a bad setting, named at boot. */
+    @Test
+    fun `VESPA_ID_FORM names a form, or fails`() {
+        for (form in IdForm.entries) assertEquals(form, EngineTuning.fromEnv(mapOf("VESPA_ID_FORM" to form.name.lowercase())).idForm)
+        assertEquals(null, EngineTuning.fromEnv(emptyMap()).idForm)
+        assertFailsWith<IllegalArgumentException> { EngineTuning.fromEnv(mapOf("VESPA_ID_FORM" to "long")) }
+    }
+
     @Test
     fun `VESPA_RECOVERY_SETTLE_SECS parses strictly, 0 and up`() {
         assertEquals(null, EngineTuning.fromEnv(emptyMap()).recoverySettleSecs)

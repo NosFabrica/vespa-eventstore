@@ -72,7 +72,7 @@ Two consequences that decide everything below:
 Modelled at D = 176.7M with the corpus assumptions in
 `attribute_memory.py` (`DEFAULT_PARAMS` — each is labelled and each is
 checkable against the store; they are the only guesses here). This is the
-schema as it stands, i.e. **after** the near-column merge of §4.1; the state
+schema **after** the near-column merge of §4.1 and before `id` became four longs (§4.2); the state
 #69 reports ran the pre-merge schema and modelled at 59.5 GiB.
 
 | field | decl | total GiB | docvec | mvmap | enum values | dict | postings |
@@ -165,7 +165,7 @@ what turns a page fault into a per-result disk seek.
 | field | matched by | read per hit by | verdict |
 |---|---|---|---|
 | `created_at` | every filter's `since`/`until` range | `order by created_at desc` (every plain recall), `recency`/`recency_gated` **match-phase**, `first-phase: attribute(created_at)`, the `idtime`/`idtimetag` summaries | **never page.** It is read in first-phase ranking of every match and again while sorting — the textbook worst case |
-| `id` | `existingIds` (500-id `in`, the hottest write-path query), `getByIds` | the `dedup` summary class, `idtime`, `idtimetag` | **never page.** The dedup preload is 500 attribute reads per query at ~12 ms today; a page fault per hit would undo the 2.3× that summary-free check bought |
+| `id_hi`, `id_1`, `id_2`, `id_3` | `existingIds` (500-id `in`, the hottest write-path query), `getByIds` | the `dedup` summary class, `idtime`, `idtimetag` | **never page.** The dedup preload reads all four on 500 hits a query; a page fault per hit would undo the 2.3× that summary-free check bought |
 | `tag_index` | every `#e`/`#p`/`#t` filter | the `idtimetag` summary (addressable-corpus walks) | **do not page.** Matching alone would survive (postings stay resident), but the `d`-tag walk reads it per hit, and 6.9 GiB of its 17.7 GiB is resident anyway |
 | `pubkey` | author filters | `buildDistinctAuthors` grouping (the orphan sweep reads it for **every** match) | **do not page.** 2 GiB is not worth putting a fault in a full-corpus grouping |
 | `kind` | `kind in (…)` — often the only selective clause | `buildKindHistogram` grouping | leave alone; 1.6 GiB, and dropping `fast-search` turns the commonest REQ into a scan |
@@ -326,33 +326,39 @@ columns, fail-open, landing it in exactly the state
 cluster: 2,000 events, 1,875 stored including 51 kind-0 profiles, where the
 run before the fix threw on the first profile.
 
-### 4.2 Stop storing 64-hex `id` as a string attribute — ~9.7 GiB
+### 4.2 `id` is four longs, not a string attribute: about 9 GiB at 200M documents (SHIPPED)
 
-28% of attribute memory, 13.6 GiB of it an enum store holding one unique
-64-character string per document — a string Vespa already holds as the document
-id, and which the summary already carries.
+`id` was 28% of attribute memory: an enum store holding one unique 64-character string per
+document, which the document id and the document store hold already.
 
-Replace with two numeric attributes and keep `id` as `indexing: summary` only:
+The schema now keeps it as `indexing: summary` and derives four `long` attributes from it, the
+whole 32 bytes: `id_hi` (`fast-search`, the one dictionary) and `id_1`, `id_2`, `id_3` (plain
+columns). Vespa computes them (`hexdecode`) as a document is written, so no writer sends them.
+`IdWords` is the client half and `IdForm` the schema half.
 
-```
-field id_hi type long { indexing: attribute | summary   attribute: fast-search }
-field id_lo type long { indexing: attribute | summary }          # no fast-search
-```
+Measured on Vespa, bytes a document, `allocated_bytes` with only the id fields in the schema:
 
-`id_hi`/`id_lo` are the first two 64-bit words of the id. Matching is
-`id_hi in (…)`; `id_lo` rides the attribute-only `dedup` summary so the client
-confirms the full 128 bits and set membership stays **exact** (a false positive
-needs a 128-bit collision). Modelled: 5.5 GiB + 1.6 GiB against 16.8 GiB.
+| form | B/doc | at 200M documents |
+|---|---:|---:|
+| string, hash dictionary (before) | 104 | 19 GiB |
+| **four longs, `id_hi` in a B-tree** | **59** | **11 GiB** |
+| `id_hi` alone: B-tree / hash dictionary | 35.1 / 39.7 | |
+| each plain long | 8.0 | |
 
-The `id_hi`-only variant saves another 1.6 GiB and is *not* exact: a 64-bit
-prefix collision between a stored document and a newly offered event would
-silently drop the write. At this corpus that is ~5e-9 per 500-id chunk — small,
-but "silently drops an event" is the wrong kind of small, and this store pays
-for exactness everywhere else.
+- **All four words.** The attribute-only summaries (`dedup`, `idtime`, `idtimetag`) are where a walk
+  gets its ids, and two words cannot give the id back. Reading `id` from the document store
+  instead took 1,179 ms for a 20,000-id page against 68 ms from the words.
+- **Matching uses 128 bits**, `id_key in (…) and id_3 in (…)`. The first word alone is 64, and two
+  events sharing 64 bits of id take 2^32 hashes to make, which would let someone make the store
+  answer "already have it" for an event it never had.
+- **A B-tree, not a hash**: smaller, and an id prefix is a `range` on it. Lookups are equal
+  (500-id existence check: 5.2 ms, against 5.3 ms for the string).
+- **Byte arrays are larger.** `raw` took 28.7 B/doc, `array<byte>` 28.6 and a `tensor<int8>` 36.3,
+  against 24 for the three plain longs, and none of them can be matched as the longs can.
+- **Hex conversion costs nothing that shows**: about 40 ns an id each way, with no garbage kept.
 
-Cost: `EventYql.hexIn`, `buildExistence`, `EventDoc`, `MockYql`,
-`InMemoryEventIndex` and the parity battery all move together. Not a schema
-edit — a change to the id contract.
+A cluster holding documents moves in two deploys with a backfill between them, since Vespa derives
+a field only when its input is written: `docs/upgrading.md`.
 
 ### 4.3 Drop `fast-search` from `expires_at` — ~0.8 GiB, probably a latency win
 
@@ -414,14 +420,14 @@ value), which would need a separate small `d_tag` attribute.
 
 ## 5. What not to do
 
-- **Do not page `id`, `created_at`, `tag_index` or `pubkey`.** Each is read once
+- **Do not page the id words, `created_at`, `tag_index` or `pubkey`.** Each is read once
   per *hit* (summary fill, sort, match-phase, first-phase, grouping), which is
   precisely the access pattern Vespa documents as pathological, and between them
   the un-pageable half stays resident anyway.
 - **Do not page anything that is fuzzy-matched** (`name_near`,
   `search_primary_near`). The fuzzy walk compares the strings that paging moved
   to disk.
-- **Do not drop `fast-search` from `id`, `pubkey`, `kind` or `tag_index`.** Each
+- **Do not drop `fast-search` from `id_hi`, `pubkey`, `kind` or `tag_index`.** Each
   becomes a linear scan of 176.7M documents on the store's commonest query
   shapes.
 - **Do not enable `paged` broadly to "see if it helps".** Removing it later

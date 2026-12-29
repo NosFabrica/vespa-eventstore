@@ -200,6 +200,16 @@ The per-event `insert()` path pays admission-probe round trips; `batchInsert()` 
 
 Removing a whole author is `eraseAuthor`, never `delete(Filter(authors))`: the delete holds both locks to its end and re-matches the rest every page, the erase releases them between batches and names each batch to the caller first (`docs/locking.md`).
 
+### Event ids in memory (`IdWords`, `IdForm`)
+
+The schema keeps `id` in the document store only and matches it by four `long`s Vespa derives from
+it (`id_hi`, `id_1..3`). `EventYql` still builds with hex ids; `VespaEventIndex.queryBody` rewrites
+the finished query (`IdWords.onWords`), and a schema that matches strings answers 400 on `id_key`
+and is asked by string (`SchemaFallbacks.idMatches`). So: write a new id clause in one of the shapes `IdWords` reads (or teach it
+the new one), and never match `id` as a string in raw YQL, which finds NOTHING and reports no error.
+`MockVespaEngine` refuses that outright. `IdForm` writes the older schemas for the migration
+(`docs/upgrading.md`): moving a passage of `event.sd` it edits fails the deploy and `IdFormTest`.
+
 ### Trust projection (`store/trust/`)
 
 `TrustProjection` maintains per-pubkey `reputation` parent documents (which the event schema imports for ranking) as an `EventIndex` **decorator**: it observes `put`/`remove` on the index, so every deletion style (supersession, kind-5, vanish, sweep) updates trust tensors with zero deletion-specific code. Cells are keyed by the SERVICE that signed the 30382, never by the observer: a card is one cell update, a removal one cell remove, and the observer's kind 10040 is resolved to service keys per query (`NostrSemanticsStore.lensed`, `EventQuery.rankKey`/`followersKey`) — so a 10040 write costs nothing unless it names a service no list named before that already has stored cards, which are then walked into cells (`docs/service-keyed-trust.md`). That walk is the one deferred reaction, declared as `Dirt` in the crash-safe `DirtLedger` — settled inline, or (default in `open()`) drained by a background worker; `awaitTrustProjection()` is the read-your-writes barrier. `TrustKeyingMigration` re-keys a store fed before this model, once, at `open()`. `TrustReconciler` is the startup/ops repair for drift no write trigger can see, and owns the one trust-side deletion: `sweepOrphanScores()` drops the 30382s signed by services no 10040 delegates kind 30382 to under any metric — `30382:hops` as much as `30382:rank`, since the search gate admits both (never automatic; it refuses outright when no 10040 is readable, since that state is indistinguishable from a corpus mirrored before its provider lists).

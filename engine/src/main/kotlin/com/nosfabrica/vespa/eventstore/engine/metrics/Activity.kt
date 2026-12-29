@@ -60,7 +60,7 @@ enum class Activity {
     /** The background trust-projection drain (DirtLedger). */
     Drain,
 
-    /** `reconcileTrust` / `rebuildTrust` / `verifyTrust`. */
+    /** `reconcileTrust` / `rebuildTrust` / `verifyTrust`, and the move of stored ids to their words. */
     Reconcile,
 
     /** The orphan-score sweep. */
