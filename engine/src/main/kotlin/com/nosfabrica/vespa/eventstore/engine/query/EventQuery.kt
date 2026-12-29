@@ -209,8 +209,8 @@ data class EventQuery(
      * keeps its own order.
      *
      * Not a harness knob like [rankFeatures] (which still overrides it, last):
-     * this is POLICY, chosen by the store from the query's SHAPE — a notes-only
-     * search gets a stronger weight than a profile or mixed-kind one, because
+     * this is POLICY, chosen by the store from the query's SHAPE — a search
+     * for notes gets a stronger weight than a profile or mixed-kind one, because
      * the same weight that freshens a page of notes sinks known profiles under
      * fresh non-profiles (store `mapping/FilterMapping`'s NOTE_RECENCY_WEIGHT
      * holds the measurement). Per query, not per kind: every document a query

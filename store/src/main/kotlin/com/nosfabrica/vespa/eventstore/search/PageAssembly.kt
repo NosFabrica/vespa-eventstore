@@ -47,7 +47,7 @@ internal fun EventQuery.keepsEngineOrder(): Boolean = isRanked() && ranking != E
 
 /**
  * ONE RECENCY SCALE PER READ. [EventQuery.recencyWeight] is chosen per filter
- * (a notes-only search ranks fresher; see FilterMapping's NOTE_RECENCY_WEIGHT),
+ * (a search for notes ranks fresher; see FilterMapping's NOTE_RECENCY_WEIGHT),
  * but a REQ's searches are MERGED on their scores when they share a profile —
  * so `[{kinds:[0], search:"jose"}, {kinds:[1], search:"jose"}]` would put every
  * fresh note (up to 31x) above every Jose profile (1.1x), the very regression

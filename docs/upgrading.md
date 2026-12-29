@@ -4,6 +4,13 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## Searches for notes with threads and comments come back newer (2026-12)
+
+A search over kinds 1, 11 and 1111 together (or 1 with either) now favours recent posts as strongly
+as a search over kind 1 alone has since October: on 20 real searches the median top-10 age went from
+918 days to 54. Nothing to do: the store sends the weight with the query. `sort:recent`, trust sorts and
+searches that include any other kind are unchanged.
+
 ## Event ids are four longs in memory, about 9 GiB less at 200M documents: REDEPLOY, in steps (2026-12)
 
 The id was a 64-character string attribute at about 104 bytes a document. It is now four 64-bit

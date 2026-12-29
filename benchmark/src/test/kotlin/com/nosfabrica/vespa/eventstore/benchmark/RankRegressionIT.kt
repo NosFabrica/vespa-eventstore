@@ -1016,7 +1016,7 @@ class RankRegressionIT {
                     }
 
                     // 6. THE STORE'S NOTE WEIGHT CROSSES ONE RUNG, NEVER TWO. A
-                    // search for notes alone ranks at NOTE_RECENCY_WEIGHT (30,
+                    // search for notes ranks at NOTE_RECENCY_WEIGHT (30,
                     // past claim 4's ceiling ON PURPOSE — FilterMapping holds the
                     // blind-judged measurement). At 31x a fresh body hit DOES pass
                     // the five-year-old weak-tier one, the trade that freshens a
