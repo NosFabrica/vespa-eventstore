@@ -24,6 +24,15 @@ tags without `content` or `sig`. A kind 5's cards are read in one query for 500 
 - **What this does not bound**: large TAGS, reads that serve events, and the guard reads of a batch
   (stored kinds 5 and 62). The relay's `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do.
 
+## Address-keyed supersession is batched (2026-12)
+
+Only with `VESPA_ADDRESS_KEYED=1` (off by default): a bulk insert's replaceables and addressables go
+to Vespa 100 per request, where each was a request. Cards re-signed by one service: 2,669 to 5,731 a second
+(`benchmark/README.md`, "One assistant run"). `VESPA_PUT_FANOUT` now bounds only what the batches hand back.
+
+- **Do not turn the setting on over a store that already holds events.** A stored version keeps its old
+  document id, so the next version lands beside it and both are served.
+
 ## Lid-space compaction can be run with the store up (2026-12)
 
 `VespaEventStore.holdForCompaction()` and `releaseAfterCompaction(configUrl)` hold every strict read, walk,

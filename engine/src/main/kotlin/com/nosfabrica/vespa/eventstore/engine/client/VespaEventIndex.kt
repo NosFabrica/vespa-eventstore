@@ -843,9 +843,6 @@ class VespaEventIndex(
         // A non-hex id from a direct caller falls back to the default, which
         // builds no expression from it.
         if (!Hex.isHexKey(doc.id)) return super.putIfNewer(doc)
-        val condition =
-            "event.created_at < ${doc.createdAt} or " +
-                "(event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")"
 
         // Same write-side near-column net as [awaitPuts]; this path builds its
         // own operation (the test-and-set condition), so it carries its own.
@@ -855,7 +852,7 @@ class VespaEventIndex(
                     feed.client.put(
                         DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, address),
                         doc.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable),
-                        feedParams().createIfNonExistent(true).testAndSetCondition(condition),
+                        feedParams().createIfNonExistent(true).testAndSetCondition(newerCondition(doc)),
                     )
                 }.await()
         var refusals = 0
@@ -876,6 +873,40 @@ class VespaEventIndex(
             Result.Type.conditionNotMet -> false
             else -> error("vespa conditional put for $address returned ${result.type()}")
         }
+    }
+
+    /** [putIfNewer]'s condition: [doc] beats the version stored at its address (NIP-01). Its id is 64 hex by then. */
+    private fun newerCondition(doc: EventDoc): String = "event.created_at < ${doc.createdAt} or (event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")"
+
+    /**
+     * [putIfNewer] in batches, address-keyed: one request per [VespaBatchFeed.batchSize] docs, where a call each was a
+     * request each. Whatever the batches do not settle is put one by one. Such a doc may have landed with its answer
+     * lost, and then the second put finds itself stored and loses: still stored by this call, so it is counted.
+     */
+    override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> {
+        val batches = batchFeed
+        if (!addressKeyed || batches == null || docs.size < 2) return super.putAllIfNewer(docs)
+        val (batched, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+        val (lost, unconfirmed) =
+            batchWrite {
+                batches.putAllIfNewer(
+                    batched,
+                    docId = ::docIdOf,
+                    body = { it.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable) },
+                    condition = ::newerCondition,
+                )
+            }
+        val stored = batched.mapTo(HashSet()) { it.id }
+        lost.forEach { stored -= it.id }
+        unconfirmed.forEach { stored -= it.id }
+        if (others.isNotEmpty()) stored += super.putAllIfNewer(others)
+        if (unconfirmed.isNotEmpty()) {
+            val put = super.putAllIfNewer(unconfirmed)
+            stored += put
+            val refused = unconfirmed.map { it.id }.filter { it !in put }
+            refused.chunked(FEED_CHUNK).forEach { stored += existingIds(it) }
+        }
+        return stored
     }
 
     /**

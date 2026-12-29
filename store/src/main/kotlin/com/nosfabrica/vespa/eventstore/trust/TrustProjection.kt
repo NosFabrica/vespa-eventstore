@@ -416,16 +416,31 @@ class TrustProjection(
     override suspend fun putAllIfStored(docs: List<EventDoc>): Set<String> {
         if (docs.isEmpty()) return emptySet()
         if (docs.none { it.kind in TRUST_KINDS }) return IngestStats.timed("write") { inner.putAllIfStored(docs) }
+        return keptReacting(docs) { IngestStats.timed("write") { inner.putAllIfStored(docs) } }
+    }
+
+    /** Many supersessions, ONE reaction: [putIfNewer]'s rules, over the docs that won. */
+    override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> {
+        if (docs.none { it.kind in TRUST_KINDS }) return inner.putAllIfNewer(docs)
+        if (!inner.supersedesViaPut) return super.putAllIfNewer(docs)
+        return keptReacting(docs) { inner.putAllIfNewer(docs) }
+    }
+
+    /** [write] of [docs] by an engine that decides which are kept, answered as their ids: only those are reacted to. */
+    private suspend fun keptReacting(
+        docs: List<EventDoc>,
+        write: suspend () -> Set<String>,
+    ): Set<String> {
         val lists = docs.filter { it.kind == TrustProviderListEvent.KIND }
         val offeredFresh = if (lists.isEmpty()) emptySet() else freshServicesOf(lists)
         return droppingProvidersOnFailure(lists.isNotEmpty()) {
             reacting(docs, emptyList(), offeredFresh) { scope ->
-                val written = IngestStats.timed("write") { inner.putAllIfStored(docs) }
+                val written = write()
                 val kept = docs.filter { it.id in written }
                 // Only the KEPT lists' services: a list that lost must not
                 // release its services' skips. Narrowed from the judgment made
                 // before the write rather than judged again, because a cold map
-                // rebuilt now would already see the re-put lists.
+                // rebuilt now would already see the lists just written.
                 val keptLists = kept.filter { it.kind == TrustProviderListEvent.KIND }
                 val fresh = if (keptLists.isEmpty()) emptySet() else offeredFresh intersect ProviderMap.trustServicesOf(keptLists).toSet()
                 if (kept.isNotEmpty()) stored(scope, kept, fresh)

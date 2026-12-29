@@ -144,6 +144,18 @@ internal class VespaBatchFeed(
         return refused.map { it.first } to unconfirmed.map { it.first }
     }
 
+    /** [putAllIfStored], where a put also CREATES its document when there is none: newest-wins ([VespaEventIndex.putAllIfNewer]). */
+    suspend fun putAllIfNewer(
+        docs: List<EventDoc>,
+        docId: (EventDoc) -> String,
+        body: (EventDoc) -> String,
+        condition: (EventDoc) -> String,
+    ): Pair<List<EventDoc>, List<EventDoc>> {
+        val failures = sendAllAnswered(docs) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition), create = true) }
+        val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED }
+        return refused.map { it.first } to unconfirmed.map { it.first }
+    }
+
     /**
      * Partial UPDATES in batches, as [putAll] sends puts: each item's update under the full
      * document id [id] gives, its `{"fields": …}` [body], created when absent if [creates]. The
@@ -295,6 +307,7 @@ internal class VespaBatchFeed(
             ids: List<String>,
             bodies: List<String>,
             conditions: List<String>? = null,
+            create: Boolean = false,
         ): BatchBody =
             object : BatchBody({ ids.sumOf { it.utf8Size() } + bodies.sumOf { it.utf8Size() } + (conditions?.sumOf { it.utf8Size() } ?: 0L) }) {
                 override fun contentType() = JSON_MEDIA
@@ -308,6 +321,7 @@ internal class VespaBatchFeed(
                         sink.writeUtf8(OPERATION_PREFIX).writeJsonEscaped(ids[i]).writeUtf8("\",")
                         // A test-and-set condition rides beside the id, as the JSON feed format puts it.
                         conditions?.let { sink.writeUtf8("\"condition\":\"").writeJsonEscaped(it[i]).writeUtf8("\",") }
+                        if (create) sink.writeUtf8("\"create\":true,")
                         sink.writeUtf8(bodies[i], 1, bodies[i].length)
                     }
                     sink.writeByte(']'.code)
