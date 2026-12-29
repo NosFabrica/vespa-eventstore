@@ -24,6 +24,7 @@ import com.nosfabrica.vespa.eventstore.engine.HEADER_PAGE
 import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
+import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
@@ -34,6 +35,10 @@ import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import com.nosfabrica.vespa.eventstore.engine.metrics.withActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -3367,6 +3372,43 @@ class VespaEventIndexTest {
                 }
             } finally {
                 mock.rejectHeaderSummary = false
+            }
+        }
+
+    /**
+     * The pages of a dense walk are read side by side, and [QUERY_FANOUT] bounds them across EVERY
+     * walk: the derive runs that many walks at once, so a bound per walk would put its square in
+     * flight. Each page is still handed over alone.
+     *
+     * Verified to fail both ways: pages read one after another peak at one per walk, and a bound
+     * per walk peaks above [QUERY_FANOUT] with several.
+     */
+    @Test
+    fun `header walks share one bound on the pages in flight`() =
+        runBlocking {
+            val subjects = listOf("e9", "ea", "eb").map { it.repeat(32) }
+            subjects.forEach { seedBulk(headerCards(HEADER_PAGE * 4 + 1, it)) }
+            mock.holdIdLookupsMs = 200
+            try {
+                suspend fun walk(about: String) {
+                    val handing = AtomicInteger()
+                    var got = 0
+                    index.visitHeaders(EventQuery(kinds = listOf(30382), tags = mapOf("d" to listOf(about)))) { page ->
+                        assertEquals(1, handing.incrementAndGet(), "one page at a time")
+                        delay(1)
+                        got += page.size
+                        handing.decrementAndGet()
+                    }
+                    assertEquals(HEADER_PAGE * 4 + 1, got)
+                }
+                mock.idLookupsInFlightPeak = 0
+                walk(subjects[0])
+                assertTrue(mock.idLookupsInFlightPeak in 2..QUERY_FANOUT, "one walk: ${mock.idLookupsInFlightPeak}")
+                mock.idLookupsInFlightPeak = 0
+                subjects.map { launch(Dispatchers.Default) { walk(it) } }.joinAll()
+                assertTrue(mock.idLookupsInFlightPeak in 2..QUERY_FANOUT, "three walks: ${mock.idLookupsInFlightPeak}")
+            } finally {
+                mock.holdIdLookupsMs = 0
             }
         }
 

@@ -174,7 +174,8 @@ interface EventIndex : AutoCloseable {
      *
      * [query] takes no limit, no terms and no sample, and is held to `complete` whether it says so
      * or not: a match set that changes between the pages is refused with [MatchSetMoved], AFTER
-     * pages may have been handed over, so a caller that retries starts its fold again.
+     * pages may have been handed over, so a caller that retries starts its fold again. [onPage] is
+     * called one page at a time.
      *
      * This default rides [search] and pages what it returned: only the in-memory reference should
      * use it. A decorator MUST delegate to its inner index, or it loses the bound.

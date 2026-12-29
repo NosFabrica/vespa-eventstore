@@ -19,6 +19,9 @@ its ids, then reads its documents by id, and ticks `search.headers.paged`.
 - **The cost ledger** books these reads as `Visit`, where they were `Search`.
 - A card set that changes while its pages are read is folded again, three times at most, then refused
   as before. Only `verifyTrust`'s lock-free screen can meet it: the drain holds the trust gate.
+- **A dense chunk costs more time than it did**, for the walk of its ids: 36,999 ordinary cards took
+  ~0.95 s against ~0.8 s as one answer (one content node, warm). Its pages are read side by side,
+  under one bound for all chunks together.
 
 Reproduced on two content nodes with a 512 MB container heap and 40,000 cards of ~8 KB: the old read
 died with `OutOfMemoryError: Java heap space`, the paged one rebuilt every cell in 11 s
