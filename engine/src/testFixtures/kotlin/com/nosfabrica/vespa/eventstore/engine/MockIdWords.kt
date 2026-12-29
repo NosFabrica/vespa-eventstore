@@ -36,16 +36,22 @@ import kotlinx.serialization.json.put
  * [MockYql] then refuses it.
  *
  * The words sent are the first and the last, so an id is completed from the [stored] ones; one that is
- * stored nowhere has zeros between, which matches nothing just as it did.
+ * stored nowhere has zeros between, which matches nothing just as it did. Two lists of words match what
+ * they match in Vespa: every stored id with its first word in one and its last in the other, asked for or not.
  */
 internal object MockIdWords {
     private val STRING_MATCH = Regex("""\bid in \("[0-9a-f]{64}"|\bdotProduct\(id, |\bid contains \(\{prefix:true\}"|\bgroup\(id\)""")
 
     private val IN = Regex("""\(id_key in \(([-0-9L, ]+)\) and id_3 in \(([-0-9L, ]+)\)\)""")
     private val DOT = Regex("""\(dotProduct\(id_key, \{([^}]*)\}\) and id_3 in \(([-0-9L, ]+)\)\)""")
+    private const val PAIR = """\(id_key in \(-?\d+L\) and id_3 in \(-?\d+L\)\)"""
+    private val PAIRS = Regex("""\($PAIR(?: or $PAIR)*\)""")
+    private val ONE_PAIR = Regex("""\(id_key in \((-?\d+)L\) and id_3 in \((-?\d+)L\)\)""")
+    private val DOT_PAIRS = Regex("""\(dotProduct\(id_key, \{([^}]*)\}\) and (\($PAIR(?: or $PAIR)*\))\)""")
     private val WEIGHT = Regex(""""(-?\d+)": (-?\d+)""")
-    private val PREFIX = Regex("""\((?:(?:id_key|id_[123]) = -?\d+L(?: and )?)*(?:range\((?:id_key|id_[123]), -?\d+L, -?\d+L\))?\)""")
-    private val WORD = Regex("""= (-?\d+)L|, (-?\d+)L, (-?\d+)L\)""")
+    private val PREFIX = Regex("""\((?:(?:id_key|id_[123]) in \(-?\d+L\)(?: and )?)*(?:range\((?:id_key|id_[123]), -?\d+L, -?\d+L\))?\)""")
+    private val OR_NO_VALUE = Regex("""\((range\([^)]*\)) or \w+ in \(-9223372036854775808L\)\)""")
+    private val WORD = Regex("""in \((-?\d+)L|, (-?\d+)L, (-?\d+)L\)""")
 
     private val GROUP_WORDS = IdWords.FIELDS.foldRight("output(count())") { field, inner -> "all(group($field) each($inner))" }
     private const val HAS_STRING = " and !(id_string contains \"-\")"
@@ -76,13 +82,33 @@ internal object MockIdWords {
             last: String,
         ): String = byEnds[hex(hi) + hex(last)] ?: (hex(hi) + "0".repeat(32) + hex(last))
 
+        fun crossed(
+            hi: List<String>,
+            last: List<String>,
+        ): List<String> {
+            val lasts = last.mapTo(HashSet(), ::hex)
+            val met = hi.mapTo(HashSet(), ::hex).let { his -> byEnds.values.filter { it.take(16) in his && it.takeLast(16) in lasts } }
+            return (hi.zip(last) { a, b -> id(a, b) } + met).distinct()
+        }
+
         return yql
             .replace("$HAS_WORDS limit 0", " limit 0")
             .replace("$HAS_STRING limit 0", " limit 0")
             .replace(IdWords.STRING_KEY, "id")
-            .replace(IN) { m ->
+            .replace(OR_NO_VALUE, "$1")
+            // Before the loose form, which a pair is spelled like.
+            .replace(DOT_PAIRS) { m ->
+                val (weights, pairs) = m.destructured
+                WEIGHT
+                    .findAll(weights)
+                    .toList()
+                    .zip(ONE_PAIR.findAll(pairs).toList())
+                    .joinToString(", ", "dotProduct(id, {", "})") { (w, p) -> "\"${id(p.groupValues[1], p.groupValues[2])}\": ${w.groupValues[2]}" }
+            }.replace(PAIRS) { m ->
+                ONE_PAIR.findAll(m.value).joinToString(", ", "id in (", ")") { p -> "\"${id(p.groupValues[1], p.groupValues[2])}\"" }
+            }.replace(IN) { m ->
                 val (hi, next) = m.destructured
-                hi.split(", ").zip(next.split(", ")).joinToString(", ", "id in (", ")") { (a, b) -> "\"${id(a, b)}\"" }
+                crossed(hi.split(", "), next.split(", ")).joinToString(", ", "id in (", ")") { "\"$it\"" }
             }.replace(DOT) { m ->
                 val (weights, next) = m.destructured
                 WEIGHT
@@ -127,7 +153,12 @@ internal object MockIdWords {
         return JsonObject(words(id) + (fields - "id"))
     }
 
-    private fun words(id: String): Map<String, JsonElement> = IdWords.FIELDS.withIndex().associate { (i, f) -> f to JsonPrimitive(IdWords.word(id, i)) }
+    /** Vespa leaves its own "no value" out of a summary, though it is a word an id can have. */
+    private fun words(id: String): Map<String, JsonElement> =
+        IdWords.FIELDS
+            .withIndex()
+            .associate { (i, f) -> f to JsonPrimitive(IdWords.word(id, i)) }
+            .filterValues { it.content != Long.MIN_VALUE.toString() }
 
     /** The grouplists real Vespa nests under a `created_at` group when [ids] are grouped by word. */
     fun grouped(ids: List<String>): JsonObject = grouped(ids, 0)

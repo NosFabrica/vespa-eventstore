@@ -56,12 +56,34 @@ class IdWordsTest {
         assertTrue(a !in yql && b !in yql, yql)
     }
 
+    @Test
+    fun `in pairs each id is matched by its own two words`() {
+        val a = id()
+        val b = id()
+        val built = assertNotNull(EventYql.build(EventQuery(ids = listOf(a, b), kinds = listOf(1))))
+        val exact = assertNotNull(IdWords.onWordPairs(built))
+        assertTrue("((id_key in (${words(a)[0]}L) and id_3 in (${words(a)[3]}L)) or (id_key in (${words(b)[0]}L) and id_3 in (${words(b)[3]}L)))" in exact.yql, exact.yql)
+        assertNull(exact.select, "or the engine is asked the loose one")
+        assertEquals(listOf(setOf(a, b)), IdWords.asked(built))
+        assertEquals(emptyList(), IdWords.asked(assertNotNull(EventYql.build(EventQuery(ids = listOf(a))))), "one id's words are its own")
+        // Three items an id: a longer list would be refused with a 400.
+        val long = assertNotNull(EventYql.build(EventQuery(ids = List(IdWords.MAX_PAIRS + 1) { id() })))
+        assertEquals(IdWords.onWords(long)?.yql, IdWords.onWordPairs(long)?.yql)
+    }
+
+    @Test
+    fun `a word Vespa leaves out is its own no value, unless every one is`() {
+        val none = "8000000000000000"
+        assertEquals(none + "0".repeat(15) + "1" + none + "f".repeat(16), IdWords.hexOrEmpty(null, 1, null, -1))
+        assertEquals("", IdWords.hexOrEmpty(null, null, null, null))
+    }
+
     /** The where of a prefix as a predicate over the four words. */
     private fun holds(
         clause: String,
         id: String,
     ): Boolean =
-        Regex("""(id_key|id_[123]) = (-?\d+)L|range\((id_key|id_[123]), (-?\d+)L, (-?\d+)L\)""").findAll(clause).all { m ->
+        Regex("""(id_key|id_[123]) in \((-?\d+)L\)|range\((id_key|id_[123]), (-?\d+)L, (-?\d+)L\)""").findAll(clause.replace(Regex(""" or id_\w+ in \(${Long.MIN_VALUE}L\)"""), "")).all { m ->
             val name = m.groupValues[1] + m.groupValues[3]
             val word = words(id)[if (name == IdWords.KEY) 0 else IdWords.FIELDS.indexOf(name)]
             if (m.groupValues[2].isNotEmpty()) word == m.groupValues[2].toLong() else word in m.groupValues[4].toLong()..m.groupValues[5].toLong()
@@ -80,6 +102,13 @@ class IdWordsTest {
             val other = prefix.dropLast(1) + "0123456789abcdef"[("0123456789abcdef".indexOf(prefix.last()) + 1) % 16]
             for (miss in listOf(other.padEnd(64, '0'), other.padEnd(64, 'f'))) assertTrue(!holds(clause, miss), "$prefix: $clause")
         }
+    }
+
+    @Test
+    fun `a prefix reaches the word a range leaves out`() {
+        val yql = rewritten(EventQuery(idPrefix = "80"))
+        assertTrue("(range(id_key, ${Long.MIN_VALUE}L, ${IdWords.word("80" + "f".repeat(14), 0)}L) or id_key in (${Long.MIN_VALUE}L))" in yql, yql)
+        assertTrue(" or " !in rewritten(EventQuery(idPrefix = "81")))
     }
 
     @Test

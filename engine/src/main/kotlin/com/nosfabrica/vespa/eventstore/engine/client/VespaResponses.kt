@@ -597,9 +597,9 @@ internal class VespaSummary(
     /** The `id` field as sent, "" from a class that carries the four words in its place. Read [id]. */
     @SerialName("id") val storedId: String = "",
     @SerialName("id_hi") val idWord0: Long? = null,
-    @SerialName("id_1") val idWord1: Long = 0,
-    @SerialName("id_2") val idWord2: Long = 0,
-    @SerialName("id_3") val idWord3: Long = 0,
+    @SerialName("id_1") val idWord1: Long? = null,
+    @SerialName("id_2") val idWord2: Long? = null,
+    @SerialName("id_3") val idWord3: Long? = null,
     val pubkey: String = "",
     @SerialName("created_at") val createdAt: Long = 0,
     val kind: Int = 0,
@@ -633,7 +633,7 @@ internal class VespaSummary(
     /** The event id, from whichever form the answer carried ([IdWords]); "" when it carried neither (a reputation hit). */
     @Transient
     val id: String =
-        if (storedId.isNotEmpty() || idWord0 == null) storedId else IdWords.hex(idWord0, idWord1, idWord2, idWord3)
+        storedId.ifEmpty { IdWords.hexOrEmpty(idWord0, idWord1, idWord2, idWord3) }
 
     /**
      * Rebuild a doc from the decoded summary. `tags` is the one field still

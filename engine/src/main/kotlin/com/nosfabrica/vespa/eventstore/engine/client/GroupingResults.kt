@@ -108,8 +108,8 @@ internal object GroupingResults {
 
     private fun keyOf(fields: JsonObject): String? {
         // An id class carries the id as its four words instead ([IdWords]).
-        val words = IdWords.FIELDS.mapNotNull { (fields[it] as? JsonPrimitive)?.content }
-        if (words.size == IdWords.FIELDS.size) return words.joinToString(",")
+        val words = IdWords.FIELDS.map { (fields[it] as? JsonPrimitive)?.content }
+        if (words.any { it != null }) return words.joinToString(",")
         return ((fields["id"] ?: fields["pubkey"]) as? JsonPrimitive)?.content?.takeIf { it.isNotEmpty() }
     }
 

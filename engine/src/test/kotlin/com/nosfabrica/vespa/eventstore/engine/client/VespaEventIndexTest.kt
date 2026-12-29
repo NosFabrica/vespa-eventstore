@@ -642,6 +642,27 @@ class VespaEventIndexTest {
         }
 
     /**
+     * AN ID NOBODY ASKED FOR TAKES NO ONE'S PLACE. Asked by lists of words, Vespa also answers an
+     * event with one id's first word and another's last; under the page size it pushed out a real one.
+     */
+    @Test
+    fun `an id crossed from two asked for is neither answered nor counted`() =
+        runBlocking {
+            val heads = listOf("1", "2", "3").map { it + "0".repeat(15) }
+            val docs = heads.flatMap { head -> (1..6).map { n -> doc(kind = 1, at = 1_000L + n).copy(id = head + "0".repeat(47) + n) } }
+            seed(*docs.toTypedArray())
+            val asked = listOf(docs[0], docs[7], docs[14]).map { it.id }
+            assertEquals(asked.toSet(), index.existingIds(asked))
+            val noValue = List(4) { at -> (0..3).joinToString("") { if (it == at) "8000000000000000" else "0000000000000${at + 1}a$it" } }
+            seed(*noValue.map { doc(kind = 1).copy(id = it) }.toTypedArray())
+            assertEquals(noValue.toSet(), index.existingIds(noValue), "the word Vespa keeps for none")
+            for (q in listOf(EventQuery(ids = asked, kinds = listOf(1)), EventQuery(ids = asked, kinds = listOf(1), limit = 2), EventQuery(idWeights = asked.associateWith { 5 }))) {
+                assertEquals(reference.search(q).map { it.id }, index.search(q).map { it.id }, "$q")
+                assertEquals(reference.count(q), index.count(q), "count of $q")
+            }
+        }
+
+    /**
      * A serving schema that predates the `dedup` document-summary answers 400
      * naming the class — the client must demote the existence check to the
      * full-summary search, serve the exact answer, and remember, never fail

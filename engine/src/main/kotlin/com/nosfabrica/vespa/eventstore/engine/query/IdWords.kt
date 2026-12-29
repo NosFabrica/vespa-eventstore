@@ -44,6 +44,19 @@ import com.vitorpamplona.quartz.utils.Hex
  * second, which is as strong, so that ids a test or a tool counts up (`000…01`, `000…02`) are told
  * apart too. What comes back is always the whole id.
  *
+ * A LIST IS MATCHED LOOSELY: `first in (…) and last in (…)` is a cross product, so an event with the
+ * first word of one id asked for and the last word of another matches too. Such a hit is not only one
+ * too many: under a page size it takes the place of a real one. Hashes do this once in 2^43 events
+ * made for it, counted-up ids at once. So the client checks each hit against [asked], and asks again
+ * by [onWordPairs] when one was not asked for; an answer without ids to check (a count, a grouping) is
+ * asked that way from the start. Pairs always would be right too, at 30 ms for 500 ids against 6.5.
+ * Over [MAX_PAIRS] ids the engine refuses them, and the client drops what was not asked for instead.
+ *
+ * `8000000000000000` IS A WORD LIKE ANY OTHER to an id, and to Vespa it is `long`'s "no value": left
+ * out of a summary (so a word missing beside the others is that one, [hexOrEmpty]), and found by `in`
+ * alone, never by `=` or in a `range`. Hence no `=` on a word here. A weight cannot find it, and one id
+ * in 2^64 begins with it.
+ *
  * A WEIGHT ([EventQuery.idWeights]) is the exception: `dotProduct` keys it on the first word alone. Two
  * ids of one list that share it are both recalled, with one weight between them, which takes a list
  * whose author ground 2^32 hashes to swap confidences inside their own list.
@@ -69,6 +82,9 @@ object IdWords {
      */
     const val STRING_KEY = "id_string"
 
+    /** Ids one query can name in pairs: three items each, under Vespa's 10,000 a query (`max-query-items`) with room for its other clauses. */
+    const val MAX_PAIRS = 2_500
+
     /** Hex characters in one word. */
     private const val WORD = 16
 
@@ -82,6 +98,17 @@ object IdWords {
         id: CharSequence,
         i: Int,
     ): Long = java.lang.Long.parseUnsignedLong(id, i * WORD, (i + 1) * WORD, 16)
+
+    /** The 64-hex id a hit's four words spell, null being one Vespa left out; "" for a hit with none of them, which carries no id. */
+    fun hexOrEmpty(
+        w0: Long?,
+        w1: Long?,
+        w2: Long?,
+        w3: Long?,
+    ): String = if (w0 == null && w1 == null && w2 == null && w3 == null) "" else hex(w0 ?: NO_VALUE, w1 ?: NO_VALUE, w2 ?: NO_VALUE, w3 ?: NO_VALUE)
+
+    /** What Vespa keeps for a `long` without a value, and leaves out of a summary. */
+    private const val NO_VALUE = Long.MIN_VALUE
 
     /** The 64-hex id four words spell. */
     fun hex(
@@ -116,13 +143,27 @@ object IdWords {
      * clauses open with a bare one.
      */
     fun onWords(vq: VespaQuery): VespaQuery? {
-        val yql = rewrite(vq.yql, words = true) ?: return null
+        val yql = rewrite(vq.yql, By.WORDS) ?: return null
         return vq.copy(yql = yql, select = vq.select?.rewritten(::selectOnWords))
+    }
+
+    /** [onWords] matching each id's two words TOGETHER, so nothing but the ids asked for: exact, and slower on a list. As YQL alone. [onWords] itself over [MAX_PAIRS] ids. */
+    fun onWordPairs(vq: VespaQuery): VespaQuery? {
+        var ids = 0
+        val yql = rewrite(vq.yql, By.PAIRS) { ids += it.size } ?: return null
+        return if (ids > MAX_PAIRS) onWords(vq) else vq.copy(yql = yql, select = null)
+    }
+
+    /** The ids each id clause of [vq] names: a hit has to be in every one of them. Empty when none names more than one id, which its words match exactly. */
+    fun asked(vq: VespaQuery): List<Set<String>> {
+        val lists = ArrayList<Set<String>>()
+        rewrite(vq.yql, By.WORDS) { ids -> if (ids.size > 1) lists += ids.toHashSet() }
+        return lists
     }
 
     /** [vq] matching ids as strings, by [STRING_KEY]; null when it names no id. */
     fun onString(vq: VespaQuery): VespaQuery? {
-        val yql = rewrite(vq.yql, words = false) ?: return null
+        val yql = rewrite(vq.yql, By.STRING) ?: return null
         return vq.copy(yql = yql, select = vq.select?.rewritten(::selectOnString))
     }
 
@@ -130,10 +171,14 @@ object IdWords {
     private const val DOT = "dotProduct(id, {\""
     private const val PREFIX = "id contains ({prefix:true}\""
 
+    private enum class By { WORDS, PAIRS, STRING }
+
     private fun rewrite(
         yql: String,
-        words: Boolean,
+        by: By,
+        onClause: (List<String>) -> Unit = {},
     ): String? {
+        val words = by != By.STRING
         val grouped = regrouped(yql, words)
         val text = grouped ?: yql
         val out = StringBuilder(text.length + 64)
@@ -154,7 +199,7 @@ object IdWords {
         var at = nextClause(0)
         while (at >= 0) {
             val end =
-                clause(text, at) { clause, end ->
+                clause(text, at, by == By.PAIRS, onClause) { clause, end ->
                     out.append(text, from, at)
                     // The name is the first `id` of every clause read: `id in`, `dotProduct(id,`, `id contains`.
                     if (words) out.append(clause()) else out.append(text.substring(at, end).replaceFirst("id", STRING_KEY))
@@ -170,6 +215,8 @@ object IdWords {
     private inline fun clause(
         text: String,
         at: Int,
+        pairs: Boolean,
+        onClause: (List<String>) -> Unit,
         emit: (() -> String, Int) -> Unit,
     ): Int {
         // `…id in (` of another column's name is not this one.
@@ -179,7 +226,8 @@ object IdWords {
             text.startsWith(IN, at) -> {
                 val end = quoted(text, at + IN.length - 1, ", ", ids)
                 if (end == 0 || text.getOrNull(end) != ')') return 0
-                emit({ "(${matching(ids)})" }, end + 1)
+                onClause(ids)
+                emit({ if (pairs) inPairs(ids) else "(${matching(ids)})" }, end + 1)
                 return end + 1
             }
 
@@ -199,7 +247,8 @@ object IdWords {
                         .append(text, one, stop)
                     if (text[stop] == '}') {
                         if (text.getOrNull(stop + 1) != ')') return 0
-                        emit({ "(dotProduct($KEY, {$weights}) and ${wordIn(FIELDS[LAST], ids, LAST)})" }, stop + 2)
+                        onClause(ids)
+                        emit({ "(dotProduct($KEY, {$weights}) and ${if (pairs) inPairs(ids) else wordIn(FIELDS[LAST], ids, LAST)})" }, stop + 2)
                         return stop + 2
                     }
                     i = stop + 2
@@ -243,6 +292,8 @@ object IdWords {
 
     private fun matching(ids: List<String>): String = "${wordIn(KEY, ids, 0)} and ${wordIn(FIELDS[LAST], ids, LAST)}"
 
+    private fun inPairs(ids: List<String>): String = ids.joinToString(" or ", "(", ")") { "($KEY in (${word(it, 0)}L) and ${FIELDS[LAST]} in (${word(it, LAST)}L))" }
+
     private fun wordIn(
         field: String,
         ids: List<String>,
@@ -261,10 +312,13 @@ object IdWords {
     private fun startingWith(prefix: String): String {
         val whole = prefix.length / WORD
         val clauses = ArrayList<String>()
-        for (i in 0 until whole) clauses += "${fieldFor(i)} = ${word(prefix, i)}L"
+        for (i in 0 until whole) clauses += "${fieldFor(i)} in (${word(prefix, i)}L)"
         val rest = prefix.substring(whole * WORD)
         if (rest.isNotEmpty()) {
-            clauses += "range(${fieldFor(whole)}, ${word(rest.padEnd(WORD, '0'), 0)}L, ${word(rest.padEnd(WORD, 'f'), 0)}L)"
+            val field = fieldFor(whole)
+            val from = word(rest.padEnd(WORD, '0'), 0)
+            val range = "range($field, ${from}L, ${word(rest.padEnd(WORD, 'f'), 0)}L)"
+            clauses += if (from == NO_VALUE) "($range or $field in (${from}L))" else range
         }
         return clauses.joinToString(" and ", "(", ")")
     }
@@ -277,8 +331,8 @@ object IdWords {
     private val GROUP_WORDS = FIELDS.foldRight("output(count())") { field, inner -> "all(group($field) each($inner))" }
 
     /**
-     * A grouping has no clause an older schema would refuse, so it carries one: no document has this
-     * first word (it is what Vespa stores for a document without one), and asking costs a lookup.
+     * A grouping has no clause an older schema would refuse, so it carries one that takes nothing away:
+     * `=` finds no document by this word (see the class), and asking costs a lookup.
      */
     private const val HAS_WORDS = " and !($KEY = ${Long.MIN_VALUE}L)"
 

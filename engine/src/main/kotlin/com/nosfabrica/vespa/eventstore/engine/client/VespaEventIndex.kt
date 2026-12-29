@@ -1061,7 +1061,7 @@ class VespaEventIndex(
     override suspend fun existingIds(ids: List<String>): Set<String> {
         // ONE id is a key lookup, whoever asks: the per-event insert's dup probe under the
         // writer lock, a bulk chunk of one, Deletions.sweepWalk's survivor check of one id.
-        if (ids.size == 1 && !addressKeyed) return if (stored(ids[0])) setOf(ids[0]) else emptySet()
+        if (ids.size == 1 && !addressKeyed) return ids[0].lowercase().let { if (stored(it)) setOf(it) else emptySet() }
         // Demotion first: a demoted client must not build (and discard) the
         // ~35KB YQL per chunk — super rides search(), which handles the
         // no-valid-ids case itself.
@@ -4000,10 +4000,12 @@ class VespaEventIndex(
     private suspend fun queryBody(
         asked: VespaQuery,
         hits: Int,
+        /** Match a list of ids in pairs of words ([IdWords.onWordPairs]): for an answer whose ids nobody can check. */
+        exactIds: Boolean = false,
     ): VespaHttp.HttpResp {
         val built = asked.withDeadline(currentCoroutineContext()[EngineDeadline])
         // Ids are matched by their words (IdWords); a schema matching them as strings refuses that by name.
-        val words = IdWords.onWords(built) ?: return queryBodyOnClass(built, hits)
+        val words = (if (exactIds) IdWords.onWordPairs(built) else IdWords.onWords(built)) ?: return queryBodyOnClass(built, hits)
         val ways = fallbacks.idMatches()
         ways.forEachIndexed { i, way ->
             val vq =
@@ -4318,7 +4320,24 @@ class VespaEventIndex(
         // A recency page's depth only: an id walk's ([EventYql.WALK_SORT_MAX_HITS]) bounds memory on every node.
         val sent = if (vq.ranking == EventYql.RANK_RECENCY && EventYql.P_MATCH_PHASE_MAX_HITS in vq.params && servingNodes.get() != 1) vq.copy(params = vq.params - EventYql.P_MATCH_PHASE_MAX_HITS) else vq
         val askedAt = recovery.now()
-        var envelope = queryBody(sent, hits).decodeSearch()
+        // One hit or none is asked for its count, which no id in the answer can vouch for.
+        var exactIds = hits <= 1
+
+        suspend fun ask(): SearchEnvelope {
+            val answer = queryBody(sent, hits, exactIds).decodeSearch()
+            if (exactIds || answer.root.children.isEmpty()) return answer
+            val lists = IdWords.asked(sent)
+            if (answer.root.children.all { hit -> lists.all { hit.fields?.id in it } }) return answer
+            publish(vq, answer.root, answer.timing, currentActivity())
+            IngestStats.tick(ID_WORDS_CROSSED_STAGE)
+            exactIds = true
+            return queryBody(sent, hits, exactIds = true).decodeSearch().let { again ->
+                // Only a list too long to ask in pairs still answers one nobody asked for.
+                val named = again.root.children.filter { hit -> lists.all { hit.fields?.id in it } }
+                if (named.size == again.root.children.size) again else SearchEnvelope(SearchRoot(named, again.root.coverage, again.root.fields, again.root.errors), again.timing)
+            }
+        }
+        var envelope = ask()
         // A HIT REMOVED WHILE IT WAS READ: matched, then deleted or replaced before its summary was
         // fetched, which Vespa answers as an error beside every other hit ([SearchError.emptySummary]).
         // Asked again, since the document that is gone no longer matches. Refused outright, about
@@ -4328,7 +4347,7 @@ class VespaEventIndex(
             publish(vq, envelope.root, envelope.timing, currentActivity())
             IngestStats.tick(REMOVED_HIT_STAGE)
             delay(REMOVED_HIT_WAIT_MS * reasks++)
-            envelope = queryBody(sent, hits).decodeSearch()
+            envelope = ask()
         }
         val root = envelope.root
         root.coverage.nodes
@@ -4458,7 +4477,7 @@ class VespaEventIndex(
     ): JsonObject? {
         val t0 = if (ledger?.slowQueryThresholdNanos != null) System.nanoTime() else 0L
         val askedAt = recovery.now()
-        val envelope = queryBody(vq, hits).decode(Json, JsonObject.serializer())
+        val envelope = queryBody(vq, hits, exactIds = true).decode(Json, JsonObject.serializer())
         // Published here too, not just in [searchRoot]. COUNT and the
         // distinct-author grouping come through this path, so without it a
         // NIP-45 count was invisible in the engine altitude while still paying
@@ -4927,6 +4946,9 @@ class VespaEventIndex(
 
         /** Booked each time a schema still matching ids as strings refuses their words ([SchemaFallbacks.idMatches]): about once a minute until its ids are moved. */
         const val ID_WORDS_REFUSED_STAGE = "query.idwords.refused"
+
+        /** Booked when a list of ids matched one nobody asked for, and was asked again exactly ([IdWords.asked]): never, on ids that are hashes. */
+        const val ID_WORDS_CROSSED_STAGE = "query.idwords.crossed"
 
         /** The [IngestStats] stage under which each read eligible for id-first books the mode it took ([recallSummaries]). */
         const val FETCH_STAGE = "recency.fetch"

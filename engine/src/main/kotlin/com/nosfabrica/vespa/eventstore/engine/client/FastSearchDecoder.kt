@@ -178,9 +178,9 @@ internal object FastSearchDecoder {
             var id = ""
             // The id as its four words, from a class that carries them in its place (IdWords).
             var w0: Long? = null
-            var w1 = 0L
-            var w2 = 0L
-            var w3 = 0L
+            var w1: Long? = null
+            var w2: Long? = null
+            var w3: Long? = null
             var pubkey = ""
             var createdAt = 0L
             var kind = 0

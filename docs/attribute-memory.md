@@ -351,6 +351,9 @@ Measured on Vespa, bytes a document, `allocated_bytes` with only the id fields i
 - **Matching uses 128 bits**, `id_key in (…) and id_3 in (…)`. The first word alone is 64, and two
   events sharing 64 bits of id take 2^32 hashes to make, which would let someone make the store
   answer "already have it" for an event it never had.
+  A list of ids matches loosely, one id's first word with another's last, so the client drops the
+  answer and asks again in pairs when a hit was not asked for (`query.idwords.crossed`: never on ids
+  that are hashes). Counts and groupings are asked in pairs at once. 500 ids take 6.5 ms loosely, 30 ms in pairs.
 - **A B-tree, not a hash**: smaller, and an id prefix is a `range` on it (2 ms against 15 ms).
 - **Byte arrays are larger.** `raw` took 28.7 B/doc, `array<byte>` 28.6 and a `tensor<int8>` 36.3,
   against 24 for the three plain longs, and none of them can be matched as the longs can.
