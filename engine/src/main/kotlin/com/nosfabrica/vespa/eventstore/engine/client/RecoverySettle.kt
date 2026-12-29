@@ -131,15 +131,17 @@ internal class RecoverySettle(
     /**
      * Half a node's share of the documents gone since an answer moments ago, though every node
      * answered: a node shutting down is still counted for 0.1 s after it stopped searching (2,987 of
-     * 6,000 on a `docker stop`). No delete is that fast, and one node alone answers for itself.
+     * 6,000 on a `docker stop`). No delete is that fast. So is a node left alone by another, as that one comes
+     * back: its documents are the other's to serve before it can (16,782 of 33,773 at redundancy 2, for
+     * 0.6 s, coverage 100). A node that was always alone answers for itself.
      */
     private fun emptied(
         coverage: SearchCoverage,
         last: Whole,
     ): Boolean {
-        if (last.nodes < 2 || !coverage.undegraded) return false
+        if (last.most < 2 || !coverage.undegraded) return false
         val gone = last.documents - coverage.documents
-        return gone >= MIN_EMPTIED && gone >= last.documents / (2L * last.nodes) && (last.lostAt ?: nanoTime()) - last.seenAt < EMPTIED_NANOS
+        return gone >= MIN_EMPTIED && gone >= last.documents / (2L * last.most) && (last.lostAt ?: nanoTime()) - last.seenAt < EMPTIED_NANOS
     }
 
     /** Follows [scope]'s node count; true when [coverage] looks whole but a node is [lost] from it. */
@@ -162,9 +164,11 @@ internal class RecoverySettle(
             if (counted) wholes[scope] = Whole(coverage.nodes, coverage.documents, nanoTime())
             return false
         }
-        if (coverage.nodes < last.nodes || emptied(coverage, last)) {
+        val emptied = emptied(coverage, last)
+        if (coverage.nodes < last.nodes || emptied) {
             val since = last.lostAt ?: nanoTime().also { last.lostAt = it }
-            val wait = if (last.reported || coverage.nodes >= last.nodes) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
+            // A node that comes back as the short wait ends has just emptied the ones that are left.
+            val wait = if (coverage.nodes >= last.nodes || (last.reported && !emptied)) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
             // Past a reported hole the count proves nothing: writes landed since the last whole answer, and hid 21 missing of 6,000.
             if ((last.reported || !counted || coverage.documents < last.documents) && nanoTime() - since < wait) return true
         }
