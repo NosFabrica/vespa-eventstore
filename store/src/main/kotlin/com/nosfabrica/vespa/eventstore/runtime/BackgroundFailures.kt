@@ -55,6 +55,9 @@ internal object BackgroundFailures {
     /** The one-time re-keying of a store fed under the observer-keyed model (TrustKeyingMigration). */
     const val TRUST_KEYING = "trust.keying"
 
+    /** The move of stored event ids to their words (`VespaEventStore.backfillIdWords`): stuck, the longs schema stays refused. */
+    const val ID_WORDS = "id.words"
+
     /** Exception chain depth reported — a timeout wrapped three deep says more than the outermost class. */
     private const val CAUSE_DEPTH = 4
 

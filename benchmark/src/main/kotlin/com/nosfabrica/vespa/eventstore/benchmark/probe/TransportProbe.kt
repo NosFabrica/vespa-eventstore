@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore.benchmark.probe
 
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.nosfabrica.vespa.eventstore.engine.query.IdWords
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
@@ -114,7 +115,7 @@ object TransportProbe {
         val ids = { n: Int -> List(n) { "1%063x".format(it.toLong()) } }
 
         fun body(idList: List<String>): String {
-            val vq = EventYql.buildExistence(idList)!!
+            val vq = EventYql.buildExistence(idList)!!.let { IdWords.onWords(it) ?: it }
             return buildJsonObject {
                 put("yql", vq.yql)
                 put("hits", Int.MAX_VALUE.toString())

@@ -4,6 +4,53 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## Event ids are four longs in memory, about 9 GiB less at 200M documents: REDEPLOY, in steps (2026-12)
+
+The id was a 64-character string attribute at about 104 bytes a document. It is now four 64-bit
+numbers at about 59 (`docs/attribute-memory.md` §4.2). Queries, results and the port are unchanged.
+
+**Nothing moves until you say so.** A Vespa holding documents keeps its string ids across the
+upgrade: a deploy that is not told a form keeps the serving one. The new client works on either,
+asking a string schema by words again once a minute (`query.idwords.refused`, each a 400). An empty Vespa
+gets the longs at its first deploy.
+
+To move a Vespa that holds documents:
+
+1. **Upgrade every process that reads or writes this Vespa.** An older one keeps asking for string
+   ids, and from step 5 on Vespa answers those with no hits and NO error: it would take every event
+   for new. This step cannot be skipped or checked for you.
+2. **Check memory.** Both forms are held until step 6: about 59 bytes a document more on the content
+   nodes, 11 GiB at 200M documents on one node.
+3. **Deploy with `VESPA_ID_FORM=both`** (or `EngineTuning.idForm`), and leave it set on the process
+   that opens the store read-write.
+4. **Wait for the backfill.** Vespa derives a field when a document is written, so the stored ones
+   need their id written again. That store does it in the background, about 9,000 documents a
+   second on the test machine, waiting while the write gate holds writes; a restart walks again but
+   writes only what is missing. The
+   gauges are `idwords.missing` and `idwords.written`, and the status line says when it is done.
+   `VespaEventStore.backfillIdWords()` runs it by hand.
+5. **When `idwords.missing` is 0, deploy with `VESPA_ID_FORM=longs`**, on every process. The deploy is
+   refused while any document lacks its words. It is two deploys with a 90 s wait between, taken by
+   itself: the first (`ready`) turns every running client to the longs, the second drops the string.
+   Without the wait a client could ask by string in the moment Vespa changes over, and be told that
+   what is stored is not. A pipeline that deploys its own zip does the same with
+   `VESPA_ID_FORM=ready`, then `longs` 90 s after it serves.
+   Take that zip from `VespaApp.zipBytes()` with the variable set: the one in the jar is the `longs`
+   schema, and nothing checks a deploy that does not go through `SchemaDeployer`.
+   Not while Vespa compacts its lid space (`docs/lid-space.md`) or a content node is coming back: the
+   count could miss a document. It is taken twice, 30 s apart, which a longer recovery outlasts.
+6. **Restart the content nodes' `searchnode`, one at a time.** Vespa frees the old string only then.
+   As at any restart, a Vespa with ONE content node answers searches "none, 100% covered" until it has
+   loaded, 10 to 20 s on 800 documents and longer on more, with either form of id. Open every process
+   with a gate (`StoreGateSettings`) first, or stop them for it: without one they believe that answer.
+
+There is no way back from the longs over documents: every other form is refused. Before step 5, deploying
+`string` undoes everything.
+
+A caller's own YQL needs changing if it names `id`: `id in (…)`, `id contains …`, `group(id)` and
+`rawScore(id)` match or read nothing on the longs schema. Queries built by the store are rewritten
+for you (`IdWords`).
+
 ## A bucket move loses no search by parts of a word (2026-12)
 
 Only for a deployment that has moved author buckets between clusters (`BucketMove`). The move's copy left out the

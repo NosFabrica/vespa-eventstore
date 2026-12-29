@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore
 
 import com.nosfabrica.vespa.eventstore.engine.app.AuthorShards
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import java.time.Duration
@@ -128,6 +129,9 @@ internal fun runSchemaDeploy(
     accessLog: String?,
     awaitTimeout: Duration,
     buckets: AuthorShards.BucketMap = AuthorShards.BucketMap.even(1),
+    /** The form to ship event ids in; null keeps the serving one ([SchemaDeployer.idFormToKeep]). */
+    idForm: IdForm? = null,
+    idWordsSettle: Duration = SchemaDeployer.ID_WORDS_SETTLE,
 ): SchemaDeployment {
     when (mode) {
         SchemaDeploy.NEVER -> {
@@ -150,11 +154,13 @@ internal fun runSchemaDeploy(
             val serving = deployer.isServing(url)
             if (serving && mode == SchemaDeploy.IF_ABSENT) return SchemaDeployment(mode, deployed = false, generation = null, converged = null, deployer = null)
             // Built only when a deploy is possible: building it validates the access-log choice.
-            val zip = VespaApp.zipBytes(accessLog, buckets)
+            val form = idForm ?: deployer.idFormToKeep(url) ?: IdForm.LONGS
+            val zip = VespaApp.zipBytes(accessLog, buckets, form)
             if (serving && deployer.serves(zip)) return SchemaDeployment(mode, deployed = false, generation = null, converged = null, deployer = deployer)
             return try {
                 // Whether or not the container answers: a crash-looping container says nothing about
                 // what its content nodes hold, and the guard knows "nothing deployed" on its own.
+                if (form == IdForm.LONGS) deployer.readyIdWords(url, { VespaApp.zipBytes(accessLog, buckets, IdForm.READY) }, idWordsSettle)
                 deployer.checkShardChange(url, zip)
                 val generation = SchemaDeployer.generationOf(deployer.deploy(zip))
                 val converged = if (mode == SchemaDeploy.IF_CHANGED) deployer.awaitConverged(generation) else null

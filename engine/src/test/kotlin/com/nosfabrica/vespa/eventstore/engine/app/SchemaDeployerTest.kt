@@ -20,6 +20,7 @@
  */
 package com.nosfabrica.vespa.eventstore.engine.app
 
+import com.nosfabrica.vespa.eventstore.engine.client.SchemaFallbacks
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.time.Duration
@@ -55,6 +56,15 @@ class SchemaDeployerTest {
     /** What the fake container's document count answers; null fails the count. */
     @Volatile private var storedTotal: Long? = null
 
+    /** Documents without their id words, as the fake container counts them; null is the 400 of a schema that derives none. */
+    @Volatile private var withoutWords: Long? = 0
+
+    /** What that count answers the first time only, when set: a node that has just rejoined counts short. */
+    @Volatile private var firstWithoutWords: Long? = null
+
+    /** The services never take what is deployed. */
+    @Volatile private var servicesStuck = false
+
     /** The content nodes not answering: the container still answers the count, 200 with no coverage. */
     @Volatile private var contentNodesDown = false
 
@@ -83,8 +93,14 @@ class SchemaDeployerTest {
 
                         path.endsWith("/serviceconverge") -> {
                             // The services catch up a poll or two after the activation, as Vespa's do.
-                            if (current < wanted && polls.incrementAndGet() % 2 == 0) current += 1
+                            if (!servicesStuck && current < wanted && polls.incrementAndGet() % 2 == 0) current += 1
                             200 to """{"currentGeneration":$current,"wantedGeneration":$wanted,"converged":${current == wanted}}""".toByteArray()
+                        }
+
+                        path == "/search/" && "id_hi" in ex.requestURI.query -> {
+                            (firstWithoutWords ?: withoutWords).also { firstWithoutWords = null }?.let {
+                                200 to """{"root":{"fields":{"totalCount":$it},"coverage":{"coverage":100,"documents":9,"full":true,"nodes":1,"results":1,"resultsFull":1}}}""".toByteArray()
+                            } ?: (400 to """{"root":{"errors":[{"message":"Field 'id_hi' does not exist."}]}}""".toByteArray())
                         }
 
                         path == "/search/" -> {
@@ -130,7 +146,7 @@ class SchemaDeployerTest {
 
     private val base: String by lazy { "http://127.0.0.1:${server.address.port}" }
 
-    private val deployer = SchemaDeployer(base)
+    private val deployer = SchemaDeployer(base).apply { idWordsRecount = Duration.ofMillis(20) }
 
     @AfterTest
     fun stop() = server.stop(0)
@@ -231,6 +247,126 @@ class SchemaDeployerTest {
         servedClusters = listOf("content")
         deployer.checkShardChange(base, pkg)
         kotlin.test.assertFailsWith<IllegalStateException>("but not a sharded one over it") { deployer.checkShardChange(base, VespaApp.zipBytes(null, 2)) }
+    }
+
+    private val stringPkg = VespaApp.zipBytes(null, idForm = IdForm.STRING)
+
+    private val bothPkg = VespaApp.zipBytes(null, idForm = IdForm.BOTH)
+
+    private val readyPkg = VespaApp.zipBytes(null, idForm = IdForm.READY)
+
+    private fun refusal(pkg: ByteArray): String =
+        kotlin.test
+            .assertFailsWith<IllegalStateException> { deployer.checkShardChange(base, pkg) }
+            .message
+            .orEmpty()
+
+    /** The string ids go only once every stored document can be found by its words. */
+    @Test
+    fun theLongsSchemaIsRefusedUntilEveryDocumentHasItsWords() {
+        storedTotal = 1_000
+        active = SchemaDeployer.files(stringPkg)
+        assertTrue("VESPA_ID_FORM=both first" in refusal(pkg))
+        deployer.checkShardChange(base, bothPkg)
+
+        active = SchemaDeployer.files(bothPkg)
+        withoutWords = 7
+        for (next in listOf(readyPkg, pkg)) assertTrue("7 documents have no id words" in refusal(next))
+        withoutWords = null
+        assertTrue("an unknown number of documents" in refusal(readyPkg))
+        withoutWords = 0
+        assertTrue("VESPA_ID_FORM=ready first" in refusal(pkg), "clients would be asking by string")
+        deployer.checkShardChange(base, readyPkg)
+        deployer.checkShardChange(base, stringPkg)
+
+        active = SchemaDeployer.files(readyPkg)
+        deployer.checkShardChange(base, pkg)
+        deployer.checkShardChange(base, bothPkg)
+        assertTrue("brings the string ids back" in refusal(stringPkg), "back through both, as it came")
+    }
+
+    /** A count is believed when it says so twice: the first may come from a node still settling. */
+    @Test
+    fun aFirstCountOfNoneMissingIsNotEnough() {
+        storedTotal = 1_000
+        active = SchemaDeployer.files(bothPkg)
+        firstWithoutWords = 0
+        withoutWords = 7
+        assertTrue("7 documents have no id words" in refusal(readyPkg))
+    }
+
+    /** A boot that gave up on services still on the old schema is retried over `ready` already active: it must wait for them all the same. */
+    @Test
+    fun theLongsSchemaWaitsForTheServicesOnEveryTry() {
+        storedTotal = 1_000
+        active = SchemaDeployer.files(bothPkg)
+        servicesStuck = true
+        repeat(2) {
+            kotlin.test.assertFailsWith<IllegalStateException>("try ${it + 1}") { deployer.readyIdWords(base, { readyPkg }, Duration.ofMillis(10), convergeTimeout = Duration.ofMillis(50)) }
+            assertEquals(1, deploys.get())
+        }
+    }
+
+    /** Nothing serving is not nothing stored: a container can be down over content nodes full of documents. */
+    @Test
+    fun aDeployOverASilentContainerIsGuardedToo() {
+        storedTotal = null
+        active = SchemaDeployer.files(stringPkg)
+        kotlin.test.assertFailsWith<IllegalStateException> { deployer.deployIfAbsent("$base/down", pkg) }
+        assertEquals(0, deploys.get())
+    }
+
+    @Test
+    fun theLongsSchemaTakesTheStepBeforeItByItself() {
+        val settle = Duration.ofMillis(50)
+        val ready = { readyPkg }
+        storedTotal = 1_000
+        for (form in listOf(stringPkg, pkg)) {
+            active = SchemaDeployer.files(form)
+            deployer.readyIdWords(base, ready, settle)
+            assertEquals(0, deploys.get())
+        }
+        active = SchemaDeployer.files(bothPkg)
+        withoutWords = 3
+        kotlin.test.assertFailsWith<IllegalStateException> { deployer.readyIdWords(base, ready, settle) }
+        assertEquals(0, deploys.get(), "not over documents without their words")
+        withoutWords = 0
+        deployer.readyIdWords(base, ready, settle)
+        assertEquals(IdForm.READY, deployer.idFormToKeep(base))
+        val at = System.nanoTime()
+        deployer.readyIdWords(base, ready, settle)
+        assertTrue(System.nanoTime() - at >= settle.toNanos(), "a restart cannot know how long ready has served, so it waits again")
+        assertEquals(1, deploys.get())
+        deployer.checkShardChange(base, pkg)
+        assertTrue(SchemaDeployer.ID_WORDS_SETTLE.toMillis() > SchemaFallbacks.ID_WORDS_RETRY_AFTER_MS + SchemaFallbacks.ID_WORDS_PROBE_MS, "longer than a client remembers")
+    }
+
+    @Test
+    fun theStringIdsDoNotComeBackOverDocuments() {
+        storedTotal = 1_000
+        // `ready` too: it would let `both` in after it.
+        for (older in listOf(stringPkg, bothPkg, readyPkg)) assertTrue("the serving schema matches event ids by their words" in refusal(older))
+        storedTotal = null
+        assertTrue("an unknown number of" in refusal(bothPkg))
+        storedTotal = 0
+        for (older in listOf(stringPkg, bothPkg)) deployer.checkShardChange(base, older)
+    }
+
+    @Test
+    fun aDeployThatWasNotToldKeepsTheServingIdForm() {
+        storedTotal = 1_000
+        for ((form, zip) in listOf(IdForm.STRING to stringPkg, IdForm.BOTH to bothPkg, IdForm.LONGS to pkg)) {
+            active = SchemaDeployer.files(zip)
+            assertEquals(form, deployer.idFormToKeep(base))
+        }
+        active = SchemaDeployer.files(stringPkg)
+        storedTotal = 0
+        assertEquals(null, deployer.idFormToKeep(base), "nothing stored, nothing to keep")
+        storedTotal = null
+        assertEquals(IdForm.STRING, deployer.idFormToKeep(base), "a count that cannot be read is not an empty deployment")
+        noApplication = true
+        active = emptyMap()
+        assertEquals(null, deployer.idFormToKeep(base))
     }
 
     /** The bundled package with its services.xml replaced by [servicesXml]. */

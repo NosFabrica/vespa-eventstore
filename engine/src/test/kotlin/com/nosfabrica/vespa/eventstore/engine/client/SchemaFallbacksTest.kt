@@ -242,4 +242,34 @@ class SchemaFallbacksTest {
         now += SchemaFallbacks.SELECT_RETRY_AFTER_MS
         assertTrue(fallbacks.headerSummaryAvailable)
     }
+
+    /** One caller asks a schema past its park, the rest wait for what it learns, and only so long. */
+    @Test
+    fun `the words are asked again by one caller at a time`() {
+        var now = 1_000_000L
+        val fallbacks = SchemaFallbacks(clock = { now })
+
+        fun first() = fallbacks.idMatches().first()
+        assertEquals(SchemaFallbacks.IdMatch.WORDS, first())
+        fallbacks.markIdMatch(SchemaFallbacks.IdMatch.STRING, attempt = 1, asked = now)
+        now += SchemaFallbacks.ID_WORDS_RETRY_AFTER_MS - 1
+        assertEquals(SchemaFallbacks.IdMatch.STRING, first())
+        // Taken as parked: not a reason to park again.
+        fallbacks.markIdMatch(SchemaFallbacks.IdMatch.STRING, attempt = 0, asked = now)
+        now += 1
+        assertEquals(SchemaFallbacks.IdMatch.WORDS, first())
+        repeat(3) { assertEquals(SchemaFallbacks.IdMatch.STRING, first()) }
+        // The one asking never came back: nobody waits for it past this.
+        now += SchemaFallbacks.ID_WORDS_PROBE_MS
+        repeat(2) { assertEquals(SchemaFallbacks.IdMatch.WORDS, first()) }
+        // The words are taken at once: everyone turns to them.
+        fallbacks.markIdMatch(SchemaFallbacks.IdMatch.WORDS, attempt = 0, asked = now)
+        repeat(2) { assertEquals(SchemaFallbacks.IdMatch.WORDS, first()) }
+        // Parked from when it was asked, not from its answer.
+        val asked = now
+        now += 40_000
+        fallbacks.markIdMatch(SchemaFallbacks.IdMatch.STRING, attempt = 1, asked = asked)
+        now = asked + SchemaFallbacks.ID_WORDS_RETRY_AFTER_MS
+        assertEquals(SchemaFallbacks.IdMatch.WORDS, first())
+    }
 }

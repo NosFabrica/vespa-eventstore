@@ -184,7 +184,8 @@ class BucketMove(
     @Volatile private var derived = false
 
     /**
-     * Give the copies the fields the schema DERIVES (the trigram views, declared outside `document`).
+     * Give the copies the fields the schema DERIVES (the trigram views and the id's words, declared
+     * outside `document`). Without its words an event is not found by id at all.
      * The server-side copy goes from content node to content node: it carries the document and
      * bypasses the indexing that computes them, so a copy matched by none of them, with no error and
      * a clean [diff] (2026-12-29: 166 of 421 events in a new cluster found by a part of a word).
@@ -630,7 +631,7 @@ class BucketMove(
 
     internal companion object {
         /** What `event.sd` derives a field from outside its `document` block (`BucketMoveSchemaTest` holds this to the schema). */
-        val DERIVED_FROM = listOf("name", "display_name", "about", "search_primary", "search_secondary", "search_text")
+        val DERIVED_FROM = listOf("id", "name", "display_name", "about", "search_primary", "search_secondary", "search_text")
 
         private const val REPUTATION = "reputation"
         private const val PAGE = 1024

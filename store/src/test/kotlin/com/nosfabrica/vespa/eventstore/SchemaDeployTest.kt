@@ -20,6 +20,7 @@
  */
 package com.nosfabrica.vespa.eventstore
 
+import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.sun.net.httpserver.HttpServer
 import java.io.ByteArrayInputStream
@@ -137,6 +138,20 @@ class SchemaDeployTest {
         assertEquals(16L, d.generation)
         assertEquals(true, d.converged)
         assertEquals(1, deploys.get())
+    }
+
+    /** An upgrade changes nothing about the stored ids until the operator says so. */
+    @Test
+    fun `a deploy not told an id form keeps the one documents are stored under`() {
+        active = files(VespaApp.zipBytes(null, idForm = IdForm.STRING))
+        stored = 10
+        assertFalse(deploy(SchemaDeploy.IF_CHANGED).deployed)
+        val e = assertFailsWith<SchemaDeployException> { deploy(SchemaDeploy.IF_CHANGED, EngineTuning(idForm = IdForm.LONGS)) }
+        assertTrue("words" in e.message!!, e.message)
+        assertEquals(0, deploys.get())
+
+        stored = 0
+        assertTrue(deploy(SchemaDeploy.IF_CHANGED).deployed, "nothing stored: the longs, at once")
     }
 
     @Test

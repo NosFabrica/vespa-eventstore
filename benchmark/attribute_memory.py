@@ -62,6 +62,11 @@ NUMERIC_FW = {"byte": 1, "int": 4, "long": 8, "float": 4, "double": 8, "bool": 1
 # grouping, `v` is total values / documents from a visit sample.
 DEFAULT_PARAMS = {
     # every id is unique by construction — u = D is exact, not a guess
+    "id_hi": {"u": None, "v": 1, "vw": 0},
+    "id_1": {"v": 1, "vw": 0},
+    "id_2": {"v": 1, "vw": 0},
+    "id_3": {"v": 1, "vw": 0},
+    # the string the words replaced: a schema still on VESPA_ID_FORM=string or both
     "id": {"u": None, "v": 1, "vw": 64},
     "pubkey": {"u": 5_000_000, "v": 1, "vw": 64},
     "owner": {"u": 5_000_000, "v": 1, "vw": 64},

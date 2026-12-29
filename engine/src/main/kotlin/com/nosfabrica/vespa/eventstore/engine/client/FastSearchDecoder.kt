@@ -176,6 +176,11 @@ internal object FastSearchDecoder {
         /** An event's fields, its `tag_index` and a ranked hit's `matchfeatures`: any other summary field is a shape kotlinx decodes. */
         private fun summary(): VespaSummary {
             var id = ""
+            // The id as its four words, from a class that carries them in its place (IdWords).
+            var w0: Long? = null
+            var w1: Long? = null
+            var w2: Long? = null
+            var w3: Long? = null
             var pubkey = ""
             var createdAt = 0L
             var kind = 0
@@ -192,6 +197,14 @@ internal object FastSearchDecoder {
                     keyIs("sddocname") -> skipValue()
 
                     keyIs("id") -> id = string()
+
+                    keyIs("id_hi") -> w0 = wholeLong()
+
+                    keyIs("id_1") -> w1 = wholeLong()
+
+                    keyIs("id_2") -> w2 = wholeLong()
+
+                    keyIs("id_3") -> w3 = wholeLong()
 
                     keyIs("pubkey") -> pubkey = string()
 
@@ -215,7 +228,11 @@ internal object FastSearchDecoder {
                 }
             }
             return VespaSummary(
-                id = id,
+                storedId = id,
+                idWord0 = w0,
+                idWord1 = w1,
+                idWord2 = w2,
+                idWord3 = w3,
                 pubkey = pubkey,
                 createdAt = createdAt,
                 kind = kind,
@@ -369,6 +386,33 @@ internal object FastSearchDecoder {
             if (j == digits || (j < s.length && s[j] !in STOPS)) throw NotThisShape
             i = j
             return if (negative) -v else v
+        }
+
+        /**
+         * An integer of up to 19 digits: an id word is one nearly always. Accumulated negatively, whose
+         * range is the wider one, and refused past it.
+         */
+        private fun wholeLong(): Long {
+            var j = i
+            val negative = j < s.length && s[j] == '-'
+            if (negative) j++
+            val digits = j
+            var v = 0L
+            while (j < s.length) {
+                val c = s[j]
+                if (c !in '0'..'9') break
+                if (j - digits >= 19) throw NotThisShape
+                val d = c - '0'
+                // Only the 19th digit can overflow.
+                if (j - digits == 18 && (v < Long.MIN_VALUE / 10 || (v == Long.MIN_VALUE / 10 && d > 8))) throw NotThisShape
+                v = v * 10 - d
+                j++
+            }
+            if (j == digits || (j < s.length && s[j] !in STOPS)) throw NotThisShape
+            i = j
+            if (negative) return v
+            if (v == Long.MIN_VALUE) throw NotThisShape
+            return -v
         }
 
         private fun int(): Int {

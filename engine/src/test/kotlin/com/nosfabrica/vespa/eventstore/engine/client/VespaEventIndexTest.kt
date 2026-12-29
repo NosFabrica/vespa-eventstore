@@ -330,12 +330,12 @@ class VespaEventIndexTest {
      * event, under the writer lock, and read the whole stored document to learn it, search
      * columns, stems and near arrays included, parsing its tags (a stored kind 3 is 50-500 KB of
      * them). The document API's GET is the cheaper lookup by key (~35% faster than a search over
-     * the id attribute, see [search]), so it stays a GET, with `fieldSet=event:id`. It answers
-     * exactly what `get(id) != null` answers: absent on a real 404, present on a 200 whose id
-     * field is set, refused on anything else. A wider set is still one existence query.
+     * the id attribute, see [search]), so it stays a GET, with `fieldSet=event:pubkey`,
+     * a field in memory where the id is not. It answers exactly what `get(id) != null` answers:
+     * absent on a real 404, present on a 200 whose author is set, refused on anything else. A wider set is still one existence query.
      */
     @Test
-    fun `one id's existence reads only its id field`() =
+    fun `one id's existence reads one field in memory`() =
         runBlocking {
             val stored = doc(content = "x".repeat(10_000))
             seed(stored)
@@ -347,7 +347,7 @@ class VespaEventIndexTest {
             assertEquals(emptySet(), index.existingIds(listOf(absent)))
             assertEquals(emptySet(), index.existingIds(listOf("not hex")), "never a url, as get() never sends one")
 
-            assertEquals(listOf<String?>("event:id", "event:id"), mock.documentGetFieldSets.toList())
+            assertEquals(listOf<String?>("event:pubkey", "event:pubkey"), mock.documentGetFieldSets.toList())
             assertTrue(mock.protocols.none { it.first == "/search/" }, "a GET, not a search: ${mock.protocols}")
             assertEquals(setOf(stored.id), index.existingIds(listOf(stored.id, absent)), "two ids are one existence query")
             assertEquals(stored.id, index.get(stored.id)?.id, "get() still reads the whole document")
@@ -641,6 +641,27 @@ class VespaEventIndexTest {
             // membership-of-nothing with the whole corpus — the wrong direction.
             assertEquals(emptySet(), index.existingIds(emptyList()))
             assertEquals(emptySet(), reference.existingIds(emptyList()))
+        }
+
+    /**
+     * AN ID NOBODY ASKED FOR TAKES NO ONE'S PLACE. Asked by lists of words, Vespa also answers an
+     * event with one id's first word and another's last; under the page size it pushed out a real one.
+     */
+    @Test
+    fun `an id crossed from two asked for is neither answered nor counted`() =
+        runBlocking {
+            val heads = listOf("1", "2", "3").map { it + "0".repeat(15) }
+            val docs = heads.flatMap { head -> (1..6).map { n -> doc(kind = 1, at = 1_000L + n).copy(id = head + "0".repeat(47) + n) } }
+            seed(*docs.toTypedArray())
+            val asked = listOf(docs[0], docs[7], docs[14]).map { it.id }
+            assertEquals(asked.toSet(), index.existingIds(asked))
+            val noValue = List(4) { at -> (0..3).joinToString("") { if (it == at) "8000000000000000" else "0000000000000${at + 1}a$it" } }
+            seed(*noValue.map { doc(kind = 1).copy(id = it) }.toTypedArray())
+            assertEquals(noValue.toSet(), index.existingIds(noValue), "the word Vespa keeps for none")
+            for (q in listOf(EventQuery(ids = asked, kinds = listOf(1)), EventQuery(ids = asked, kinds = listOf(1), limit = 2), EventQuery(idWeights = asked.associateWith { 5 }))) {
+                assertEquals(reference.search(q).map { it.id }, index.search(q).map { it.id }, "$q")
+                assertEquals(reference.count(q), index.count(q), "count of $q")
+            }
         }
 
     /**

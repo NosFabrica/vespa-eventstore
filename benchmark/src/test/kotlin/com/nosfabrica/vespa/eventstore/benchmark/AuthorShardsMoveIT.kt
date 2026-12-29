@@ -226,6 +226,9 @@ class AuthorShardsMoveIT {
                             awaitSettled(after, oracle)
                             assertEquals("events=0 reputations=0", mv.remaining().toString(), "the old owner keeps nothing of the moved buckets")
                             assertExact(after, oracle, "after the move")
+                            // By id, which the schema matches by words it derives: found by nothing else, and walked by them too.
+                            assertEquals(0, after.missingIdWords(), "events without their id words")
+                            assertEquals(oracle.keys.toSet(), after.existingIds(oracle.keys.toList()), "events found by id")
                             // By a part of a word: matched by a field the schema derives, which the server-side copy leaves out.
                             for (c in 0 until 3) {
                                 assertEquals(
