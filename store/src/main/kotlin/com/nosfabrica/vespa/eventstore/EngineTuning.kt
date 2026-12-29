@@ -107,7 +107,11 @@ class EngineTuning(
     val leanChain: Boolean? = null,
     /** `VESPA_BODY_EDGE` — PROTOTYPE (#161): feed the body's edge n-grams. Default off. */
     val bodyEdgeFeed: Boolean? = null,
-    /** `VESPA_ADDRESS_KEYED` — store replaceables under their NIP-01 address. Default off (`VespaEventIndex.putIfNewer`). */
+    /**
+     * `VESPA_ADDRESS_KEYED` — store replaceables under their NIP-01 address. Unset: as the store already does, and yes for an
+     * empty one (`DocumentKeying`). False leaves an empty store on event ids. True is for a store that has always run with it: over one that holds
+     * replaceables under their event ids, a new version lands beside the old. `VespaEventStore.migrateToAddressKeys` moves such a store.
+     */
     val addressKeyed: Boolean? = null,
     /** `VESPA_UNBOUNDED_HITS` — the hit ceiling for a query with no limit, at least 1; set it to a deployed `maxHits` cap. Default none. */
     val unboundedHits: Int? = null,

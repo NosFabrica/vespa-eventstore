@@ -4,6 +4,34 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A new store is address-keyed, and an existing one can be moved (2026-12)
+
+A replaceable or addressable event is stored under its NIP-01 address instead of its event id, so a new
+version overwrites the old one in place: Vespa decides which is newer, nothing is read or removed first,
+and no removed id is left for it to remember for 14 days. A store that is **empty** when a process first
+uses it works this way from now on. One that holds events is left exactly as it was until you move it:
+
+    store.migrateToAddressKeys { moved -> println(moved) }
+
+1. **Upgrade or stop every process that opens this Vespa, first**: relay, sync, readers. A process on an
+   older version does not see the move, and would look for events, and write them, where they no longer are.
+2. Call it once, from any process that writes. The others go on serving and writing. It waits three
+   minutes for them to notice, then walks the corpus at least twice; how long that takes on hundreds of
+   millions of events has not been measured. `documents.keying.stage` goes 0, 1, 2, 3.
+3. If it fails or its process dies, call it again: it goes on from what is left, and until then the store
+   works, reading a stored version before it writes, as before. Two at once are refused.
+
+- **There is no way back.** Once moved, or for a store that began this way, do not open it with an older version.
+- **Measured on one node** (8.763.13, 300 events one at a time): replacing an addressable event 12.6 to 6.9 ms.
+  Bulk re-signed cards were already measured below. **A replaceable looked up by its event id is slower**, 1.1
+  to 2.5 ms, a GET and then a search; a regular event's lookup is unchanged.
+- **Each event moved leaves one removed id behind**, ~38 bytes of memory and ~48 of disk per copy for 14 days
+  (measured on 300,000): about 4 GB of memory across the cluster for 100 million moved. Have it free first.
+- **While it runs**, a count can include an event twice for about two seconds as it moves. Pages do not.
+- Run a full-text reindex before or after it, not during: a document rewritten as it is copied can keep its old search columns.
+- `VESPA_ADDRESS_KEYED=0` keeps an empty store on event ids. `=1` is only for a store that always ran with it;
+  `migrateToAddressKeys` settles one that did not.
+
 ## No trust read loads an event's body: REDEPLOY first (2026-12)
 
 The pass over the stored provider lists (kind 10040), which every process repeats on its refresh
@@ -26,12 +54,12 @@ tags without `content` or `sig`. A kind 5's cards are read in one query for 500 
 
 ## Address-keyed supersession is batched (2026-12)
 
-Only with `VESPA_ADDRESS_KEYED=1` (off by default): a bulk insert's replaceables and addressables go
+Only on an address-keyed store: a bulk insert's replaceables and addressables go
 to Vespa 100 per request, where each was a request. Cards re-signed by one service: 2,669 to 5,731 a second
 (`benchmark/README.md`, "One assistant run"). `VESPA_PUT_FANOUT` now bounds only what the batches hand back.
 
-- **Do not turn the setting on over a store that already holds events.** A stored version keeps its old
-  document id, so the next version lands beside it and both are served.
+- **Do not turn `VESPA_ADDRESS_KEYED` on over a store that already holds events**: a stored version keeps its old
+  document id, so the next version lands beside it and both are served. Move the store instead (above).
 
 ## Lid-space compaction can be run with the store up (2026-12)
 
