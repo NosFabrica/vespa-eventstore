@@ -282,9 +282,12 @@ class SplicedMemberWeightsIT {
         const val QUERY_PORT = 8080
         const val CONFIG_PORT = 19071
 
-        val FULL = "1".padStart(64, 'a')
-        val NONE = "5".padStart(64, 'a')
-        val OUTSIDER = "9".padStart(64, 'a')
+        /** Used as an id too, so distinct in the first 16 digits, as hashes are: an id's weight is keyed on them (`IdWords`). */
+        fun key(n: Int) = "$n".padStart(4, 'a').repeat(16)
+
+        val FULL = key(1)
+        val NONE = key(5)
+        val OUTSIDER = key(9)
 
         /** The reader whose trust must NOT decide where a member sits. */
         val OBSERVER = "7".padStart(64, 'b')
@@ -297,9 +300,9 @@ class SplicedMemberWeightsIT {
         val MEMBERS =
             listOf(
                 FULL to 100,
-                "2".padStart(64, 'a') to 87,
-                "3".padStart(64, 'a') to 74,
-                "4".padStart(64, 'a') to 12,
+                key(2) to 87,
+                key(3) to 74,
+                key(4) to 12,
                 NONE to 0,
             )
 

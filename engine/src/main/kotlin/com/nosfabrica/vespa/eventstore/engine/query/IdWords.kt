@@ -43,6 +43,10 @@ import com.vitorpamplona.quartz.utils.Hex
  * a query for one would then answer with both. Two sharing 128 take 2^64. The last rather than the
  * second, which is as strong, so that ids a test or a tool counts up (`000…01`, `000…02`) are told
  * apart too. What comes back is always the whole id.
+ *
+ * A WEIGHT ([EventQuery.idWeights]) is the exception: `dotProduct` keys it on the first word alone. Two
+ * ids of one list that share it are both recalled, with one weight between them, which takes a list
+ * whose author ground 2^32 hashes to swap confidences inside their own list.
  */
 object IdWords {
     /** The four words, most significant first. */
