@@ -351,11 +351,17 @@ Measured on Vespa, bytes a document, `allocated_bytes` with only the id fields i
 - **Matching uses 128 bits**, `id_key in (…) and id_3 in (…)`. The first word alone is 64, and two
   events sharing 64 bits of id take 2^32 hashes to make, which would let someone make the store
   answer "already have it" for an event it never had.
-- **A B-tree, not a hash**: smaller, and an id prefix is a `range` on it. Lookups are equal
-  (500-id existence check: 5.2 ms, against 5.3 ms for the string).
+- **A B-tree, not a hash**: smaller, and an id prefix is a `range` on it (2 ms against 15 ms).
 - **Byte arrays are larger.** `raw` took 28.7 B/doc, `array<byte>` 28.6 and a `tensor<int8>` 36.3,
   against 24 for the three plain longs, and none of them can be matched as the longs can.
 - **Hex conversion costs nothing that shows**: about 40 ns an id each way, with no garbage kept.
+- **Reads that return only ids are slower**, since each hit carries four numbers where it carried one
+  string. The whole client before and after, on 501,035 events pulled from search.brainstorm.world
+  (one node on 2 cores, 5 alternating rounds, same answers), median: 500-id existence check 7.7 ms
+  to 8.7 ms, and 14% fewer of them a second at 4 at once; a walk of 12,336 ids 67 ms to 84 ms;
+  `newestVersions` of 500 authors 4.0 ms to 5.2 ms. Reads that return events moved within the noise,
+  and so did ingest (1,470 against 1,510 events a second, 3 runs each) and re-fed duplicates.
+  Ids took 115 B/doc as a string there and 65 as longs.
 
 A cluster holding documents moves in two deploys with a backfill between them, since Vespa derives
 a field only when its input is written: `docs/upgrading.md`.
