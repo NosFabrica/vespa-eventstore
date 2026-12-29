@@ -2408,6 +2408,31 @@ they disagree (`kinds:[0]` beside `kinds:[1]`) every one drops back to 0.1
 At 31× a fresh note crosses at most one rung, never two (weak → exact is 32.5×);
 `RankRegressionIT` claim 6 pins both sides at this weight.
 
+**The notes tab (2026-12-29): `[1, 11, 1111]` ranks at 30 too.** vespa-relay's Notes tab asks
+for threads and comments beside the notes, so it missed the rule above and served pages with a
+median top-10 age of 918 days. Same 20 queries and lens. The pool per query, read from the live
+relay: its top 300 for the tab, for each of the three kinds alone, and for `sort:recent` (kind 1,
+and 11 with 1111); 24,677 posts and 3,807 cards. The local top 10 at 0.1 shares 9-10 hits with the
+live tab on 19 queries, 6 on `gm`. `rankAb --kinds 1,11,1111` wrote the pages; two blind readers
+graded and ranked four of them (identical pages count as ties, nDCG over the four pages' hits):
+
+| `w_recency` | median top-10 age | nDCG@10 (r1 / r2) | mean place | placed above 0.1 (r1 / r2) | comments, threads / 10 |
+|---|---:|---:|---:|---:|---:|
+| 0.1 | 918 d | 0.533 / 0.574 | 3.40 / 3.35 | | 0.0, 0.3 |
+| 3 | 733 d | not judged | | | 0.15, 0.75 |
+| 10 | 163 d | 0.618 / 0.648 | 2.67 / 2.62 | 16 / 16 of 20 | 0.3, 0.85 |
+| **30** | **54 d** | **0.649 / 0.673** | **2.10 / 2.00** | **16 / 16 of 20** | 0.35, 0.9 |
+| 100 | 37 d | 0.673 / 0.675 | 1.82 / 2.02 | 16 / 15 of 20 | 0.35, 0.9 |
+
+- **30 beats 0.1**: placed above it on 16 of 20 queries by each reader (sign test p = 0.012), nDCG
+  higher on 15 and 14 (p = 0.04 / 0.12).
+- **100 is not judged better than 30** (placed 11-5 and 8-8), and it crosses two rungs.
+- **It lost** nDCG for both readers on `bom dia` (-0.33 / -0.26), `lightning wallet`, `primal` and
+  `coffee`: fresh, thin posts over older substantive ones.
+- **Comments do not flood the page**: about one hit in three pages. Searches for comments or threads
+  WITHOUT notes were not judged and keep 0.1.
+- The readers are language models of one family, as before.
+
     python3 benchmark/capture_links.py /tmp/eval.json --per-term 300 --popular 0 --no-oracle --terms "bitcoin,nostr,…"
     VESPA_URL=http://localhost:8080 ./gradlew :benchmark:exportLoad --args=/tmp/eval.json
     LINK_PROBE_MODE=dump LINK_PROBE_OUT=/tmp/eval.dump.json ./gradlew :benchmark:linkRerankProbe --args="/tmp/eval.json 10"

@@ -47,7 +47,7 @@ class FilterMappingTest {
     }
 
     @Test
-    fun `a search for notes alone ranks at the note recency weight, every other shape at the schema's`() {
+    fun `a search for notes ranks at the note recency weight, every other shape at the schema's`() {
         fun weight(
             kinds: List<Int>?,
             search: String?,
@@ -55,6 +55,10 @@ class FilterMappingTest {
         assertEquals(NOTE_RECENCY_WEIGHT, weight(listOf(1), "bitcoin"))
         assertEquals(NOTE_RECENCY_WEIGHT, weight(listOf(1, 1), "bitcoin"), "a repeated kind is still notes alone")
         assertEquals(NOTE_RECENCY_WEIGHT, weight(listOf(1), "\"lightning wallet\""), "a phrase is a search too")
+        assertEquals(NOTE_RECENCY_WEIGHT, weight(listOf(1, 11, 1111), "bitcoin"), "a notes tab: threads and comments beside the notes")
+        assertEquals(NOTE_RECENCY_WEIGHT, weight(listOf(1111, 1), "bitcoin"))
+        assertNull(weight(listOf(1111), "bitcoin"), "comments without notes were not measured")
+        assertNull(weight(listOf(0, 1, 11, 1111), "jose"), "a profile beside the tab's kinds keeps the shipped weight")
         assertNull(weight(null, "bitcoin"), "no kinds: profiles are in the match set")
         assertNull(weight(listOf(0, 1), "jose"), "a profile beside the notes keeps the shipped weight")
         assertNull(weight(listOf(0), "primal"))

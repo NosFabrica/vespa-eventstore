@@ -398,6 +398,7 @@ place column. URLs listed below fill the website column a profile's website does
 | **30392 / 30393 / 30394 / 30395** | trusted list of pubkeys / events / addressables / external ids | title |
 | **30296 / 30297** | interactive story prologue / scene | title, summary + option labels, content |
 | **1301 / 33401** | workout record / exercise template | title, content |
+| **33401** | Catallax task proposal (shares the kind with the exercise template; `EventFactory` splits them by tags) | title, description + requirements |
 | **33402** | workout template | title, content |
 | **30301 / 30302** ‡ | Kanban board / card | title, description |
 | **30301** ‡ | reproducible-build verification (WalletScrutiny) | description, the report |

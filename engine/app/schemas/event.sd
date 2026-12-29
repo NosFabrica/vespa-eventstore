@@ -1254,7 +1254,8 @@ schema event {
             # WEIGHT rather than about a fixture that could never cross.
             #
             # ONE QUERY SHAPE IS SENT PAST IT, on purpose (2026-10-23): the
-            # store asks for 30 on a search whose kinds are exactly [1]
+            # store asks for 30 on a search for notes (kind 1, alone or
+            # with threads and comments)
             # (EventQuery.recencyWeight; the measurement is at the store's
             # NOTE_RECENCY_WEIGHT). Blind-judged on 20 real note searches,
             # 30 beat 0.1 at every step; the same 30 on profile searches

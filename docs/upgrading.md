@@ -30,6 +30,13 @@ newer one when the node returns: 599 of 1,998 offered. Now, in a store opened **
 **Without a gate nothing changes**: such a delete is still confirmed, and lost, and so is such a newer version. With one,
 a node that goes in the milliseconds between the check and the put can still let an older version in.
 
+## Searches for notes with threads and comments come back newer (2026-12)
+
+A search over kinds 1, 11 and 1111 together (or 1 with either) now favours recent posts as strongly
+as a search over kind 1 alone has since October: on 20 real searches the median top-10 age went from
+918 days to 54. Nothing to do: the store sends the weight with the query. `sort:recent`, trust sorts and
+searches that include any other kind are unchanged.
+
 ## A new store is address-keyed, and an existing one can be moved (2026-12)
 
 A replaceable or addressable event is stored under its NIP-01 address instead of its event id, so a new
