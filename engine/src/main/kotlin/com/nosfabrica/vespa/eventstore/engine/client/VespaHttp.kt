@@ -424,9 +424,17 @@ internal class VespaHttp(
     ) {
         fun statusCode() = code
 
-        fun isEmpty(): Boolean = payload.size == 0L
+        fun isEmpty(): Boolean = size == 0L
 
-        fun body(): String = text
+        /** The payload's length, before [decode] consumed any of it. */
+        val size: Long = payload.size
+
+        fun body(): String {
+            check(!consumed) { "a large answer is decoded once, off its segments: it has no text left" }
+            return text
+        }
+
+        private var consumed = false
 
         private val text by lazy(LazyThreadSafetyMode.NONE) { payload.clone().readUtf8() }
 
@@ -442,10 +450,16 @@ internal class VespaHttp(
             json: Json,
             deserializer: DeserializationStrategy<T>,
         ): T =
-            if (payload.size <= STRING_DECODE_MAX_BYTES) {
+            if (size <= STRING_DECODE_MAX_BYTES) {
                 json.decodeFromString(deserializer, payload.clone().readUtf8())
             } else {
-                json.decodeFromStream(deserializer, payload.clone().inputStream())
+                // READ, not cloned: segments go back to the pool as the decoder passes them. A clone
+                // kept the whole payload alive beside what was decoded from it: 100 events of 3 MB
+                // held 593 MB, and 302 this way. So a large payload is decoded once, and has no
+                // [body] afterwards, which only a failed response is asked for.
+                check(!consumed) { "a large answer is decoded once, off its segments" }
+                consumed = true
+                json.decodeFromStream(deserializer, payload.inputStream())
             }
 
         /**
@@ -458,7 +472,7 @@ internal class VespaHttp(
          * that was every DM and Concord page: 11-23% fewer reads a second.
          */
         fun decodeSearch(): SearchEnvelope {
-            if (payload.size > STRING_DECODE_MAX_BYTES) return decode(VESPA_JSON, SearchEnvelope.serializer())
+            if (size > STRING_DECODE_MAX_BYTES) return decode(VESPA_JSON, SearchEnvelope.serializer())
             val text = payload.clone().readUtf8()
             return FastSearchDecoder.decode(text) ?: VESPA_JSON.decodeFromString(SearchEnvelope.serializer(), text)
         }

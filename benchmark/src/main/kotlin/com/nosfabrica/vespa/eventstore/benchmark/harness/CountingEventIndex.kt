@@ -98,6 +98,11 @@ class CountingEventIndex(
         onEach: (RawEvent) -> Unit,
     ): Boolean = inner.rawStream(queries, onEach)
 
+    override suspend fun searchIds(query: EventQuery): List<DocRef> {
+        searches.incrementAndGet()
+        return inner.searchIds(query)
+    }
+
     override suspend fun scanAuthors(query: EventQuery): Set<String> = inner.scanAuthors(query)
 
     override suspend fun newestVersions(

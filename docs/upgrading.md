@@ -4,6 +4,31 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## Reads and writes are sized by bytes, not by rows (2026-12)
+
+Nothing to deploy. Vespa has no setting that bounds an answer's bytes, and its query container exits when its heap
+is full, so ordinary requests could kill it. Three did, on a real Vespa, and each is now cut by the client
+(`LargeAnswersIT`):
+
+- **Reads of large documents.** Eight readers of a page of 300 follow lists (33 MB each) killed a 512 MB container.
+  An answer is now sized to 16 MB, and one client's document reads to 128 MB together. A larger page is read as ids
+  and then in parts: the same page, for one round trip more. How large the documents of a kind are is learned from
+  the answers, so a process's first read of a set of kinds asks for 25 and goes on from there.
+- **The relays named by relay lists** (`distinctTagValues`). Every tag of every list was grouped to keep the `r`
+  ones: 40 lists of 20,000 tags killed a 512 MB container. Vespa now groups the asked-for letter alone, and past
+  200,000 values the store walks the tags instead, slower and a page at a time.
+- **Batches of large notes.** Ten notes of 9 MB in one batch killed a container with the shipped 1,536 MB. A batch is
+  now cut at 4 MB as well as at `VESPA_FEED_BATCH`, with 16 MB in flight for each client. One 9 MB note still needs
+  more than a 512 MB container has.
+
+Also read without what was thrown away: a NIP-77 snapshot or an overlapping COUNT of a word search reads ids, never
+documents; a deletion reads only the targets its author owns; readers waiting for the provider lists after a 10040
+write share one read of them; and the topical-intent cache keeps a digest of a search, not its text.
+
+- **More, smaller queries** on the pulse where documents are large; `search.split` counts the reads that were split.
+- **What this does not bound**: a single huge event, read, stored or hidden among small ones. The relay's
+  `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do. The bytes in flight are counted per client, not across processes.
+
 ## No trust read loads an event's body: REDEPLOY first (2026-12)
 
 The pass over the stored provider lists (kind 10040), which every process repeats on its refresh
@@ -26,8 +51,7 @@ them; 150 broke a 512 MB container. Ordinary ones have next to no body, so an or
   card is ~520 bytes, and one node's share of 36,870 is a block of under 3 MB on 7 nodes (Vespa
   8.763.13); the dump's was 70 MB, and names `content`, which an empty body never does. Which cards
   those were is not known: ~52,600 read from the live relay on 2026-12-29 were all under 1.8 KB.
-- **What this does not bound**: large TAGS, and reads that serve events. The relay's
-  `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do.
+- **What this does not bound**: large TAGS, and reads that serve events (the entry above).
 
 ## Address-keyed supersession is batched (2026-12)
 

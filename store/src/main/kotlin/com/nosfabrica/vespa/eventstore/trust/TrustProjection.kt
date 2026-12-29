@@ -116,6 +116,8 @@ class TrustProjection(
     // to recency and the relevance merge would never run against Vespa.
     override suspend fun searchRanked(query: EventQuery): List<Ranked<EventDoc>> = inner.searchRanked(query)
 
+    override suspend fun searchIds(query: EventQuery): List<DocRef> = inner.searchIds(query)
+
     override suspend fun rawSearchRanked(query: EventQuery): List<Ranked<RawEvent>> = inner.rawSearchRanked(query)
 
     override suspend fun visitHeaders(

@@ -207,4 +207,44 @@ class ProviderMapTest {
             assertEquals(service, map.livePeek()?.lensOf(observer)?.rank, "and the live read must agree with them")
         }
     }
+
+    /** A 10040 write empties the cache, and every waiting reader read every list: as many copies of the answer in the query container. */
+    @Test
+    fun `readers of a cold cache share one build, and none is given one older than a write`() {
+        val index = CountingLists()
+        runBlocking { index.put(list(observer, "30382:rank" to service)) }
+        val map = ProviderMap(index) { 1_700_000_000L }
+        runBlocking {
+            index.gate = CompletableDeferred()
+            val waiting = (1..50).map { n -> async(Dispatchers.Default) { if (n % 2 == 0) map.get() else map.servingTrust() } }
+            delay(200)
+            assertEquals(1, index.queries.get(), "fifty readers, one read")
+            // A list stored while that build is under way: a reader asking after it must see it.
+            map.invalidate()
+            val after = async(Dispatchers.Default) { map.get() }
+            delay(200)
+            assertEquals(2, index.queries.get(), "its own build, not the one begun before the write")
+            index.gate?.complete(Unit)
+            assertTrue((waiting.awaitAll() + after.await()).all { it.lensOf(observer).rank == service })
+        }
+    }
+
+    @Test
+    fun `readers waiting on a build that was cancelled build one themselves`() {
+        val index = CountingLists()
+        runBlocking { index.put(list(observer, "30382:rank" to service)) }
+        val map = ProviderMap(index) { 1_700_000_000L }
+        runBlocking {
+            index.gate = CompletableDeferred()
+            val builder = async(Dispatchers.Default) { map.get() }
+            delay(100)
+            val waiting = (1..10).map { async(Dispatchers.Default) { map.get() } }
+            delay(100)
+            builder.cancel()
+            delay(100)
+            index.gate?.complete(Unit)
+            assertTrue(waiting.awaitAll().all { it.lensOf(observer).rank == service })
+            assertEquals(2, index.queries.get(), "one more, shared")
+        }
+    }
 }

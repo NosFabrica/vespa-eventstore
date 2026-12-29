@@ -138,4 +138,19 @@ class QueryIntentTest {
             val q = search("coffee")
             assertEquals(q, QueryIntent(Probed(fail = true)).apply(listOf(q)).single())
         }
+
+    /** The cache kept the text itself, as long as a client's message may be, 10,000 times. */
+    @Test
+    fun `an answer is kept under a key no longer than any other`() =
+        runBlocking {
+            val long = "a very long search ".repeat(20_000)
+            assertEquals(QueryIntent.keyOf(lens, "x").length, QueryIntent.keyOf(lens, long).length)
+            val index = Probed()
+            val intent = QueryIntent(index)
+            intent.topicalOf(search(long))
+            intent.topicalOf(search(long.uppercase()))
+            assertEquals(1, index.probes.size, "found again, in any case")
+            intent.topicalOf(search(long + "x"))
+            assertEquals(2, index.probes.size)
+        }
 }

@@ -67,7 +67,7 @@ internal class VersionReads(
             val held = census[author] ?: continue
             if (held.versions == 1) out += stub(kind, author).versionStub(held.newest) else unsure += author
         }
-        if (unsure.isNotEmpty()) out += gated(gate) { index.search(EventQuery(kinds = listOf(kind), authors = unsure)) }
+        if (unsure.isNotEmpty()) out += gated(gate) { index.search(EventQuery(kinds = listOf(kind), authors = unsure, headersOnly = true)) }
         return out
     }
 
