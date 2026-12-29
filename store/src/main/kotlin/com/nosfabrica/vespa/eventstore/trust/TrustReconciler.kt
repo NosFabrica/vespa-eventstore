@@ -320,12 +320,13 @@ class TrustReconciler internal constructor(
                             limit = RECONCILE_SAMPLES,
                             notExpiredAt = cutoff,
                             sampled = true,
+                            headersOnly = true,
                         ),
                     )
                 val sample =
                     older.ifEmpty {
                         index.search(
-                            EventQuery(kinds = listOf(UserAssertionEvent.KIND), authors = listOf(service), limit = RECONCILE_SAMPLES, notExpiredAt = cutoff, sampled = true),
+                            EventQuery(kinds = listOf(UserAssertionEvent.KIND), authors = listOf(service), limit = RECONCILE_SAMPLES, notExpiredAt = cutoff, sampled = true, headersOnly = true),
                         )
                     }
                 if (sample.isEmpty()) {
@@ -471,6 +472,7 @@ class TrustReconciler internal constructor(
                     // A sweep wants ANY page: explicit ranking opts out of the
                     // recency planner's count probes, compiling to identical YQL.
                     ranking = EventYql.RANK_UNRANKED,
+                    headersOnly = true,
                 )
             var stillOrphan = true
             var rounds = 0

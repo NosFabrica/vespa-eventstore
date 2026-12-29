@@ -367,6 +367,16 @@ data class EventQuery(
      * running partial stays visible. [complete] outranks it.
      */
     val acceptsPartial: Boolean = false,
+    /**
+     * [com.nosfabrica.vespa.eventstore.engine.EventIndex.search] answers these documents WITHOUT
+     * their body and signature (both empty), and the engine never loads either: for a read that
+     * derives from tags, over events anyone may publish. The relay admits a body of megabytes, so
+     * 150 provider lists carrying 3 MB each, read whole by every pass over them, killed a 512 MB
+     * query container ([com.nosfabrica.vespa.eventstore.engine.EventIndex.visitHeaders] is the
+     * same bound for a match set too large for one answer). Still one answer, as consistent and
+     * as strict as the read without it.
+     */
+    val headersOnly: Boolean = false,
 ) {
     /**
      * [idPrefix] as every compiler of this query emits it — lowercased, since
@@ -389,6 +399,8 @@ data class VespaQuery(
     val sampled: Boolean = false,
     /** [EventQuery.acceptsPartial], carried to the response check: serve what a cluster missing documents could still search. */
     val acceptsPartial: Boolean = false,
+    /** [EventQuery.headersOnly], carried to the request: documents come off the body-less summary where the schema has it. */
+    val headersOnly: Boolean = false,
     /**
      * WHICH CLAUSE KINDS this query carried — never their values. The
      * discriminator [DegradedReads] and the cost ledger key a tally by, and the

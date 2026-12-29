@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore.trust
 
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.client.PartialAnswer
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -135,6 +136,32 @@ class ProviderMapTest {
             return if (servesNothing) emptyList() else inner.search(query)
         }
     }
+
+    /**
+     * NO PASS READS A LIST'S BODY, the strict one or the one a degraded engine is asked for: 150
+     * lists of 3 MB, which anyone may publish, killed a 512 MB query container, and every process
+     * reads them all again each tick (LargeBodyTrustReadsIT).
+     */
+    @Test
+    fun `a pass reads the lists without their bodies`() =
+        runBlocking {
+            val inner = InMemoryEventIndex().also { it.put(list(observer, "30382:rank" to service)) }
+            val asked = mutableListOf<EventQuery>()
+            var degraded = false
+            val index =
+                object : EventIndex by inner {
+                    override suspend fun search(query: EventQuery): List<EventDoc> {
+                        asked += query
+                        if (degraded && !query.acceptsPartial) throw PartialAnswer(PartialAnswer.LENS, "a node is down")
+                        return inner.search(query)
+                    }
+                }
+            assertEquals(service, ProviderMap(index) { 1_700_000_000L }.get().lensOf(observer).rank)
+            degraded = true
+            assertEquals(service, ProviderMap(index) { 1_700_000_000L }.servingTrust().lensOf(observer).rank)
+            assertEquals(3, asked.size)
+            assertTrue(asked.all { it.headersOnly }, "$asked")
+        }
 
     @Test
     fun `the live read keeps an empty pass, which the cache never does`() {

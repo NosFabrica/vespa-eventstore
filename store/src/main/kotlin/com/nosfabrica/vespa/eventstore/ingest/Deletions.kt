@@ -138,7 +138,8 @@ internal class Deletions(
         // read. A deleted kind 3 is 50-500 KB of tags, read here under the
         // writer lock to be thrown away. A victim whose removal a decorator
         // reacts to by reading the document (a 30382 card, a 10040: the trust
-        // projection's) is read again whole, one get each.
+        // projection's) is read again with its tags, in one query for them all,
+        // and never its body, which its author chose the size of.
         val byId =
             index
                 .stubs(ev.deleteEventIds())
@@ -148,7 +149,12 @@ internal class Deletions(
                 .let { stubs ->
                     val (whole, stubbed) = stubs.partition { it.kind in BulkRecordInsert.WHOLE_DOC_KINDS }
                     // A card removed between the two reads is simply not removed here.
-                    stubbed + whole.mapBounded(TARGET_GET_FANOUT) { index.get(it.id) }.filterNotNull()
+                    stubbed +
+                        whole
+                            .chunked(BulkRecordInsert.CHECK_CHUNK)
+                            .mapBounded(TARGET_GET_FANOUT) { chunk ->
+                                index.search(EventQuery(ids = chunk.map { it.id }, kinds = BulkRecordInsert.WHOLE_DOC_KINDS.toList(), headersOnly = true))
+                            }.flatten()
                 }
         if (byId.isNotEmpty()) index.removeDocs(byId)
         // A-tag targets: the queries are independent, so they run
@@ -180,7 +186,7 @@ internal class Deletions(
                     // replaced versions the same way. A deleted kind 3 is 50-500 KB of
                     // tags, read here under the writer lock to be thrown away. Whole only
                     // where a decorator reacts to the removal by reading the document.
-                    (if (address.kind in BulkRecordInsert.WHOLE_DOC_KINDS) index.search(q) else versionReads.walked(q, address.kind, address.pubKeyHex))
+                    (if (address.kind in BulkRecordInsert.WHOLE_DOC_KINDS) index.search(q.copy(headersOnly = true)) else versionReads.walked(q, address.kind, address.pubKeyHex))
                         // Still the exact match: it normalizes missing == empty d.
                         .filter { !address.kind.isAddressable() || it.dTagOrEmpty() == address.dTag }
                 }.flatten()
@@ -281,12 +287,13 @@ internal class Deletions(
      * whether one page is the whole job, so page on q.limit rather than sweepPage.
      * Plain sweeps stamp RANK_UNRANKED to opt out of the recency planner's count
      * probes — a sweep wants ANY page — which compiles to identical YQL.
+     * `headersOnly`: a removal, and the projection's reaction to one, reads no body.
      */
     private fun paged(q: EventQuery): EventQuery =
         if (q.search == null && q.ranking == null) {
-            q.copy(limit = q.limit ?: sweepPage, ranking = EventYql.RANK_UNRANKED)
+            q.copy(limit = q.limit ?: sweepPage, ranking = EventYql.RANK_UNRANKED, headersOnly = true)
         } else {
-            q.copy(limit = q.limit ?: sweepPage)
+            q.copy(limit = q.limit ?: sweepPage, headersOnly = true)
         }
 
     /**

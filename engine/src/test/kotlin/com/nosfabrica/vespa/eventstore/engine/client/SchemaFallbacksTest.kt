@@ -230,4 +230,16 @@ class SchemaFallbacksTest {
         assertTrue(fallbacks.selectAvailable, "tried again once the park ends")
         assertTrue(fallbacks.markSelectRefused(), "a refusal after the park parks it again, and says so")
     }
+
+    /** A mirror started before the relay deployed the schema reads without bodies again once the park ends, not at its next restart. */
+    @Test
+    fun `a missing header summary is tried again when its park ends`() {
+        var now = 1_000L
+        val fallbacks = SchemaFallbacks(clock = { now })
+        assertTrue(fallbacks.headerSummaryAvailable)
+        fallbacks.markHeaderSummaryMissing()
+        assertFalse(fallbacks.headerSummaryAvailable)
+        now += SchemaFallbacks.SELECT_RETRY_AFTER_MS
+        assertTrue(fallbacks.headerSummaryAvailable)
+    }
 }

@@ -256,7 +256,7 @@ internal class ProviderMap(
             build()
         } catch (refused: PartialAnswer) {
             val issuedAt = nowSecs()
-            val docs = inner.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), notExpiredAt = issuedAt, acceptsPartial = true))
+            val docs = inner.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), notExpiredAt = issuedAt, acceptsPartial = true, headersOnly = true))
             val maps = newestPerObserver(docs).mapNotNull { it.toEvent() as? TrustProviderListEvent }
             Pass(providersIn(maps).copy(partial = true), Delegations.delegationsOf(maps), issuedAt, builds.incrementAndGet()).also { partialPass = it }
         }
@@ -406,7 +406,9 @@ internal class ProviderMap(
         // services the missing lists name, so their cards would not project
         // and their observers would resolve to no lens — the same wrong
         // answer as a short card fetch, one level up.
-        val docs = inner.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), notExpiredAt = issuedAt, complete = true))
+        // `headersOnly`: a list says everything in its tags, and its body is whatever its author
+        // published. Every process repeats this read each tick and after every 10040 write.
+        val docs = inner.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), notExpiredAt = issuedAt, complete = true, headersOnly = true))
         // ONE parse for both projections. Each doc costs a tags parse and an
         // `EventFactory` dispatch, and this rebuilds on every 10040 write, so
         // handing each side the documents to decode itself would double the

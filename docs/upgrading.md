@@ -43,6 +43,26 @@ A caller's own YQL needs changing if it names `id`: `id in (…)`, `id contains 
 `rawScore(id)` match or read nothing on the longs schema. Queries built by the store are rewritten
 for you (`IdWords`).
 
+## No trust read loads an event's body: REDEPLOY first (2026-12)
+
+The pass over the stored provider lists (kind 10040), which every process repeats on its refresh
+tick and after every 10040 write, read them whole. A relay admits bodies of megabytes, so anyone
+publishing a few hundred large lists could have put the query container in the crash loop of #257:
+150 lists of 3 MB killed a 512 MB container, and one batch replacing them failed on it, since their
+old versions were read whole (`LargeBodyTrustReadsIT`). The pass, the walk that projects a newly named service,
+and every read of a card or list about to be replaced or removed now use the `eventheader` summary,
+tags without `content` or `sig`. A kind 5's cards are read in one query for 500 ids, not one get each.
+
+- **Redeploy** if the last deploy predates `eventheader`. Until then these reads load the bodies.
+  A process that found the summary missing now tries it again after five minutes; it used to read
+  whole documents until it restarted, a mirror started before the relay's deploy for one.
+- **Staging's heap was filled by a few huge cards, most likely by their bodies** (#257). An ordinary
+  card is ~520 bytes, and one node's share of 36,870 is a block of under 3 MB on 7 nodes (Vespa
+  8.763.13); the dump's was 70 MB, and names `content`, which an empty body never does. Which cards
+  those were is not known: ~52,600 read from the live relay on 2026-12-29 were all under 1.8 KB.
+- **What this does not bound**: large TAGS, reads that serve events, and the guard reads of a batch
+  (stored kinds 5 and 62). The relay's `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do.
+
 ## The trust derive reads its cards in pages: REDEPLOY to get all of it (2026-12)
 
 The derive behind the trust drain, `rebuildTrust` and `verifyTrust` read every card about 50 subjects
@@ -54,7 +74,8 @@ its ids, then reads its documents by id, and ticks `search.headers.paged`.
 
 - **Redeploy** adds the `eventheader` document summary (no re-feed), which leaves `content` and `sig`
   out of these reads. On a schema without it the first read is refused once (a 400) and full
-  documents are read instead, in the same pages, so the fix does not wait for the deploy.
+  documents are read instead, in the same pages: that bounds ordinary cards, not a few with bodies
+  of megabytes, so do deploy it.
 - **The cost ledger** books these reads as `Visit`, where they were `Search`.
 - A card set that changes while its pages are read is folded again, three times at most, then refused
   as before. Only `verifyTrust`'s lock-free screen can meet it: the drain holds the trust gate.
