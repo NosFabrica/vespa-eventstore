@@ -108,11 +108,48 @@ class IdWordsWireTest {
             val progress = IdWordsProgress()
             assertEquals(0, index.backfillIdWords(progress))
             assertEquals(25, progress.moved.get(), "the others had theirs")
-            assertEquals(40, progress.visited.get())
+            assertEquals(25, progress.visited.get(), "asked for, not walked to")
             assertTrue(mock.withoutIdWords.isEmpty())
             val again = IdWordsProgress()
             assertEquals(0, index.backfillIdWords(again))
             assertEquals(0, again.visited.get(), "nothing missing, nothing walked")
+        }
+
+    /** A walk cannot resume, so one refused write must not send it back to the start. */
+    @Test
+    fun `the backfill asks a refused write again without walking again`() =
+        runBlocking {
+            val page = (0 until 2 * IdWordsBackfill.FEW).map { i -> "%064x".format(i).let { IdWordsBackfill.IdAt(it, it) } }
+            var walks = 0
+            var writes = 0
+            val left = HashSet(page.map { it.id })
+            val backfill =
+                IdWordsBackfill(
+                    pages = {
+                        walks++
+                        for (p in page.chunked(IdWordsBackfill.FEW)) check(it(p))
+                    },
+                    written = { emptySet() },
+                    assign = { d ->
+                        check(++writes != 2) { "refused" }
+                        left -= d.map { it.id }.toSet()
+                    },
+                    missing = { left.size.toLong() },
+                    without = { error("nothing is left to ask for") },
+                )
+            assertEquals(0, backfill.run(IdWordsProgress()))
+            assertEquals(listOf(1, 3), listOf(walks, writes))
+        }
+
+    /** An id that is not hex never gets words, and must not be asked for again and again. */
+    @Test
+    fun `the backfill ends over a document that cannot have words`() =
+        runBlocking {
+            var writes = 0
+            val stuck = listOf(IdWordsBackfill.IdAt("odd", "not hex"), IdWordsBackfill.IdAt("still", "ab".repeat(32)))
+            val backfill = IdWordsBackfill(pages = { error("no walk for two") }, written = { emptySet() }, assign = { writes++ }, missing = { 2 }, without = { stuck })
+            assertEquals(2, backfill.run(IdWordsProgress()))
+            assertEquals(1, writes)
         }
 
     @Test

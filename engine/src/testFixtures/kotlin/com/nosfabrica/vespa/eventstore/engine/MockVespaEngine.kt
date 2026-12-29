@@ -1197,7 +1197,7 @@ class MockVespaEngine(
         return Reply(200, root.toString())
     }
 
-    /** The two reads of the id move (IdWordsBackfill), which name `id_hi` itself; null for any other query. */
+    /** The three reads of the id move (IdWordsBackfill), which name `id_hi` itself; null for any other query. */
     private fun idWordsAnswer(yql: String): Reply? {
         if ("id_key" in yql || "id_hi" !in yql) return null
         if (idForm == IdForm.STRING) return Reply(400, """{"message":"Could not create query from YQL: Field 'id_hi' does not exist."}""")
@@ -1205,6 +1205,20 @@ class MockVespaEngine(
         val children =
             if (yql == "select * from event where ${IdForm.WITHOUT_WORDS} limit 0 | all(output(count()))") {
                 countChildren(docs.count { it.id in withoutIdWords })
+            } else if (yql == "select * from event where ${IdForm.WITHOUT_WORDS}") {
+                JsonArray(
+                    docs.filter { it.id in withoutIdWords }.map { doc ->
+                        buildJsonObject {
+                            put(
+                                "fields",
+                                buildJsonObject {
+                                    put("id", doc.id)
+                                    put("documentid", "id:event:event::${doc.id}")
+                                },
+                            )
+                        }
+                    },
+                )
             } else {
                 val asked = Regex("""^select \* from event where id_hi in \(([-0-9L, ]+)\) and id_3 in \([-0-9L, ]+\)$""").find(yql) ?: error("unmodelled id word query: $yql")
                 val words = asked.groupValues[1].split(", ").mapTo(HashSet()) { it.removeSuffix("L").toLong() }

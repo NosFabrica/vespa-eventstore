@@ -71,6 +71,9 @@ internal class SchemaFallbacks(
          */
         const val ID_WORDS_RETRY_AFTER_MS = 60_000L
 
+        /** How long past that the others wait for the one asking; `SchemaDeployer.ID_WORDS_SETTLE` allows for both. */
+        const val ID_WORDS_PROBE_MS = 5_000L
+
         /** A park slot's value while nothing is parked (an `AtomicLong` has no null). */
         private const val NOT_PARKED = Long.MIN_VALUE
 
@@ -191,7 +194,7 @@ internal class SchemaFallbacks(
      * cannot drop them over documents before a deploy that adds the words (`SchemaDeployer`).
      */
     fun idMatches(): List<IdMatch> =
-        when (if (clock() - idMatchParkedUntil.get() < 0) idMatch else IdMatch.WORDS) {
+        when (if (idMatchParked()) idMatch else IdMatch.WORDS) {
             IdMatch.WORDS -> listOf(IdMatch.WORDS, IdMatch.STRING, IdMatch.WORDS, IdMatch.BUILT)
             IdMatch.STRING -> listOf(IdMatch.STRING, IdMatch.WORDS, IdMatch.STRING, IdMatch.WORDS, IdMatch.BUILT)
             IdMatch.BUILT -> listOf(IdMatch.BUILT)
@@ -201,10 +204,39 @@ internal class SchemaFallbacks(
 
     private val idMatchParkedUntil = AtomicLong(0)
 
-    /** The schema took [match] after refusing what [idMatches] put before it. */
-    fun markIdMatch(match: IdMatch) {
+    /** The [idMatchParkedUntil] whose end one caller has taken on itself to ask past. */
+    private val idMatchProbed = AtomicLong(0)
+
+    /**
+     * Whether to ask by [idMatch] still. When its time is up ONE caller asks by the words again, and
+     * the others stay as they were until it knows, or for [ID_WORDS_PROBE_MS] at most: every id read
+     * in flight used to pay the refusals, some under the writer lock.
+     */
+    private fun idMatchParked(): Boolean {
+        val until = idMatchParkedUntil.get()
+        val past = clock() - until
+        if (past < 0) return true
+        if (until == 0L || past >= ID_WORDS_PROBE_MS) return false
+        val probed = idMatchProbed.get()
+        return probed == until || !idMatchProbed.compareAndSet(probed, until)
+    }
+
+    /** The clock [markIdMatch] counts from, read before the schema is asked. */
+    fun idMatchClock(): Long = clock()
+
+    /**
+     * The schema took [match], the [attempt]-th of [idMatches], asked at [asked]. Parked from when it
+     * was ASKED: a slow query's answer says what the schema took then. What was parked and is taken
+     * again is not parked anew, or it would never be asked past.
+     */
+    fun markIdMatch(
+        match: IdMatch,
+        attempt: Int,
+        asked: Long,
+    ) {
+        if (attempt == 0 && (match != IdMatch.WORDS || idMatch == IdMatch.WORDS)) return
         idMatch = match
-        idMatchParkedUntil.set(clock() + ID_WORDS_RETRY_AFTER_MS)
+        idMatchParkedUntil.set(asked + ID_WORDS_RETRY_AFTER_MS)
     }
 
     fun refusesIdMatch(

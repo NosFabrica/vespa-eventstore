@@ -137,7 +137,7 @@ class IdWordsMigrationIT {
                         val asked = before.take(9).map { it.id }
                         awaiting("the longs schema serves") { runCatching { index.existingIds(asked) == asked.toSet() }.getOrDefault(false) }
                         readsAgree("longs", index, reference)
-                        assertTrue("as strings" in assertFailsWith<IllegalStateException> { deployer.checkShardChange(url, packageIn(IdForm.BOTH)) }.message.orEmpty())
+                        assertTrue("brings the string ids back" in assertFailsWith<IllegalStateException> { deployer.checkShardChange(url, packageIn(IdForm.BOTH)) }.message.orEmpty())
                         assertEquals(IdForm.LONGS, deployer.idFormToKeep(url))
 
                         // The old process answers while it shuts down, and a lone node then says "none, 100% covered" until
@@ -161,6 +161,37 @@ class IdWordsMigrationIT {
                 hammer.join()
                 running.close()
                 assertEquals(emptyList(), wrong.take(5), "a running client never reads a stored event as missing")
+            }
+    }
+
+    /** Few enough documents without words are asked for by what they lack, docids and all, instead of walked to. */
+    @Test
+    fun `the last few documents are moved without a walk`() {
+        assumeTrue(runCatching { DockerClientFactory.instance().isDockerAvailable }.getOrDefault(false), "Docker not available — skipping the id words IT")
+        GenericContainer("vespaengine/vespa:latest")
+            .withExposedPorts(8080, 19071)
+            .waitingFor(Wait.forHttp("/state/v1/health").forPort(19071).forStatusCode(200))
+            .withStartupTimeout(Duration.ofMinutes(5))
+            .use { vespa ->
+                vespa.start()
+                val url = "http://${vespa.host}:${vespa.getMappedPort(8080)}"
+                val deployer = SchemaDeployer("http://${vespa.host}:${vespa.getMappedPort(19071)}")
+                deployer.deployIfAbsent(url, zip = VespaApp.zipBytes(null, idForm = IdForm.STRING))
+                val before = (0 until 60).map(::doc)
+                val during = (60 until 100).map(::doc)
+                VespaEventIndex(url).use { index -> runBlocking { index.putAll(before) } }
+                deployer.deploy(VespaApp.zipBytes(null, idForm = IdForm.BOTH))
+                VespaEventIndex(url).use { index ->
+                    runBlocking {
+                        awaiting("the words are declared") { runCatching { index.missingIdWords() }.getOrNull() == 60L }
+                        index.putAll(during)
+                        val progress = IdWordsProgress()
+                        assertEquals(0, index.backfillIdWords(progress))
+                        assertEquals(60, progress.visited.get(), "the other 40 were not walked past")
+                        val reference = InMemoryEventIndex().also { it.putAll(before + during) }
+                        readsAgree("moved", index, reference)
+                    }
+                }
             }
     }
 

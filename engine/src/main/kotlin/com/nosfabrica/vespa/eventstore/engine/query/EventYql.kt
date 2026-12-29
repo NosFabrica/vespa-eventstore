@@ -671,6 +671,15 @@ object EventYql {
             shape = "idWordsMissing",
         )
 
+    /** The first of [buildWithoutIdWords]'s documents, with their docids: only Vespa's own `default` class carries those. */
+    fun buildIdsWithoutWords(): VespaQuery =
+        VespaQuery(
+            yql = "select * from event where ${IdForm.WITHOUT_WORDS}",
+            params = mapOf("presentation.summary" to "default", MATCH_THREADS to SINGLE_MATCH_THREAD, LANGUAGE to TEXT_FREE_LANGUAGE),
+            ranking = RANK_UNRANKED,
+            shape = "idWordsMissing",
+        )
+
     /** Which of [ids] are stored WITH their words, on a schema carrying both forms: matched by the words, answered as `id`. Null when none is hex. */
     fun buildWithIdWords(ids: List<String>): VespaQuery? {
         val hexes = ids.filter(Hex::isHexKey)

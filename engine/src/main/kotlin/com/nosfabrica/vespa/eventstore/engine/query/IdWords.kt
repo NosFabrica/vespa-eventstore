@@ -157,7 +157,8 @@ object IdWords {
     /** The ids each id clause of [vq] names: a hit has to be in every one of them. Empty when none names more than one id, which its words match exactly. */
     fun asked(vq: VespaQuery): List<Set<String>> {
         val lists = ArrayList<Set<String>>()
-        rewrite(vq.yql, By.WORDS) { ids -> if (ids.size > 1) lists += ids.toHashSet() }
+        if (IN !in vq.yql && DOT !in vq.yql) return lists
+        rewrite(vq.yql, By.NONE) { ids -> if (ids.size > 1) lists += ids.toHashSet() }
         return lists
     }
 
@@ -171,7 +172,17 @@ object IdWords {
     private const val DOT = "dotProduct(id, {\""
     private const val PREFIX = "id contains ({prefix:true}\""
 
-    private enum class By { WORDS, PAIRS, STRING }
+    private enum class By {
+        WORDS,
+        PAIRS,
+        STRING,
+
+        /** Only read what the clauses name: nothing is written. */
+        NONE,
+    }
+
+    /** Whether [vq] may name an id: false is certain, and costs a look over the text. */
+    fun mayName(vq: VespaQuery): Boolean = IN in vq.yql || DOT in vq.yql || PREFIX in vq.yql || EventYql.VERSION_PIPELINES.any { vq.yql.endsWith(it) }
 
     private fun rewrite(
         yql: String,
@@ -200,6 +211,7 @@ object IdWords {
         while (at >= 0) {
             val end =
                 clause(text, at, by == By.PAIRS, onClause) { clause, end ->
+                    if (by == By.NONE) return@clause
                     out.append(text, from, at)
                     // The name is the first `id` of every clause read: `id in`, `dotProduct(id,`, `id contains`.
                     if (words) out.append(clause()) else out.append(text.substring(at, end).replaceFirst("id", STRING_KEY))

@@ -91,6 +91,9 @@ enum class IdForm {
         /** The form [raw] names, whatever its case; null when it names none. */
         fun parse(raw: String): IdForm? = entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
 
+        /** The form [ENV]'s value [raw] asks for, null when unset; refused when it names none, since it decides what a deploy drops. */
+        fun ofEnv(raw: String?): IdForm? = raw?.takeIf { it.isNotBlank() }?.let { requireNotNull(parse(it)) { "$ENV='$it' is not one of string, both, ready, longs" } }
+
         /** The form an `event.sd` is in, by what it declares. */
         fun of(eventSd: String): IdForm {
             val lines =

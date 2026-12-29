@@ -259,10 +259,7 @@ class EngineTuning(
     internal fun accessLogOrEnv(): String? = accessLog ?: System.getenv(VespaApp.ACCESS_LOG_ENV)
 
     /** [idForm], else `VESPA_ID_FORM`; a value naming no form is refused either way, since it decides what a deploy drops. */
-    internal fun idFormOrEnv(): IdForm? =
-        idForm ?: System.getenv(IdForm.ENV)?.takeIf { it.isNotBlank() }?.let { raw ->
-            requireNotNull(IdForm.parse(raw)) { "${IdForm.ENV}='$raw' is not one of string, both, ready, longs" }
-        }
+    internal fun idFormOrEnv(): IdForm? = idForm ?: IdForm.ofEnv(System.getenv(IdForm.ENV))
 
     /**
      * The author bucket map for the deployed package and the client alike: [authorBuckets], else an

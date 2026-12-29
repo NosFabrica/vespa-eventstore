@@ -600,6 +600,8 @@ internal class VespaSummary(
     @SerialName("id_1") val idWord1: Long? = null,
     @SerialName("id_2") val idWord2: Long? = null,
     @SerialName("id_3") val idWord3: Long? = null,
+    /** The docid, which only Vespa's `default` class carries ([EventYql.buildIdsWithoutWords]). */
+    val documentid: String? = null,
     val pubkey: String = "",
     @SerialName("created_at") val createdAt: Long = 0,
     val kind: Int = 0,

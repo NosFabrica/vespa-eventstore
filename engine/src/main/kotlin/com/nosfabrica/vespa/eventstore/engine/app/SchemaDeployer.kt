@@ -60,6 +60,8 @@ class SchemaDeployer(
         zip: ByteArray = VespaApp.zipBytes(),
     ) {
         if (isServing(queryUrl)) return
+        // Not serving is not empty: a container may be down over content nodes that hold documents.
+        checkShardChange(queryUrl, zip)
         deploy(zip)
         awaitServing(queryUrl)
     }
@@ -213,6 +215,9 @@ class SchemaDeployer(
      */
     fun idFormToKeep(queryUrl: String): IdForm? = activeIdForm()?.takeIf { it == IdForm.LONGS || storedDocuments(queryUrl) != 0L }
 
+    /** How far apart [checkIdForm] counts the documents without words: past the time a rejoined node takes to settle. */
+    internal var idWordsRecount: Duration = Duration.ofSeconds(30)
+
     private fun activeIdForm(): IdForm? = runCatching { IdForm.of(get("$root$INSTANCE/content/${VespaApp.EVENT_SCHEMA}").decodeToString()) }.getOrNull()
 
     /**
@@ -228,7 +233,8 @@ class SchemaDeployer(
     ) {
         val wanted = wantedFiles[VespaApp.EVENT_SCHEMA]?.decodeToString()?.let(IdForm::of) ?: return
         val active = activeIdForm()
-        val forward = wanted == IdForm.READY || wanted == IdForm.LONGS
+        // Nothing is forward of the longs: `ready` over them would let `both` follow, which asks by the empty string.
+        val forward = active != IdForm.LONGS && (wanted == IdForm.READY || wanted == IdForm.LONGS)
         when (active) {
             wanted -> return
             null -> if (!forward || activePackage() == ActivePackage.None) return
@@ -241,15 +247,22 @@ class SchemaDeployer(
         if (stored == 0L) return
         val holding = "the deployment holds ${stored ?: "an unknown number of"} documents"
         check(forward) {
-            "refusing to deploy: the serving schema matches event ids by their words and this one as strings, which it cannot do until every " +
+            "refusing to deploy: the serving schema matches event ids by their words and this one brings the string ids back, which are empty until every " +
                 "content node has restarted. Until then an id read answers 'not stored', and $holding"
         }
         check(active != IdForm.STRING) {
             "refusing to deploy: this schema matches event ids by words the stored documents do not have, and $holding. " +
                 "Deploy with ${IdForm.ENV}=both first and let the backfill finish (docs/upgrading.md)"
         }
+
         // An unreadable active schema is asked the same: one without the words refuses the count.
-        val without = count(queryUrl, "select * from event where ${IdForm.WITHOUT_WORDS}", Duration.ofMinutes(2))
+        fun without() = count(queryUrl, "select * from event where ${IdForm.WITHOUT_WORDS}", Duration.ofMinutes(2))
+        var without = without()
+        // Counted twice, apart: a node that has just rejoined can count short at full coverage.
+        if (without == 0L && active != IdForm.READY) {
+            Thread.sleep(idWordsRecount.toMillis())
+            without = without()
+        }
         check(without == 0L) {
             "refusing to deploy: ${without ?: "an unknown number of"} documents have no id words yet, and this schema finds a document by nothing else. " +
                 "Let the backfill finish with ${IdForm.ENV}=both (docs/upgrading.md)"
@@ -268,15 +281,21 @@ class SchemaDeployer(
         queryUrl: String,
         ready: () -> ByteArray,
         settle: Duration = ID_WORDS_SETTLE,
+        convergeTimeout: Duration = Duration.ofMinutes(2),
     ) {
         val active = activeIdForm()
         if ((active != IdForm.BOTH && active != IdForm.READY) || storedDocuments(queryUrl) == 0L) return
-        if (active == IdForm.BOTH) {
-            val zip = ready()
-            checkShardChange(queryUrl, zip)
-            // A service still on the old schema has its clients asking by string for longer than the wait.
-            check(awaitConverged(generationOf(deploy(zip)))) { "the services did not all take the ${IdForm.ENV}=ready schema, which the longs one waits for" }
-        }
+        val generation =
+            if (active == IdForm.BOTH) {
+                val zip = ready()
+                checkShardChange(queryUrl, zip)
+                generationOf(deploy(zip))
+            } else {
+                null
+            }
+        // A service still on the old schema has its clients asking by string for longer than the wait.
+        // Asked whoever deployed it: a boot that gave up here is retried over a schema already active.
+        check(awaitConverged(generation, convergeTimeout)) { "the services did not all take the ${IdForm.ENV}=ready schema, which the longs one waits for" }
         Thread.sleep(settle.toMillis())
     }
 

@@ -3987,12 +3987,19 @@ class VespaEventIndex(
                     .mapNotNullTo(HashSet()) { it.fields?.id }
             },
             assign = { docs ->
+                // The words take memory: held while the engine is short of it, as every other write is.
+                gate?.awaitWrites(heavy = true)
                 feed
                     .sendAll(docs) { d ->
                         feed.client.update(DocumentId.of(d.docId), """{"fields":{"id":{"assign":"${d.id}"}}}""", feedParams().testAndSetCondition("event.id == \"${d.id}\""))
                     }.forEach { op -> val _ = op.await() }
             },
             missing = ::missingIdWords,
+            without = {
+                searchRoot(EventYql.buildIdsWithoutWords(), hits = IdWordsBackfill.FEW)
+                    .children
+                    .mapNotNull { hit -> hit.fields?.let { f -> f.documentid?.let { IdWordsBackfill.IdAt(it, f.id) } } }
+            },
         ).run(progress)
 
     /**
@@ -4139,17 +4146,18 @@ class VespaEventIndex(
     ): VespaHttp.HttpResp {
         val built = asked.withDeadline(currentCoroutineContext()[EngineDeadline])
         // Ids are matched by their words (IdWords); a schema matching them as strings refuses that by name.
-        val words = (if (exactIds) IdWords.onWordPairs(built) else IdWords.onWords(built)) ?: return queryBodyOnClass(built, hits)
+        if (!IdWords.mayName(built)) return queryBodyOnClass(built, hits)
         val ways = fallbacks.idMatches()
         ways.forEachIndexed { i, way ->
             val vq =
                 when (way) {
-                    SchemaFallbacks.IdMatch.WORDS -> words
-                    SchemaFallbacks.IdMatch.STRING -> IdWords.onString(built) ?: built
+                    SchemaFallbacks.IdMatch.WORDS -> if (exactIds) IdWords.onWordPairs(built) else IdWords.onWords(built)
+                    SchemaFallbacks.IdMatch.STRING -> IdWords.onString(built)
                     SchemaFallbacks.IdMatch.BUILT -> built
-                }
+                } ?: return queryBodyOnClass(built, hits)
+            val askedAt = fallbacks.idMatchClock()
             try {
-                return queryBodyOnClass(vq, hits).also { if (i > 0) fallbacks.markIdMatch(way) }
+                return queryBodyOnClass(vq, hits).also { fallbacks.markIdMatch(way, i, askedAt) }
             } catch (e: IllegalArgumentException) {
                 if (!fallbacks.refusesIdMatch(e, way)) throw e
                 IngestStats.timed(ID_WORDS_REFUSED_STAGE) { }

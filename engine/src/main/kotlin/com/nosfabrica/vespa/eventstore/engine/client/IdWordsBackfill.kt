@@ -22,6 +22,8 @@ package com.nosfabrica.vespa.eventstore.engine.client
 
 import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import com.vitorpamplona.quartz.utils.Hex
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -46,6 +48,8 @@ internal class IdWordsBackfill(
     private val assign: suspend (List<IdAt>) -> Unit,
     /** How many documents have no words. */
     private val missing: suspend () -> Long,
+    /** Up to [FEW] of those documents. */
+    private val without: suspend () -> List<IdAt>,
 ) {
     /** The document at [docId] holds the event [id]. */
     class IdAt(
@@ -58,18 +62,58 @@ internal class IdWordsBackfill(
         val before = missing()
         progress.left.set(before)
         if (before == 0L) return 0
+        if (before > FEW) walk(progress)
+        // By document, not by id: an event two clusters hold for a moment has one copy with its words.
+        if (missing() in 1..FEW) sweep(progress)
+        return missing().also(progress.left::set)
+    }
+
+    /** The last few, asked for by what they lack: a walk of the whole store to find them would take hours. */
+    private suspend fun sweep(progress: IdWordsProgress) {
+        val asked = HashSet<String>()
+        while (true) {
+            // An id that is not hex never gets words: once nothing new comes back, that is all there is.
+            val docs = without().filter { Hex.isHexKey(it.id) && asked.add(it.docId) }
+            if (docs.isEmpty()) return
+            assignRetrying(docs)
+            progress.visited.addAndGet(docs.size.toLong())
+            progress.moved.addAndGet(docs.size.toLong())
+        }
+    }
+
+    private suspend fun walk(progress: IdWordsProgress) {
         pages { page ->
             IngestStats.timed("idwords.page") {
                 val known = page.filter { Hex.isHexKey(it.id) }
                 val have = if (known.isEmpty()) emptySet() else written(known.map { it.id })
                 val rest = known.filterNot { it.id in have }
-                if (rest.isNotEmpty()) assign(rest)
+                if (rest.isNotEmpty()) assignRetrying(rest)
                 progress.visited.addAndGet(page.size.toLong())
                 progress.moved.addAndGet(rest.size.toLong())
             }
             true
         }
-        return missing().also(progress.left::set)
+    }
+
+    /** One refused write must not cost the walk, which cannot resume and starts over: hours, on a large store. */
+    private suspend fun assignRetrying(docs: List<IdAt>) {
+        for (pause in RETRY_PAUSES_MILLIS) {
+            try {
+                return assign(docs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                IngestStats.timed("idwords.retry.wait") { delay(pause) }
+            }
+        }
+        assign(docs)
+    }
+
+    companion object {
+        /** How many documents without words are asked for directly instead of walked to: one answer's worth. */
+        const val FEW = 500
+
+        private val RETRY_PAUSES_MILLIS = longArrayOf(1_000, 5_000, 30_000)
     }
 }
 

@@ -93,9 +93,11 @@ object VespaApp {
 
     /**
      * The zipped application package bytes, ready to POST to a Vespa config
-     * server. Honors [ACCESS_LOG_ENV]; unset ships it with the access log off.
+     * server. Honors [ACCESS_LOG_ENV]; unset ships it with the access log off. Honors [IdForm.ENV]
+     * too, and UNSET IS [IdForm.LONGS], which must not reach a Vespa holding documents that have not
+     * been moved to it (docs/upgrading.md): a caller that posts these bytes itself has no guard.
      */
-    fun zipBytes(): ByteArray = zipBytes(System.getenv(ACCESS_LOG_ENV))
+    fun zipBytes(): ByteArray = zipBytes(System.getenv(ACCESS_LOG_ENV), idForm = IdForm.ofEnv(System.getenv(IdForm.ENV)) ?: IdForm.LONGS)
 
     /**
      * An author-shard count parsed STRICTLY: unset or blank is one shard, the package as built,

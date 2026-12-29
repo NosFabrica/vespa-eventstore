@@ -681,7 +681,9 @@ class VespaEventStore internal constructor(
             progress: IdWordsProgress,
         ): Job =
             CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+                var wait = ID_WORDS_RETRY_MILLIS
                 while (true) {
+                    val moved = progress.moved.get()
                     try {
                         val left = withActivity(Activity.Reconcile) { index.backfillIdWords(progress) }
                         BackgroundFailures.succeeded(BackgroundFailures.ID_WORDS)
@@ -691,7 +693,9 @@ class VespaEventStore internal constructor(
                     } catch (t: Throwable) {
                         BackgroundFailures.record(BackgroundFailures.ID_WORDS, t)
                     }
-                    delay(ID_WORDS_RETRY_MILLIS)
+                    // A walk that wrote nothing is not worth another so soon: what it left (an id that is not hex) it will leave again.
+                    wait = if (progress.moved.get() > moved) ID_WORDS_RETRY_MILLIS else minOf(wait * 2, ID_WORDS_RETRY_MAX_MILLIS)
+                    delay(wait)
                 }
             }
 
@@ -760,6 +764,7 @@ class VespaEventStore internal constructor(
 
         /** Between walks of [moveIdWords]: a second walk is the whole corpus again, for the few documents the first one missed. */
         private const val ID_WORDS_RETRY_MILLIS = 60_000L
+        private const val ID_WORDS_RETRY_MAX_MILLIS = 3_600_000L
 
         /**
          * The config server for the Vespa whose query endpoint is [queryUrl]:

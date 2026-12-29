@@ -59,6 +59,12 @@ class SchemaDeployerTest {
     /** Documents without their id words, as the fake container counts them; null is the 400 of a schema that derives none. */
     @Volatile private var withoutWords: Long? = 0
 
+    /** What that count answers the first time only, when set: a node that has just rejoined counts short. */
+    @Volatile private var firstWithoutWords: Long? = null
+
+    /** The services never take what is deployed. */
+    @Volatile private var servicesStuck = false
+
     /** The content nodes not answering: the container still answers the count, 200 with no coverage. */
     @Volatile private var contentNodesDown = false
 
@@ -87,12 +93,12 @@ class SchemaDeployerTest {
 
                         path.endsWith("/serviceconverge") -> {
                             // The services catch up a poll or two after the activation, as Vespa's do.
-                            if (current < wanted && polls.incrementAndGet() % 2 == 0) current += 1
+                            if (!servicesStuck && current < wanted && polls.incrementAndGet() % 2 == 0) current += 1
                             200 to """{"currentGeneration":$current,"wantedGeneration":$wanted,"converged":${current == wanted}}""".toByteArray()
                         }
 
                         path == "/search/" && "id_hi" in ex.requestURI.query -> {
-                            withoutWords?.let {
+                            (firstWithoutWords ?: withoutWords).also { firstWithoutWords = null }?.let {
                                 200 to """{"root":{"fields":{"totalCount":$it},"coverage":{"coverage":100,"documents":9,"full":true,"nodes":1,"results":1,"resultsFull":1}}}""".toByteArray()
                             } ?: (400 to """{"root":{"errors":[{"message":"Field 'id_hi' does not exist."}]}}""".toByteArray())
                         }
@@ -140,7 +146,7 @@ class SchemaDeployerTest {
 
     private val base: String by lazy { "http://127.0.0.1:${server.address.port}" }
 
-    private val deployer = SchemaDeployer(base)
+    private val deployer = SchemaDeployer(base).apply { idWordsRecount = Duration.ofMillis(20) }
 
     @AfterTest
     fun stop() = server.stop(0)
@@ -276,7 +282,38 @@ class SchemaDeployerTest {
         active = SchemaDeployer.files(readyPkg)
         deployer.checkShardChange(base, pkg)
         deployer.checkShardChange(base, bothPkg)
-        assertTrue("as strings" in refusal(stringPkg), "back through both, as it came")
+        assertTrue("brings the string ids back" in refusal(stringPkg), "back through both, as it came")
+    }
+
+    /** A count is believed when it says so twice: the first may come from a node still settling. */
+    @Test
+    fun aFirstCountOfNoneMissingIsNotEnough() {
+        storedTotal = 1_000
+        active = SchemaDeployer.files(bothPkg)
+        firstWithoutWords = 0
+        withoutWords = 7
+        assertTrue("7 documents have no id words" in refusal(readyPkg))
+    }
+
+    /** A boot that gave up on services still on the old schema is retried over `ready` already active: it must wait for them all the same. */
+    @Test
+    fun theLongsSchemaWaitsForTheServicesOnEveryTry() {
+        storedTotal = 1_000
+        active = SchemaDeployer.files(bothPkg)
+        servicesStuck = true
+        repeat(2) {
+            kotlin.test.assertFailsWith<IllegalStateException>("try ${it + 1}") { deployer.readyIdWords(base, { readyPkg }, Duration.ofMillis(10), convergeTimeout = Duration.ofMillis(50)) }
+            assertEquals(1, deploys.get())
+        }
+    }
+
+    /** Nothing serving is not nothing stored: a container can be down over content nodes full of documents. */
+    @Test
+    fun aDeployOverASilentContainerIsGuardedToo() {
+        storedTotal = null
+        active = SchemaDeployer.files(stringPkg)
+        kotlin.test.assertFailsWith<IllegalStateException> { deployer.deployIfAbsent("$base/down", pkg) }
+        assertEquals(0, deploys.get())
     }
 
     @Test
@@ -301,13 +338,14 @@ class SchemaDeployerTest {
         assertTrue(System.nanoTime() - at >= settle.toNanos(), "a restart cannot know how long ready has served, so it waits again")
         assertEquals(1, deploys.get())
         deployer.checkShardChange(base, pkg)
-        assertTrue(SchemaDeployer.ID_WORDS_SETTLE.toMillis() > SchemaFallbacks.ID_WORDS_RETRY_AFTER_MS, "longer than a client remembers")
+        assertTrue(SchemaDeployer.ID_WORDS_SETTLE.toMillis() > SchemaFallbacks.ID_WORDS_RETRY_AFTER_MS + SchemaFallbacks.ID_WORDS_PROBE_MS, "longer than a client remembers")
     }
 
     @Test
     fun theStringIdsDoNotComeBackOverDocuments() {
         storedTotal = 1_000
-        for (older in listOf(stringPkg, bothPkg)) assertTrue("as strings" in refusal(older))
+        // `ready` too: it would let `both` in after it.
+        for (older in listOf(stringPkg, bothPkg, readyPkg)) assertTrue("the serving schema matches event ids by their words" in refusal(older))
         storedTotal = null
         assertTrue("an unknown number of" in refusal(bothPkg))
         storedTotal = 0
