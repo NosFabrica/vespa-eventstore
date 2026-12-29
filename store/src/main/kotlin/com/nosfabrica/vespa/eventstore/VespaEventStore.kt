@@ -136,7 +136,8 @@ class VespaEventStore internal constructor(
      * stop deciding from them: this stores a marker their gates read, and returns once they have all had
      * [EngineGate.COMPACTION_NOTICE_MILLIS] to. From then on strict reads, walks, inserts and removes are held
      * ([EngineGate.Reason.COMPACTING]), and client reads are served marked partial. A process opened without a gate
-     * is NOT held; stop it first. The hold survives a restart of any process: only [releaseAfterCompaction] ends it.
+     * is NOT held; stop it first. The hold survives a restart of any process: only [releaseAfterCompaction] ends it,
+     * a hold whose call failed or was cancelled included.
      *
      * The deploys between the two calls are the operator's; `docs/lid-space.md` has the steps, and what to
      * try before this.
@@ -148,7 +149,8 @@ class VespaEventStore internal constructor(
         delay(EngineGate.COMPACTION_NOTICE_MILLIS)
         val held = gate.state.value.corpus
         check(held?.reason == EngineGate.Reason.COMPACTING) {
-            "the compaction marker was stored, but this store's gate says ${held?.reason ?: "nothing is held"}: do not compact"
+            "the compaction marker was stored, but this store's gate says ${held?.reason ?: "nothing is held"}: do not compact. " +
+                "The marker stays, and holds whoever does see it, until this succeeds or releaseAfterCompaction()"
         }
     }
 

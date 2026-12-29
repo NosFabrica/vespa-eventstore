@@ -493,17 +493,25 @@ class VespaEventIndex(
         gate?.start()
     }
 
-    /** The gate's question, over the serving clusters; asked once, since the gate asks again by itself. */
-    private suspend fun probeEngine(endpoint: Int): SearchRoot {
-        val scoped = authorClusters.clustersFor(authors = null)?.let { scopedYql(EngineGate.PROBE_YQL, it) }
+    /** One of the gate's queries, over the serving clusters: a pending one is being filled, and may not be up. */
+    private suspend fun askOnce(
+        endpoint: Int,
+        yql: String,
+    ): VespaHttp.HttpResp {
+        val scoped = authorClusters.clustersFor(authors = null)?.let { scopedYql(yql, it) }
         val body =
             buildJsonObject {
-                put("yql", scoped?.first ?: EngineGate.PROBE_YQL)
+                put("yql", scoped?.first ?: yql)
                 scoped?.let { put("model.restrict", it.second) }
                 put("hits", 0)
                 put("timeout", EngineGate.PROBE_TIMEOUT)
             }
-        val resp = gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
+        return gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
+    }
+
+    /** The gate's question, over the serving clusters; asked once, since the gate asks again by itself. */
+    private suspend fun probeEngine(endpoint: Int): SearchRoot {
+        val resp = askOnce(endpoint, EngineGate.PROBE_YQL)
         // A 503 or 504 can carry the coverage block too, and that is the answer. Without one it is a container
         // shedding load, which says nothing of the content nodes.
         check(resp.statusCode() < 400 || "\"coverage\"" in resp.body()) { "vespa probe ${resp.statusCode()}: ${resp.body().take(200)}" }
@@ -512,13 +520,7 @@ class VespaEventIndex(
 
     /** Whether the compaction marker is stored; throws when the answer does not say. */
     private suspend fun probeCompaction(endpoint: Int): Boolean {
-        val body =
-            buildJsonObject {
-                put("yql", EngineGate.COMPACTION_YQL)
-                put("hits", 0)
-                put("timeout", EngineGate.PROBE_TIMEOUT)
-            }
-        val resp = gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
+        val resp = askOnce(endpoint, EngineGate.COMPACTION_YQL)
         // A package without this store's `reputation` type refuses the query, and holds no marker.
         if (resp.statusCode() == 400) return false
         check(resp.statusCode() < 400) { "vespa compaction probe ${resp.statusCode()}: ${resp.body().take(200)}" }

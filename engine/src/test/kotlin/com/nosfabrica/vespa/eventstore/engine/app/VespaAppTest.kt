@@ -206,6 +206,10 @@ class VespaAppTest {
         assertTrue(VespaApp.neverCompactsLids("<services>$off$off</services>"))
         assertFalse(VespaApp.neverCompactsLids("<services>$off<content id=\"b\"/></services>"), "Vespa's default compacts")
         assertFalse(VespaApp.neverCompactsLids("<services/>"))
+        val root = off.removePrefix("<content id=\"a\">").removeSuffix("</content>")
+        assertTrue(VespaApp.neverCompactsLids("<services>$root<content id=\"b\"/></services>"), "set for the whole application")
+        val on = off.replace("1.0", "0.05")
+        assertFalse(VespaApp.neverCompactsLids("<services>$root$on</services>"), "a cluster's own setting wins")
     }
 
     /**

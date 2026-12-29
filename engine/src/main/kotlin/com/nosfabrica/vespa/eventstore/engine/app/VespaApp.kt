@@ -456,24 +456,36 @@ object VespaApp {
 
     /**
      * Whether every content cluster of [servicesXml] keeps Vespa from compacting its lid space while documents
-     * remain (`allowedlidbloatfactor` at 1.0). One that leaves the setting out has Vespa's 0.01, which compacts.
+     * remain (`allowedlidbloatfactor` at 1.0), in its own config or in one the whole application inherits. A
+     * cluster with neither has Vespa's 0.01, which compacts.
      */
     internal fun neverCompactsLids(servicesXml: String): Boolean {
-        val contents = parse(servicesXml).getElementsByTagName(CONTENT)
+        val services = parse(servicesXml).documentElement
+        val inherited = lidFactors(services) { it.parentNode === services }
+        val contents = services.getElementsByTagName(CONTENT)
         return contents.length > 0 &&
             (0 until contents.length).all { i ->
-                val factors = (contents.item(i) as Element).getElementsByTagName("allowedlidbloatfactor")
-                factors.length > 0 &&
-                    (0 until factors.length).all {
-                        (
-                            factors
-                                .item(it)
-                                .textContent
-                                .trim()
-                                .toDoubleOrNull() ?: 0.0
-                        ) >= 1.0
-                    }
+                val factors = lidFactors(contents.item(i) as Element) { true }.ifEmpty { inherited }
+                factors.isNotEmpty() && factors.all { it >= 1.0 }
             }
+    }
+
+    /** The bloat factors in the `<config>` elements under [scope] that [where] takes; one that is no number reads as 0. */
+    private fun lidFactors(
+        scope: Element,
+        where: (Element) -> Boolean,
+    ): List<Double> {
+        val configs = scope.getElementsByTagName("config")
+        return (0 until configs.length).map { configs.item(it) as Element }.filter(where).flatMap { config ->
+            val factors = config.getElementsByTagName("allowedlidbloatfactor")
+            (0 until factors.length).map {
+                factors
+                    .item(it)
+                    .textContent
+                    .trim()
+                    .toDoubleOrNull() ?: 0.0
+            }
+        }
     }
 
     private fun parse(servicesXml: String): org.w3c.dom.Document =

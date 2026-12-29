@@ -26,6 +26,7 @@ import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.withActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -311,6 +312,42 @@ class EngineGateTest {
             assertEquals(EngineGate.Reason.UNANSWERED, state.reads?.reason)
             heard(whole())
             assertNull(state.writes)
+        }
+
+    @Test
+    fun `endpoints that hang are asked two at a time, so the hold is not late, and the rest get their turn`() =
+        runBlocking {
+            val asked = ArrayList<Int>()
+            val many =
+                EngineGate(
+                    EngineGateSettings(memoryHold = null),
+                    probe = {
+                        asked += it
+                        if (it < 3) error("504") else whole()
+                    },
+                    usage = { usage },
+                    recovery = RecoverySettle(SETTLE_NANOS) { nanos },
+                    endpoints = 5,
+                )
+            many.ask()
+            assertEquals(listOf(0, 1), asked)
+            many.ask()
+            assertEquals(listOf(0, 1, 2, 3), asked)
+            assertNull(many.state.value.corpus)
+        }
+
+    @Test
+    fun `the marker is asked beside the probe, not after it`() =
+        runBlocking {
+            val markerAsked = CompletableDeferred<Unit>()
+            marker = { markerAsked.complete(Unit) && false }
+            answer = {
+                markerAsked.await()
+                whole()
+            }
+            gate.readUsage()
+            withTimeout(3_000) { gate.ask() }
+            assertNull(state.corpus, "${state.corpus}")
         }
 
     @Test

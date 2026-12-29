@@ -63,13 +63,15 @@ a negentropy walk all act on what a search found.
 1. Every process on this Vespa must run a version with this call and be opened with a `gate`. **Stop any
    that is not: nothing holds it.**
 2. `holdForCompaction()` from one of them. It takes a minute, so that every gate has seen the marker. If it
-   throws, do not go on.
+   throws, do not go on: whoever saw the marker holds until it succeeds or you release.
 3. Deploy your package with `allowedlidbloatfactor` at the bloat worth compacting, 0.05 say. Every node above
    it starts within 10 s; there is no way to pick one node.
 4. Wait for `lidspace.compaction.complete` in each such node's `vespa.log`, or its `lid_limit` to come down to
    `used_lids` + 1 (`content.proton.documentdb.ready.lid_space.*` in the node's own `/state/v1/metrics`,
    renewed once a minute; the query endpoint does not carry it, so the store cannot wait for you).
 5. Deploy it with 1.0 again. This is also how to give up half-way: what has moved stays moved.
+   Documents go on moving after the deploy is activated, until every service runs it: on one node 341 more slots
+   were vacated in the 1.1 s that took, and none in the 24 s after. Step 6 checks that.
 6. `releaseAfterCompaction(configUrl)`. It refuses while the active package could still compact.
 7. On each node: `vespa-proton-cmd --local triggerFlush`. Until a flush the arrays are not shrunk.
 
