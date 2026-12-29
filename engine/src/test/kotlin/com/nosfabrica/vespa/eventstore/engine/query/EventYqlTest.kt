@@ -443,7 +443,7 @@ class EventYqlTest {
                 "buildCount" to EventYql::buildCount,
                 "countProfileOf" to EventYql::countProfileOf,
                 "buildDistinctAuthors" to EventYql::buildDistinctAuthors,
-                "buildDistinctTagValues" to EventYql::buildDistinctTagValues,
+                "buildDistinctTagValues" to { q -> EventYql.buildDistinctTagValues(q, 'r', 10) },
                 "buildLinkPeople" to { q -> EventYql.buildLinkPeople(keys, q) },
                 "buildLinkZaps" to { q -> EventYql.buildLinkZaps(keys, q) },
                 "memberProfileOf" to EventYql::memberProfileOf,

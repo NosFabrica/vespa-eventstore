@@ -165,6 +165,14 @@ interface EventIndex : AutoCloseable {
     }
 
     /**
+     * [search]'s hits as (id, created_at) alone: the same query, gates and limit, for a caller
+     * that keeps nothing else, so an engine need not read a document to answer it. Unlike
+     * [visitIds] it serves a RANKED read as ranked, which is what its search terms and trust gate
+     * need. No order is promised. A decorator MUST delegate to its inner index, or it reads documents.
+     */
+    suspend fun searchIds(query: EventQuery): List<DocRef> = search(query).map { DocRef(it.id, it.createdAt) }
+
+    /**
      * EVERY match of [query] as its header (id, author, time, kind, tags, owner; `content` and
      * `sig` empty: [header]), in pages of a bounded number of documents, in no promised order.
      * The read of a derivation, which needs the whole match set and holds only what it folds.
@@ -204,7 +212,7 @@ interface EventIndex : AutoCloseable {
      * this returns a set and not a predicate: there is nothing to filter on.
      *
      * Null, never a partial answer, where the backing index has no such
-     * aggregate. The caller then walks, and gets the same set more slowly.
+     * aggregate, or the values are too many for one answer. The caller then walks, and gets the same set more slowly.
      *
      * Measured on a 334M-event corpus: every relay url in 3.27M NIP-65 lists
      * in ~1s, against ~157s for the paged walk that reads each list to pull

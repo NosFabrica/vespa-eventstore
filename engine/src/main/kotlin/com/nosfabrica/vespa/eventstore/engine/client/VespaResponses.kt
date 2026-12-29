@@ -676,6 +676,14 @@ internal class VespaSummary(
         return RawEvent(id, pubkey, createdAt, kind, tags, content, sig)
     }
 
+    /** This event as the ranked hit it was read for: with [features], which only the ranking query's own answer carries. */
+    fun rankedAs(features: JsonObject?): VespaSummary =
+        if (features == null) {
+            this
+        } else {
+            VespaSummary(storedId = id, pubkey = pubkey, createdAt = createdAt, kind = kind, tags = tags, tagIndex = tagIndex, content = content, sig = sig, owner = owner, matchfeatures = features)
+        }
+
     /** The near arrays this summary carries, keyed as fed. Only meaningful on document-API reads (see [toDoc]). */
     fun nearArrays(): Map<String, List<String>> =
         buildMap {

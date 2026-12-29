@@ -235,6 +235,8 @@ class MeteredEventIndex(
 
     override suspend fun rawSearch(query: EventQuery): List<RawEvent> = meterQuery(PortCall.Search, query, { inner.rawSearch(query) }, { it.size.toLong() })
 
+    override suspend fun searchIds(query: EventQuery): List<DocRef> = meterQuery(PortCall.Search, query, { inner.searchIds(query) }, { it.size.toLong() })
+
     override suspend fun searchRanked(query: EventQuery): List<Ranked<EventDoc>> = meterQuery(PortCall.Search, query, { inner.searchRanked(query) }, { it.size.toLong() })
 
     override suspend fun rawSearchRanked(query: EventQuery): List<Ranked<RawEvent>> = meterQuery(PortCall.Search, query, { inner.rawSearchRanked(query) }, { it.size.toLong() })

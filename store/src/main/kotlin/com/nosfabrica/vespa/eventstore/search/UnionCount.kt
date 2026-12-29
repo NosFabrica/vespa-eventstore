@@ -97,7 +97,7 @@ private suspend fun servedIds(
             true
         }
     } else {
-        onPage(index.rawSearch(q).map { it.id })
+        onPage(index.searchIds(q).map { it.id })
     }
 }
 

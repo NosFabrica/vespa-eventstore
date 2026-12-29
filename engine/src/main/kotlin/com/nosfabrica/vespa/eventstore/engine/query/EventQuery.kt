@@ -436,9 +436,14 @@ data class VespaQuery(
      * The same query in Vespa's JSON `select` form, when [EventYql] can write it ([SelectForm]):
      * a text-free read, which is nearly every relay REQ. Sent in place of [yql], which the query
      * container parses at a fixed cost per request; [yql] stays the query's description for logs
-     * and the fallback for an engine that refuses `select`. LAST, after [authorFilter].
+     * and the fallback for an engine that refuses `select`. After [authorFilter].
      */
     val select: SelectForm? = null,
+    /**
+     * Which documents this query asks for, as far as their SIZE goes: [EventYql.sizeKeyOf]'s hash
+     * of the kinds it names, 0 for any kind. What the client learns their size under. LAST.
+     */
+    val sizeKey: Int = 0,
 )
 
 /**

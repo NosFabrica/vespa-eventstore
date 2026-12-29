@@ -462,10 +462,46 @@ object EventYql {
      */
     fun idTimeOnly(vq: VespaQuery): VespaQuery =
         vq.copy(
-            yql = vq.yql.replaceFirst("select $SUMMARY_FIELDS from ", "select id, created_at from "),
+            yql = vq.yql.replaceFirst("select $SUMMARY_FIELDS from ", "select id, created_at from ").replaceFirst(SELECT_ID_TIME_TAG, "select id, created_at from "),
             params = vq.params + ("presentation.summary" to SUMMARY_IDTIME),
             select = vq.select?.withFields(ID_TIME_FIELDS),
         )
+
+    /**
+     * Which summary [vq]'s hits come off, where a hit is as large as its publisher made it: whole
+     * documents, headers (their tags), or the walk's `tag_index`. Null for every other query,
+     * whose hits are a few attributes. 1, 2 and 3, so the client can tell their sizes apart.
+     */
+    internal fun largeSummaryOf(vq: VespaQuery): Int? =
+        when (vq.params["presentation.summary"]) {
+            null -> {
+                if (!vq.yql.startsWith(SELECT_EVENT)) {
+                    null
+                } else if (vq.headersOnly) {
+                    2
+                } else {
+                    1
+                }
+            }
+
+            SUMMARY_EVENT -> {
+                1
+            }
+
+            SUMMARY_HEADER -> {
+                2
+            }
+
+            SUMMARY_IDTIME_TAG -> {
+                3
+            }
+
+            else -> {
+                null
+            }
+        }
+
+    private const val SELECT_ID_TIME_TAG = "select id, created_at, tag_index from "
 
     /**
      * The document-summary in event.sd holding an event without its `content` and `sig`
@@ -569,6 +605,7 @@ object EventYql {
             acceptsPartial = q.acceptsPartial,
             shape = clauseShape(q),
             authorFilter = authorFilterOf(q),
+            sizeKey = sizeKeyOf(q),
         )
     }
 
@@ -929,8 +966,17 @@ object EventYql {
             shape = clauseShape(q),
             authorFilter = authorFilterOf(q),
             select = if (selectable(q)) SelectForm(q, SUMMARY_FIELD_LIST, newestFirst, q.limit) else null,
+            sizeKey = sizeKeyOf(q),
         )
     }
+
+    /**
+     * [VespaQuery.sizeKey] for [q]: its kinds, in any order. A filter naming many kinds, or none,
+     * is 0, "any kind": the sets a client may spell are endless, and a mixed one has no size of its own.
+     */
+    fun sizeKeyOf(q: EventQuery): Int = if (q.kinds.isEmpty() || q.kinds.size > MAX_SIZED_KINDS) 0 else q.kinds.toSortedSet().hashCode()
+
+    private const val MAX_SIZED_KINDS = 8
 
     /**
      * An EXACT-count query: same filters, a grouping `count()`, NO `order by` —
@@ -953,22 +999,23 @@ object EventYql {
      * DISTINCT values of a single-letter tag across the match set, aggregated
      * server-side off `tag_index`, each leaf group carrying its doc count.
      *
-     * GROUPS EVERY LETTER, and takes no tag name for that reason: `tag_index`
-     * holds derived `"<letter>:<value>"` pairs and Vespa groups the attribute
-     * whole, so the one-letter narrowing is the CALLER's, done on the prefixed
-     * keys that come back. It used to take a `tagName` it never read, which
-     * read as a server-side constraint that was never there — and a caller
-     * that believed the signature and dropped its own prefix filter would have
-     * served every letter's values. It is a LOSSY projection — single-letter names, first values only, and nothing of
+     * ONE [letter], kept by the engine: `tag_index` holds derived `"<letter>:<value>"` pairs and
+     * a grouping meets every pair of every match, so without the filter a relay list's other tags
+     * were groups too, each one held by the query container. The pattern must match a whole value,
+     * line breaks and all. It is a LOSSY projection — single-letter names, first values only, and nothing of
      * the tag beyond the value — which is exactly why this is only sound for a
      * one-letter tag read at position 1 with no condition on the rest of the
      * tag. [EventIndex.distinctTagIndexValues] owns those preconditions;
      * anything else must take the tags projection instead and read whole tags.
      *
-     * No `max()`, as with [buildDistinctAuthors]: a truncated url set would
-     * silently narrow whatever asked for it.
+     * At most [max] groups, in no useful order: the caller asks for one more than it accepts and
+     * refuses a full answer, since a truncated url set would silently narrow whatever asked for it.
      */
-    fun buildDistinctTagValues(q: EventQuery): VespaQuery? = grouping(q, """all(group(tag_index) each(output(count())))""")
+    fun buildDistinctTagValues(
+        q: EventQuery,
+        letter: Char,
+        max: Int,
+    ): VespaQuery? = grouping(q, """all(group(tag_index) filter(regex("(?s)$letter:.*", tag_index)) max($max) each(output(count())))""")
 
     /**
      * Each of [authors]' newest stored [kind] — `EventIndex.newestVersions` — as

@@ -30,6 +30,7 @@ import okio.Buffer
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /**
@@ -102,7 +103,8 @@ class VespaHttpCompressionTest {
             val resp = VespaHttp.HttpResp(200, Buffer().writeUtf8(text))
             assertTrue((text.length > VespaHttp.STRING_DECODE_MAX_BYTES) == (hits > 3), "the two sizes straddle the threshold")
             assertEquals(json.parseToJsonElement(text), resp.decode(json, JsonElement.serializer()), "$hits hits")
-            assertEquals(text, resp.body(), "the text stays readable after a decode")
+            // A small one keeps its text; a large one is consumed as it is decoded, and says so rather than reading empty.
+            if (hits == 3) assertEquals(text, resp.body()) else assertFailsWith<IllegalStateException> { resp.body() }
         }
     }
 

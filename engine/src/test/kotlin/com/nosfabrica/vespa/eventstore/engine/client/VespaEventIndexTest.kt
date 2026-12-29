@@ -69,7 +69,9 @@ class VespaEventIndexTest {
     // Pinned to the request clock: these tests drive the window mechanics around a clock anchor,
     // with documents dated near 1970, which with the data-end anchor on would move every anchor
     // (and every shape's memory key) to where the seeded data ends. That anchor has tests of its own.
-    private val index = VespaEventIndex(mock.url, dataBounds = false)
+
+    /** Reads of any size without a probe first ([VespaEventIndex]'s `answerProbe`): these tests pin the shape of a read, not how it is sized. */
+    private val index = VespaEventIndex(mock.url, dataBounds = false, answerProbe = VespaEventIndex.HYDRATE_CHUNK)
     private val reference = InMemoryEventIndex()
 
     @AfterTest
@@ -1399,6 +1401,8 @@ class VespaEventIndexTest {
             seedBulk((1..n).map { doc(kind = 1, at = now - it) })
             val q = EventQuery(kinds = listOf(1), limit = n, nowSecs = now)
             VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, recencyMemory = false).use { idFirst ->
+                // The size of these documents is known by now, as it is of any kind a running client reads.
+                idFirst.search(q)
                 mock.holdIdLookupsMs = 500
                 mock.idLookupsInFlightPeak = 0
                 val before = mock.searchRequests.size
@@ -1455,7 +1459,7 @@ class VespaEventIndexTest {
             val q = EventQuery(kinds = listOf(30382), limit = 5)
 
             fun List<Map<String, String>>.tieWindows() = filter { it.getValue("yql").contains("created_at >= $second") && it.getValue("yql").contains("created_at <= $second") }
-            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.MATCH_PHASE, idFirstMaxDirectHits = 0).use { idFirst ->
+            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.MATCH_PHASE, idFirstMaxDirectHits = 0, answerProbe = VespaEventIndex.HYDRATE_CHUNK).use { idFirst ->
                 val before = mock.searchRequests.size
                 val page = idFirst.search(q)
                 val sent = mock.searchRequests.drop(before)
@@ -1465,7 +1469,7 @@ class VespaEventIndexTest {
                 assertEquals("5", sent.single { it.getValue("yql").contains(" where id in (") }["hits"], "five documents read, not three hundred")
                 assertEquals(page.map { it.id }.sorted(), page.map { it.id }, "the lowest ids win the tie (NIP-01 order)")
                 assertEquals(5, page.size)
-                VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.MATCH_PHASE).use { direct ->
+                VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.MATCH_PHASE, answerProbe = VespaEventIndex.HYDRATE_CHUNK).use { direct ->
                     val at = mock.searchRequests.size
                     val same = direct.search(q)
                     val directSent = mock.searchRequests.drop(at)
@@ -1713,7 +1717,7 @@ class VespaEventIndexTest {
             val plain = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 20, nowSecs = 1_700_000_067L)
             var reruns = 0L
             for (strategy in listOf(RecencyStrategy.MATCH_PHASE, RecencyStrategy.SPECULATIVE)) {
-                val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = strategy, idFirstMaxDirectHits = 0)
+                val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = strategy, idFirstMaxDirectHits = 0, answerProbe = VespaEventIndex.HYDRATE_CHUNK)
                 mock.matchPhaseUnderdeliver = 10_000 // a FULL degraded page...
                 mock.matchPhaseNodes = 2 // ...that two nodes prove nothing about
                 mock.belowFloorAuthors = setOf(spam) // and a gate that drops someone
@@ -1792,7 +1796,7 @@ class VespaEventIndexTest {
             val crowded = (1..400).map { doc(kind = 1, pubkey = author, at = 1_700_000_900L) }
             seedBulk((1..10).map { doc(kind = 1, pubkey = author, at = 1_700_002_000L + it) } + crowded + (1..600).map { doc(kind = 1, pubkey = author, at = 1_700_000_200L + it) })
             // The default direct cap, so the read plans a start and learns its cut.
-            val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.MATCH_PHASE)
+            val idFirst = VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.MATCH_PHASE, answerProbe = VespaEventIndex.HYDRATE_CHUNK)
             mock.matchPhaseUnderdeliver = 100_000
             mock.matchPhaseNodes = 2
             mock.matchPhaseMiss = crowded.mapTo(HashSet()) { it.id }
@@ -5101,7 +5105,7 @@ class VespaEventIndexTest {
             val now = System.currentTimeMillis() / 1000
             val author = "e1".repeat(32)
             seed(*(1..300).map { doc(kind = 1, pubkey = author, at = now - it) }.toTypedArray())
-            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, dataBounds = false).use { speculative ->
+            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, dataBounds = false, answerProbe = VespaEventIndex.HYDRATE_CHUNK).use { speculative ->
                 val one = EventQuery(kinds = listOf(1), authors = listOf(author), limit = 1, nowSecs = now)
                 assertEquals(reference.search(one).map { it.id }, speculative.search(one).map { it.id })
                 val hundred = one.copy(limit = 100)
@@ -5352,7 +5356,7 @@ class VespaEventIndexTest {
             val now = System.currentTimeMillis() / 1000
             val end = 5_000_000L
             seed(*(1..200).map { doc(kind = 1, at = end - it) }.toTypedArray())
-            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, dataBounds = false).use { speculative ->
+            VespaEventIndex(mock.url, recencyStrategy = RecencyStrategy.SPECULATIVE, dataBounds = false, answerProbe = VespaEventIndex.HYDRATE_CHUNK).use { speculative ->
                 val past = EventQuery(kinds = listOf(1), until = end - 20 * 86_400L, limit = 10, nowSecs = now)
                 assertEquals(reference.search(past).map { it.id }, speculative.search(past).map { it.id })
                 assertEquals(emptyList(), reference.search(past).map { it.id }, "the scroll is past the data")
@@ -5444,7 +5448,7 @@ class VespaEventIndexTest {
             seedBulk((1..5).map { doc(kind = 14, pubkey = author, at = now - it * 100_000L, content = "dm $it").let { d -> if (it == 2) d.copy(sig = "") else d } })
             val q = EventQuery(kinds = listOf(14), authors = listOf(author), limit = 10, nowSecs = now)
             for (strategy in RecencyStrategy.entries) {
-                VespaEventIndex(mock.url, recencyStrategy = strategy, recencyMemory = false).use { direct ->
+                VespaEventIndex(mock.url, recencyStrategy = strategy, recencyMemory = false, answerProbe = VespaEventIndex.HYDRATE_CHUNK).use { direct ->
                     val before = mock.searchRequests.size
                     val page = direct.search(q)
                     val all = mock.searchRequests.drop(before)

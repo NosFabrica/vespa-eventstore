@@ -578,6 +578,10 @@ class MockVespaEngine(
 
     @Volatile var holdSearches: CountDownLatch? = null
 
+    /** The groups the last tag-value grouping was served: what the query container held to answer it. */
+    @Volatile var tagGroupsServed: Int = 0
+        private set
+
     /**
      * The relevance a hit is served with, and the order hits come back in
      * when set — the descent decides on the K-th hit's score, so a test of it
@@ -1038,7 +1042,10 @@ class MockVespaEngine(
         // The newest-version groupings (EventYql.buildNewestVersions / buildVersionCensus):
         // author -> its newest second -> every id at it, each author with its version count.
         val isNewestVersions = yql.contains("group(pubkey)") && yql.contains("group(created_at) max(1)")
-        val grouped = isCount || isAuthorHistogram || isNewestVersions
+        // The tag-value grouping (EventYql.buildDistinctTagValues): one leaf group per pair, those its
+        // filter() admits, no more than its max(). Without either clause, every pair, as real Vespa.
+        val isTagHistogram = yql.contains("group(tag_index)")
+        val grouped = isCount || isAuthorHistogram || isNewestVersions || isTagHistogram
         val query = MockYql.parse(yql.substringBefore("|").trim(), params).let { if (grouped) it.copy(limit = null) else it }
         val gates = belowFloorAuthors.isNotEmpty() && params["ranking"] in GATING_PROFILES && "ranking.features.query(min_rank)" in params
         // The limit cut must be applied AFTER any tie scrambling: real Vespa's
@@ -1118,6 +1125,33 @@ class MockVespaEngine(
 
                 isAuthorHistogram -> {
                     histogramChildren("pubkey", matches.groupingBy { it.pubkey }.eachCount().map { (k, v) -> JsonPrimitive(k) to v })
+                }
+
+                isTagHistogram -> {
+                    val kept = Regex("""filter\(regex\("((?:[^"\\]|\\.)*)", tag_index\)\)""").find(yql)?.let { Regex(it.groupValues[1]) }
+                    val max =
+                        Regex("""max\((\d+)\)""")
+                            .find(yql)
+                            ?.groupValues
+                            ?.get(1)
+                            ?.toInt() ?: Int.MAX_VALUE
+                    val pairs =
+                        matches
+                            .flatMap { d ->
+                                d
+                                    .indexFields()["tag_index"]
+                                    ?.jsonArray
+                                    .orEmpty()
+                                    .map { it.jsonPrimitive.content }
+                            }.filter { kept?.matches(it) != false }
+                    val groups =
+                        pairs
+                            .groupingBy { it }
+                            .eachCount()
+                            .entries
+                            .take(max)
+                    tagGroupsServed = groups.size
+                    histogramChildren("tag_index", groups.map { (k, v) -> JsonPrimitive(k) to v })
                 }
 
                 isCount -> {

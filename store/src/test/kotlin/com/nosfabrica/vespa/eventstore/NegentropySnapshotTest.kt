@@ -24,6 +24,7 @@ import com.nosfabrica.vespa.eventstore.engine.DocRef
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.Ranked
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -507,5 +508,29 @@ class NegentropySnapshotTest {
         assertEquals(notesBy(minRank = 0), snapshotOf(null, notes), "an anonymous walk reads no lens")
         providerListsDown = false
         assertEquals(servedTo(observer, notes), snapshotOf(observer, notes))
+    }
+
+    /** Each match's whole document was read, all of them, to keep an id and a date and then find the cap passed. */
+    @Test
+    fun `a snapshot of a word search reads ids, and no more than show the cap is passed`() {
+        val asked = mutableListOf<EventQuery>()
+        val index =
+            object : EventIndex by inner {
+                override suspend fun search(query: EventQuery): List<EventDoc> = error("a document read: $query")
+
+                override suspend fun searchIds(query: EventQuery): List<DocRef> {
+                    asked += query
+                    return inner.searchIds(query)
+                }
+            }
+        runBlocking {
+            repeat(30) { inner.put(EventDoc(id = id(), pubkey = authors[0], createdAt = 1_000L + it, kind = 1, tags = emptyList(), content = "pizza", sig = "", search = SearchFields(text = "pizza"))) }
+            val words = NostrSemanticsStore(index)
+            assertEquals(30, words.snapshotIdsForNegentropy(listOf(Filter(kinds = listOf(1), search = "pizza")), null, null).size)
+            words.snapshotIdsForNegentropy(listOf(Filter(kinds = listOf(1), search = "pizza")), 10, null)
+            assertEquals(11, asked.last().limit, "one past the cap settles it")
+            // Overlapping filters, counted as ids too.
+            assertEquals(30, words.count(listOf(Filter(kinds = listOf(1), search = "pizza"), Filter(authors = listOf(authors[0]), search = "pizza", limit = 5))))
+        }
     }
 }

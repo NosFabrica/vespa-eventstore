@@ -74,6 +74,8 @@ internal class ReadOnlyEventIndex(
         onEach: (RawEvent) -> Unit,
     ): Boolean = inner.rawStream(queries, onEach)
 
+    override suspend fun searchIds(query: EventQuery): List<DocRef> = inner.searchIds(query)
+
     override suspend fun searchRanked(query: EventQuery): List<Ranked<EventDoc>> = inner.searchRanked(query)
 
     override suspend fun rawSearchRanked(query: EventQuery): List<Ranked<RawEvent>> = inner.rawSearchRanked(query)
