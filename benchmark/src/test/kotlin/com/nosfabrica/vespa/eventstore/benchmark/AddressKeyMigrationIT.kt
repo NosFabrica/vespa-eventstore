@@ -30,8 +30,11 @@ import com.nosfabrica.vespa.eventstore.engine.client.PartialAnswer
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
+import com.nosfabrica.vespa.eventstore.engine.doc.ServiceKey
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -46,6 +49,7 @@ import org.testcontainers.containers.wait.strategy.Wait
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -242,17 +246,46 @@ class AddressKeyMigrationIT {
                             .map { it.id }
                             .sorted(),
                     )
+                    // Deleted after the dead mover read it and before its copy landed: the copy is all there is of it.
+                    val there = documentIds(url).toSet()
+                    val pending =
+                        (0 until 32).flatMap { slot ->
+                            a.reputations
+                                .get("document-keying-pending-$slot")
+                                ?.influenceScores
+                                .orEmpty()
+                                .keys
+                                .map { it.hex }
+                        }
+                    val back = stored.first { it.id in pending && it.id in there && it.addressOrNull() in there }
+                    deleteDocument(url, back.id)
                     coroutineScope {
-                        val first = launch { a.migration().run() }
+                        // Held at its first page until the other has been refused: that takes the other a while to know.
+                        val refusedYet = CountDownLatch(1)
+                        val first = launch(Dispatchers.IO) { a.migration().run { refusedYet.await() } }
                         while (a.reputations.get(AddressKeyMigration.CLAIM) == null) delay(20)
-                        val refused = assertFailsWith<IllegalStateException> { b.migration().run() }
+                        val refused = runCatching { assertFailsWith<IllegalStateException> { b.migration().run() } }.also { refusedYet.countDown() }.getOrThrow()
                         assertTrue("another process" in refused.message.orEmpty(), refused.message)
                         first.join()
                     }
                     delay(2 * LEASE)
                     b.keying.refresh(strict = true)
                     assertEquals(Stage.ADDRESS, b.keying.stage)
-                    assertEquals(stored.map { it.addressOrNull() }.toSet(), documentIds(url).toSet())
+                    assertEquals((stored - back).map { it.addressOrNull() }.toSet(), documentIds(url).toSet(), "the deleted one stays deleted, and only that one")
+                    // One that waits for a claim while its holder finishes leaves the store finished.
+                    a.marker.write(Stage.MOVING)
+                    a.reputations.put(ReputationDoc(AddressKeyMigration.CLAIM, emptyMap(), mapOf(ServiceKey("dead") to 1.0)))
+                    coroutineScope {
+                        val late = async { b.migration().run() }
+                        delay(1_000)
+                        a.marker.write(Stage.ADDRESS)
+                        while (late.isActive) {
+                            assertEquals(Stage.ADDRESS, a.marker.read())
+                            delay(20)
+                        }
+                        assertEquals(0, late.await())
+                    }
+                    assertTrue((0 until 32).all { a.reputations.get("document-keying-pending-$it") == null })
                 }
             }
         }
@@ -309,20 +342,17 @@ class AddressKeyMigrationIT {
         kind: Int,
     ): List<String> = buildList { index.visitHeaders(EventQuery(kinds = listOf(kind))) { page -> page.mapTo(this) { it.id } } }
 
-    /** The document ids stored, off a visit of the document API. */
-    private fun documentIds(url: String): List<String> {
-        val out = ArrayList<String>()
-        var continuation: String? = null
-        do {
-            val body =
-                java.net
-                    .URI("$url/document/v1/event/event/docid?fieldSet=event:id&wantedDocumentCount=1024" + (continuation?.let { "&continuation=$it" } ?: ""))
-                    .toURL()
-                    .readText()
-            Regex("\"id\":\"id:event:event::([^\"]+)\"").findAll(body).mapTo(out) { it.groupValues[1] }
-            continuation = Regex("\"continuation\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
-        } while (continuation != null)
-        return out
+    private fun deleteDocument(
+        url: String,
+        id: String,
+    ) = with(
+        java.net
+            .URI("$url/document/v1/event/event/docid/$id")
+            .toURL()
+            .openConnection() as java.net.HttpURLConnection,
+    ) {
+        requestMethod = "DELETE"
+        assertEquals(200, responseCode)
     }
 
     private fun version(
@@ -361,11 +391,27 @@ class AddressKeyMigrationIT {
             }
     }
 
-    private companion object {
-        const val CARD = 30382
-        const val LIST = 30000
-        const val ADDRESSES = 8_000
-        const val WORKERS = 8
-        const val LEASE = 500L
+    internal companion object {
+        /** The document ids stored, off a visit of the document API. */
+        fun documentIds(url: String): List<String> {
+            val out = ArrayList<String>()
+            var continuation: String? = null
+            do {
+                val body =
+                    java.net
+                        .URI("$url/document/v1/event/event/docid?fieldSet=event:id&wantedDocumentCount=1024" + (continuation?.let { "&continuation=$it" } ?: ""))
+                        .toURL()
+                        .readText()
+                Regex("\"id\":\"id:event:event::([^\"]+)\"").findAll(body).mapTo(out) { it.groupValues[1] }
+                continuation = Regex("\"continuation\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+            } while (continuation != null)
+            return out
+        }
+
+        private const val CARD = 30382
+        private const val LIST = 30000
+        private const val ADDRESSES = 8_000
+        private const val WORKERS = 8
+        private const val LEASE = 500L
     }
 }

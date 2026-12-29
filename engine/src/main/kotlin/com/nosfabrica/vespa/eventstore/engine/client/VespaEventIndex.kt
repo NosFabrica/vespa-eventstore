@@ -1186,10 +1186,13 @@ class VespaEventIndex(
      * running: one that passed over the copy before it was there would otherwise find neither. A read meets both
      * meanwhile, and serves one ([searchRoot]). An event whose old document is GONE by then was deleted or superseded
      * under the move, so its copy goes too: whoever did it removed the event id before the address ([removeDocs]), so one
-     * of the two always sees the other's work.
+     * of the two always sees the other's work. That takes a mover that lives to look, and a page may wait behind others
+     * for much longer than [settleMillis]; so [pending] is told of a page before it is copied, and what a dead mover left
+     * there is for [takeBackCopies].
      */
     internal suspend fun moveToAddresses(
         settleMillis: Long,
+        pending: PendingCopies,
         proceed: () -> Unit,
         onMoved: suspend (met: Long, moved: Long) -> Unit,
     ): Pair<Long, Long> {
@@ -1197,17 +1200,17 @@ class VespaEventIndex(
         val met = AtomicLong()
         val moved = AtomicLong()
         coroutineScope {
-            val pages = Semaphore(MOVE_PAGES)
+            val slots = Channel<Int>(MOVE_PAGES).apply { repeat(MOVE_PAGES) { trySend(it) } }
             val working = Semaphore(MOVE_WORKING)
 
             suspend fun move(ids: List<String>) {
-                pages.acquire()
+                val slot = slots.receive()
                 launch {
                     try {
                         met.addAndGet(ids.size.toLong())
-                        moved.addAndGet(movePage(ids, settleMillis, proceed, working).toLong())
+                        moved.addAndGet(movePage(ids, settleMillis, pending, slot, proceed, working).toLong())
                     } finally {
-                        pages.release()
+                        slots.trySend(slot)
                     }
                     onMoved(met.get(), moved.get())
                 }
@@ -1236,6 +1239,8 @@ class VespaEventIndex(
     private suspend fun movePage(
         ids: List<String>,
         settleMillis: Long,
+        pending: PendingCopies,
+        slot: Int,
         proceed: () -> Unit,
         working: Semaphore,
     ): Int {
@@ -1250,6 +1255,8 @@ class VespaEventIndex(
             // An older version of an address in the same page has nothing to win: only its old document goes.
             val newest = docs.groupBy { it.addressDocId() }.values.map { versions -> versions.minWith(EventDoc.NEWEST_FIRST) }
             proceed()
+            if (newest.isNotEmpty()) pending.begin(slot, newest.map { it.id })
+            proceed()
             val copied = putAtAddresses(newest)
             newest.filter { it.id in copied }.mapTo(copies) { it.removalStub(withDTag = true) }
         }
@@ -1259,9 +1266,33 @@ class VespaEventIndex(
             val still = moving.mapBounded(ID_GET_FANOUT) { doc -> doc.id.takeIf { stored(it) } }.filterNotNullTo(HashSet())
             proceed()
             removeAtAddresses(copies.filter { it.id !in still })
+            // Before the originals go: from here on, one that is missing says nothing of a deletion.
+            pending.end(slot)
             removeDocIds(still.toList())
             still.size
         }
+    }
+
+    /**
+     * Takes back the copies a mover that died left of [ids], where the original was deleted or superseded since. Only what
+     * is at the address, never the event id: with one copy of a document, an original on a node that is down looks
+     * deleted, and the next pass copies it again once it is back.
+     */
+    internal suspend fun takeBackCopies(ids: List<String>) {
+        val gone = ids.mapBounded(ID_GET_FANOUT) { id -> id.takeIf { !stored(it) } }.filterNotNull()
+        val copies = gone.chunked(HYDRATE_CHUNK).flatMap { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.mapNotNull { it.toDoc() }
+        removeAtAddresses(copies.filter { it.addressOrNull() != null })
+    }
+
+    /** The events being copied to their addresses, as a mover that dies leaves them to the next. */
+    internal interface PendingCopies {
+        /** Stored before the first copy; [slot] is one of [MOVE_PAGES], used by one page at a time. */
+        suspend fun begin(
+            slot: Int,
+            ids: List<String>,
+        )
+
+        suspend fun end(slot: Int)
     }
 
     /**
@@ -5331,7 +5362,7 @@ class VespaEventIndex(
         private const val MOVE_PAGE = 500
 
         /** Of those steps, how many at once: most of one is its wait. */
-        private const val MOVE_PAGES = 32
+        internal const val MOVE_PAGES = 32
 
         /** Of those, how many may be asking Vespa for something. */
         private const val MOVE_WORKING = 4

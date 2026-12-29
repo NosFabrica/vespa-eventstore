@@ -19,7 +19,8 @@ uses it works this way from now on. One that holds events is left exactly as it 
    minutes for them to notice, then walks the corpus at least twice; about 1,700 events a second
    moved where one 4-core machine held Vespa and the client, 16 hours for 100 million. A larger cluster has not been measured. `documents.keying.stage` goes 0, 1, 2, 3.
 3. If it fails or its process dies, call it again: it goes on from what is left, and until then the store
-   works, reading a stored version before it writes, as before. Two at once are refused.
+   works, reading a stored version before it writes, as before. Two at once are refused. **Do call it again**: an
+   event deleted just as a mover that died was copying it is served until the next run takes the copy back.
 
 - **There is no way back.** Once moved, or for a store that began this way, do not open it with an older version.
 - **Measured on one node** (8.763.13, 300 events one at a time): replacing an addressable event 12.6 to 6.9 ms.

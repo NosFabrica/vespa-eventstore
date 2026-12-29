@@ -129,7 +129,11 @@ class AddressKeyMigration(
         proceed: () -> Unit,
         onProgress: ((moved: Long) -> Unit)?,
     ): Long {
-        if (marker.read() != DocumentKeying.Stage.MOVING) {
+        val found = marker.read()
+        // Another may have finished while this one waited for its claim. Never back from there: what every other process
+        // takes to be at its address, one that starts now would write at its event id.
+        if (found == DocumentKeying.Stage.ADDRESS) return 0
+        if (found != DocumentKeying.Stage.MOVING) {
             marker.write(DocumentKeying.Stage.PREPARING)
             delay(noticeMillis)
             proceed()
@@ -138,10 +142,13 @@ class AddressKeyMigration(
         // Found there or just written, it may have been so for no time at all.
         delay(noticeMillis)
         keying.refresh(strict = true)
+        proceed()
+        // After the notice, which outlasts any copy the dead mover had under way.
+        takeBack()
         var total = 0L
         repeat(MAX_PASSES) {
             val before = total
-            val (met, moved) = index.moveToAddresses(settleMillis, proceed) { _, moved -> onProgress?.invoke(before + moved) }
+            val (met, moved) = index.moveToAddresses(settleMillis, pending, proceed) { _, moved -> onProgress?.invoke(before + moved) }
             total += moved
             if (met == 0L) {
                 proceed()
@@ -150,6 +157,26 @@ class AddressKeyMigration(
             }
         }
         error("events are still being stored under their event ids after $MAX_PASSES passes: is a process on an older version writing? Stop it and run this again")
+    }
+
+    /** Each page's event ids, in a document of its own while its copies are not known to stand. */
+    private val pending =
+        object : VespaEventIndex.PendingCopies {
+            override suspend fun begin(
+                slot: Int,
+                ids: List<String>,
+            ) = reputations.put(ReputationDoc(pendingKey(slot), ids.associate { ServiceKey(it) to 1 }))
+
+            override suspend fun end(slot: Int) = reputations.remove(pendingKey(slot))
+        }
+
+    /** Settles what a mover that died had copied: an event deleted since must not stay as its copy. */
+    private suspend fun takeBack() {
+        repeat(VespaEventIndex.MOVE_PAGES) { slot ->
+            val left = reputations.get(pendingKey(slot)) ?: return@repeat
+            index.takeBackCopies(left.influenceScores.keys.map { it.hex })
+            pending.end(slot)
+        }
     }
 
     private suspend fun <T> claimed(block: suspend (proceed: () -> Unit) -> T): T {
@@ -208,6 +235,9 @@ class AddressKeyMigration(
     companion object {
         /** Beside [KeyingMarker.KEY], and gone when nobody is moving anything. */
         const val CLAIM = "document-keying-claim"
+
+        /** One document for each page being copied; left behind only by a mover that died. */
+        internal fun pendingKey(slot: Int) = "document-keying-pending-$slot"
 
         /** [DocumentKeying.LEASE_MILLIS], and the longest a write already begun may take ([VespaEventIndex.FEED_TIMEOUT], twice for its retry). */
         const val NOTICE_MILLIS = 90_000L
