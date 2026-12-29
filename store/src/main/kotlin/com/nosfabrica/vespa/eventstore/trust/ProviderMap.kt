@@ -21,6 +21,7 @@
 package com.nosfabrica.vespa.eventstore.trust
 
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
+import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.client.PartialAnswer
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.ObserverKey
@@ -33,6 +34,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -251,15 +254,24 @@ internal class ProviderMap(
      */
     private suspend fun serving(): Pass {
         cached?.let { return it }
-        partialPass?.takeIf { nowSecs() - it.builtAtSecs < PARTIAL_PASS_SECS }?.let { return it }
+        heldPartial()?.let { return it }
         return try {
-            build()
+            sharedBuild()
         } catch (refused: PartialAnswer) {
-            val issuedAt = nowSecs()
-            val docs = inner.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), notExpiredAt = issuedAt, acceptsPartial = true, headersOnly = true))
-            val maps = newestPerObserver(docs).mapNotNull { it.toEvent() as? TrustProviderListEvent }
-            Pass(providersIn(maps).copy(partial = true), Delegations.delegationsOf(maps), issuedAt, builds.incrementAndGet()).also { partialPass = it }
+            // One at a time, the answer taken by whoever waited: the build they shared was refused to them all at once.
+            partialRead.withLock { heldPartial() ?: readPartial() }
         }
+    }
+
+    private val partialRead = Mutex()
+
+    private fun heldPartial(): Pass? = partialPass?.takeIf { nowSecs() - it.builtAtSecs < PARTIAL_PASS_SECS }
+
+    private suspend fun readPartial(): Pass {
+        val issuedAt = nowSecs()
+        val docs = inner.search(EventQuery(kinds = listOf(TrustProviderListEvent.KIND), notExpiredAt = issuedAt, acceptsPartial = true, headersOnly = true))
+        val maps = newestPerObserver(docs).mapNotNull { it.toEvent() as? TrustProviderListEvent }
+        return Pass(providersIn(maps).copy(partial = true), Delegations.delegationsOf(maps), issuedAt, builds.incrementAndGet()).also { partialPass = it }
     }
 
     /** [serving]'s trust half. */
@@ -268,7 +280,51 @@ internal class ProviderMap(
     /** [serving]'s delegations half. */
     suspend fun servingDelegations(): Delegations = serving().delegations
 
-    private suspend fun pass(): Pass = cached ?: build()
+    private suspend fun pass(): Pass = cached ?: sharedBuild()
+
+    /** A build other callers may take the answer of, and the [generation] it was started under. */
+    private class Flight(
+        val generation: Long,
+        val pass: CompletableDeferred<Pass> = CompletableDeferred(),
+    )
+
+    private val flight = AtomicReference<Flight?>(null)
+
+    /**
+     * [build], ONE for every reader waiting at once. A 10040 write empties the cache, and until a
+     * pass lands every signed-in or ranked read asks for one: each read every provider list itself,
+     * as many copies of that answer in the query container as there were readers. A reader joins
+     * only a build started under the generation it sees, so none is handed a pass that predates a
+     * write it could already have read. A waiter whose builder was cancelled builds itself, and so
+     * does a writer holding the store's lock ([WriterLockHeld]), which must not wait out another's retries.
+     */
+    private suspend fun sharedBuild(): Pass {
+        if (currentCoroutineContext()[WriterLockHeld.Key] != null) return build()
+        while (true) {
+            cached?.let { return it }
+            val current = generation.get()
+            val running = flight.get()
+            if (running != null && running.generation == current) {
+                try {
+                    return running.pass.await()
+                } catch (e: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    flight.compareAndSet(running, null)
+                    continue
+                }
+            }
+            val mine = Flight(current)
+            if (!flight.compareAndSet(running, mine)) continue
+            try {
+                return build().also { mine.pass.complete(it) }
+            } catch (e: Throwable) {
+                mine.pass.completeExceptionally(e)
+                throw e
+            } finally {
+                flight.compareAndSet(mine, null)
+            }
+        }
+    }
 
     /**
      * REBUILD NOW — the refresher's tick. Readers keep the previous pass until
@@ -342,7 +398,7 @@ internal class ProviderMap(
             }
         }
         try {
-            return build().trust.also { mine.complete(it) }
+            return sharedBuild().trust.also { mine.complete(it) }
         } catch (e: Throwable) {
             mine.completeExceptionally(e)
             throw e

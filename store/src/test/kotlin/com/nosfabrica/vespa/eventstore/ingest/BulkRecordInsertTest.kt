@@ -741,6 +741,47 @@ class BulkRecordInsertTest {
             assertEquals(listOf(bobNew.id), inner.search(EventQuery(kinds = listOf(0), authors = listOf(bob))).map { it.id }, "both drifted versions swept")
         }
 
+    /**
+     * NO GUARD READ CARRIES A BODY: a stored deletion or vanish decides by its tags and its date, one
+     * vanish is read by every later write of its author's, and its body is as large as that author
+     * liked (LargeBodyTrustReadsIT). Per event, in a batch and in a batch holding a kind 5, and the
+     * verdicts are what they were.
+     */
+    @Test
+    fun `a guard is read without its body on every path`() =
+        runBlocking {
+            val inner = InMemoryEventIndex()
+            val guards = setOf(DeletionRequestEvent.KIND, RequestToVanishEvent.KIND)
+            val read = CopyOnWriteArrayList<EventDoc>()
+            val index =
+                object : EventIndex by inner {
+                    override suspend fun search(query: EventQuery): List<EventDoc> = inner.search(query).also { docs -> read += docs.filter { it.kind in guards } }
+
+                    override suspend fun putIfNewer(doc: EventDoc): Boolean = super<EventIndex>.putIfNewer(doc)
+                }
+            val doomed = List(3) { note(at = 2_000L) }
+            inner.put(RequestToVanishEvent(id(), alice, 1_000L, arrayOf(arrayOf("relay", "ALL_RELAYS")), "a large body", "").toDoc())
+            inner.put(DeletionRequestEvent(id(), alice, 3_000L, doomed.map { arrayOf("e", it.id) }.toTypedArray(), "a large body", "").toDoc())
+            val store = NostrSemanticsStore(index, relay = relayUrl)
+
+            suspend fun verdicts(events: List<Event>) = store.batchInsert(events).map { (it as? IEventStore.InsertOutcome.Rejected)?.reason }
+
+            fun three(n: Int) = listOf(note(at = 500L), doomed[n], note(at = 2_500L))
+            val expected = listOf(Rejections.VANISHED, Rejections.DELETED, null)
+            val paths =
+                mapOf<String, suspend () -> List<String?>>(
+                    "one at a time" to { three(0).flatMap { verdicts(listOf(it)) } },
+                    "a batch" to { verdicts(three(1)) },
+                    "a batch with a deletion" to { verdicts(three(2) + deletion(id(), author = service)).take(3) },
+                )
+            for ((path, run) in paths) {
+                read.clear()
+                assertEquals(expected, run(), path)
+                assertTrue(read.isNotEmpty(), "$path reads the guards")
+                assertEquals(emptyList(), read.filter { it.content.isNotEmpty() }, path)
+            }
+        }
+
     /** The kinds stage D reads whole are exactly the ones the trust projection reacts to. */
     @Test
     fun `the whole-document kinds are the trust projection's`() {

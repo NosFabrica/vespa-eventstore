@@ -81,7 +81,16 @@ internal class VespaBatchFeed(
     private val callBound: Duration = CALL_BOUND,
     /** The rate a locked batch's body is granted on top of [callBound]; see [BODY_BYTES_PER_SECOND]. */
     private val bodyBytesPerSecond: Long = BODY_BYTES_PER_SECOND,
+    /** What the batches in flight may weigh together, over every call; see [IN_FLIGHT_BYTES]. */
+    inFlightBytes: Long = IN_FLIGHT_BYTES,
 ) {
+    /**
+     * SHARED BY EVERY CALL, unlike [concurrency], which each call has to itself: the container
+     * parses a batch whole and indexing a note's text takes many times its length in heap, and it
+     * exits when that is full. Ten notes of 9 MB at once killed one with the shipped heap.
+     */
+    private val inFlight = ByteBudget(inFlightBytes)
+
     /** The handler's url with [timeout] named, in the seconds form `BatchFeedHandler.timeout` parses (`5s`, `0.2s`). */
     private fun lockedUrl(): String = endpoint() + PATH + "?timeout=" + BigDecimal.valueOf(timeout.toMillis(), 3).stripTrailingZeros().toPlainString() + "s"
 
@@ -120,7 +129,7 @@ internal class VespaBatchFeed(
         docId: (EventDoc) -> String,
         body: (EventDoc) -> String,
     ): List<EventDoc> =
-        sendAll(docs) { batch ->
+        sendAll(docs, ::weightOf) { batch ->
             val ids = batch.map(docId)
             operations(ids, batch.map(body))
         }
@@ -139,7 +148,7 @@ internal class VespaBatchFeed(
         body: (EventDoc) -> String,
         condition: (EventDoc) -> String,
     ): Pair<List<EventDoc>, List<EventDoc>> {
-        val failures = sendAllAnswered(docs) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition)) }
+        val failures = sendAllAnswered(docs, ::weightOf) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition)) }
         val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED }
         return refused.map { it.first } to unconfirmed.map { it.first }
     }
@@ -151,7 +160,7 @@ internal class VespaBatchFeed(
         body: (EventDoc) -> String,
         condition: (EventDoc) -> String,
     ): Pair<List<EventDoc>, List<EventDoc>> {
-        val failures = sendAllAnswered(docs) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition), create = true) }
+        val failures = sendAllAnswered(docs, ::weightOf) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition), create = true) }
         val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED }
         return refused.map { it.first } to unconfirmed.map { it.first }
     }
@@ -176,8 +185,9 @@ internal class VespaBatchFeed(
     /** [items] in batches of [batchSize], [concurrency] in flight, each batch as [request] writes it; returns those not confirmed. */
     private suspend fun <T> sendAll(
         items: List<T>,
+        weight: (T) -> Long = { 0 },
         request: (List<T>) -> BatchBody,
-    ): List<T> = sendAllAnswered(items, request).map { it.first }
+    ): List<T> = sendAllAnswered(items, weight, request).map { it.first }
 
     /**
      * [sendAll], keeping WHY each item was not confirmed: the outcome the handler named for it
@@ -185,15 +195,15 @@ internal class VespaBatchFeed(
      */
     private suspend fun <T> sendAllAnswered(
         items: List<T>,
+        weight: (T) -> Long,
         request: (List<T>) -> BatchBody,
     ): List<Pair<T, String?>> {
         if (!available || items.isEmpty()) return items.map { it to null }
         val gate = Semaphore(concurrency)
         val answered =
             coroutineScope {
-                items
-                    .chunked(batchSize)
-                    .map { batch -> async { gate.withPermit { send(batch, request) } } }
+                byBytes(items, batchSize, BATCH_BYTES, weight)
+                    .map { (batch, bytes) -> async { gate.withPermit { inFlight.with(bytes) { send(batch, request) } } } }
                     .awaitAll()
                     .flatten()
             }
@@ -289,6 +299,54 @@ internal class VespaBatchFeed(
     }
 
     companion object {
+        /**
+         * About how long [doc]'s put is, before anything renders it: its body, the search columns
+         * that repeat it, and its tags, sent as `tags` and as `tag_index`. Characters stand for
+         * bytes, which is close enough to cut by.
+         */
+        internal fun weightOf(doc: EventDoc): Long =
+            WEIGHT_OVERHEAD + doc.content.length +
+                doc.search
+                    .fields()
+                    .values
+                    .sumOf { it.length } + 2L * doc.tags.sumOf { tag -> tag.sumOf { it.length + 3 } }
+
+        private const val WEIGHT_OVERHEAD = 1_000L
+
+        /** [items], each run with its weight, cut at [most] of them or [bytes], whichever comes first; one over that alone goes alone. */
+        internal fun <T> byBytes(
+            items: List<T>,
+            most: Int,
+            bytes: Long,
+            weight: (T) -> Long,
+        ): List<Pair<List<T>, Long>> {
+            if (items.isEmpty()) return emptyList()
+            val out = ArrayList<Pair<List<T>, Long>>(items.size / most + 1)
+            var from = 0
+            var held = 0L
+            for (i in items.indices) {
+                val w = weight(items[i])
+                if (i > from && (i - from == most || held + w > bytes)) {
+                    out += items.subList(from, i) to held
+                    from = i
+                    held = 0
+                }
+                held += w
+            }
+            out += items.subList(from, items.size) to held
+            return out
+        }
+
+        /** What one batch may weigh. 100 ordinary notes are ~0.1 MB, so only large documents are ever cut by it. */
+        const val BATCH_BYTES = 4L * 1024 * 1024
+
+        /**
+         * What all batches in flight may weigh, half of it text for a note. Measured on a container
+         * alone: 64 MB of batches at once were taken with the shipped 1,536 MB heap, 180 MB killed
+         * it, and 16 MB killed one of 512 MB.
+         */
+        const val IN_FLIGHT_BYTES = 16L * 1024 * 1024
+
         /** The handler's outcome for a put whose test-and-set condition failed, the document missing included. */
         const val CONDITION_FAILED = "CONDITION_FAILED"
 

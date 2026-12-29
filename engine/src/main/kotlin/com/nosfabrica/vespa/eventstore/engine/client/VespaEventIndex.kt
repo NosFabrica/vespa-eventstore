@@ -40,7 +40,6 @@ import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
 import com.nosfabrica.vespa.eventstore.engine.async.PUT_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
-import com.nosfabrica.vespa.eventstore.engine.async.forEachBounded
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.header
@@ -63,6 +62,7 @@ import com.vitorpamplona.quartz.nip01Core.core.isReplaceable
 import com.vitorpamplona.quartz.nip01Core.store.RawEvent
 import com.vitorpamplona.quartz.utils.Hex
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -328,9 +328,18 @@ class VespaEventIndex(
     answerWait: Duration = VespaHttp.ANSWER_WAIT.toJavaDuration(),
     /** [answerWait] under a writer lock ([VespaHttp.LOCKED_ANSWER_WAIT]). Last, beside it. */
     lockedAnswerWait: Duration = VespaHttp.LOCKED_ANSWER_WAIT.toJavaDuration(),
+    /**
+     * How many documents of kinds this client has not read before one query asks for
+     * ([DocumentBytes.PROBE]). Exposed, like [tiePrefixQueries], so a test of a read's shape need
+     * not first teach the client how large its documents are.
+     */
+    answerProbe: Int = DocumentBytes.PROBE,
     /** Where replaceables are stored, for a store whose processes agree on it by a marker; else what [addressKeyed] says. Last. */
     private val keying: DocumentKeying = DocumentKeying.fixed(addressKeyed),
 ) : EventIndex {
+    /** What this client's document reads are sized by, and bounded by together. */
+    private val documentBytes = DocumentBytes(probe = answerProbe)
+
     private val recovery = RecoverySettle(recoverySettleMillis * 1_000_000L, recoveryClock)
 
     private val documentApi = EndpointRotation(feedEndpoints, baseUrl)
@@ -551,6 +560,29 @@ class VespaEventIndex(
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
         return resp.decode(VESPA_JSON, DocEnvelope.serializer()).fields?.toDoc(withNearState = true)
+    }
+
+    /**
+     * [get] for a client that asked by id: the event's own fields alone. A whole document is its
+     * search columns and a second copy of its tags as well, which doubled a follow list's answer
+     * for a read that drops them. Counted against [documentBytes], like any document read.
+     */
+    private suspend fun getEvent(id: String): EventDoc? {
+        keying.refresh(strict = true)
+        return getEventAt(id) ?: if (idKeyed) null else searchById(id)
+    }
+
+    /** [getEvent] of the document whose id is the event id [id], or null when there is none there. */
+    private suspend fun getEventAt(id: String): EventDoc? {
+        gate?.admitRead(whole = false)
+        val resp =
+            documentBytes.inFlight(EVENT_GET_KEY, 1) {
+                http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}?fieldSet=$EVENT_FIELDS")
+            }
+        if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
+        require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
+        documentBytes.learn(EVENT_GET_KEY, 1, resp.size)
+        return resp.decode(VESPA_JSON, DocEnvelope.serializer()).fields?.toDoc()
     }
 
     /**
@@ -854,11 +886,18 @@ class VespaEventIndex(
         // parked by this call's own 404 (no handler deployed), the feed client is the write path
         // itself, and keeps [FEED_TIMEOUT].
         val handedBack = batchFeed?.available == true
-        rest.chunked(FEED_CHUNK).forEach { chunk ->
+        feedChunks(rest).forEach { chunk ->
             val params = if (handedBack) fallbackParams(chunk.size) else feedParams()
             awaitPuts(chunk, feed.sendAll(chunk) { putOp(it, params) }, params)
         }
     }
+
+    /**
+     * [docs] as the feed client is handed them, a chunk awaited before the next: [FEED_CHUNK] of
+     * them, or what a container can index at once ([VespaBatchFeed.IN_FLIGHT_BYTES]). A batch of
+     * large notes that killed it was handed back here, and all of them together killed it again.
+     */
+    private fun feedChunks(docs: List<EventDoc>): List<List<EventDoc>> = VespaBatchFeed.byBytes(docs, FEED_CHUNK, VespaBatchFeed.IN_FLIGHT_BYTES, VespaBatchFeed::weightOf).map { it.first }
 
     /**
      * Address-keyed newest-wins as a single server-side conditional put: create
@@ -1017,7 +1056,7 @@ class VespaEventIndex(
             } ?: eligible
         // Handed back by a batch path still live after the call: [fallbackParams], as in [putAll].
         val handedBack = tried?.available == true
-        for (chunk in rest.chunked(FEED_CHUNK)) {
+        for (chunk in feedChunks(rest)) {
             var pending = chunk
             var refusals = 0
             while (pending.isNotEmpty()) {
@@ -1079,14 +1118,14 @@ class VespaEventIndex(
         // them — the id attribute finds address-keyed and id-keyed documents
         // alike — where this used to resolve each id the way remove() did,
         // one search per id (the expiry sweep paid 50 for 50 expired notes,
-        // inside its writer-lock hold). Full summaries: no attribute-only
+        // inside its writer-lock hold). Headers: no attribute-only
         // summary carries kind, pubkey and the d tag, which an address needs.
         // An id that is no longer stored resolves to nothing, as a removeOp of
         // a missing docid does nothing.
         keying.refresh(strict = true)
         if (!idKeyed) {
             val chunks = ids.distinct().chunked(HYDRATE_CHUNK)
-            val docs = chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false) }.flatten().mapNotNull { it.toDoc() }
+            val docs = chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.flatten().mapNotNull { it.toDoc() }
             if (docs.isNotEmpty()) removeDocs(docs)
             return
         }
@@ -1308,7 +1347,7 @@ class VespaEventIndex(
      * THE PAGES ARE NOT ONE SNAPSHOT. For a `complete` read the proof of "everything" is two
      * counts: the walk must meet exactly as many distinct ids as the refused answer counted
      * (skipped under author sharding, where a bucket move can count one document in two
-     * clusters), and the id read must find every one of them. A write landing between the pages
+     * clusters, and while a store is moved to address keys, where an event is counted at both), and the id read must find every one of them. A write landing between the pages
      * can still keep both counts while changing the set, a replaced version whose new id the walk
      * passed above and whose old one it reached after the removal, so a caller that writes from
      * what it reads holds the writes of what it reads out for the read: the trust derive runs
@@ -1323,13 +1362,11 @@ class VespaEventIndex(
     ): List<EventDoc> {
         IngestStats.tick(if (query.complete) COMPLETE_PAGED_STAGE else PAGED_STAGE)
         val ids = walkedIds(query, counted)
-        val chunk = minOf(HYDRATE_CHUNK, unboundedHits)
-        val docs =
-            ids
-                .chunked(chunk)
-                .mapBounded(QUERY_FANOUT) { hydrateChunk(it, query.acceptsPartial, query.headersOnly) }
-                .flatten()
-                .mapNotNull { it.toDoc() }
+        val docs = ArrayList<EventDoc>(ids.size)
+        val sizeKey = EventYql.sizeKeyOf(query)
+        inSizedChunks(ids, sizedKey(sizeKey, query.headersOnly), read = { hydrateChunk(it, query.acceptsPartial, query.headersOnly, sizeKey) }) { chunk ->
+            for (hit in chunk) hit.toDoc()?.let(docs::add)
+        }
         if (query.complete) requireFound(ids.size, docs.size)
         return docs.sortedWith(EventDoc.NEWEST_FIRST)
     }
@@ -1347,7 +1384,7 @@ class VespaEventIndex(
             page.forEach { ids += it.id }
             true
         }
-        if (query.complete && !authorClusters.sharded && ids.size.toLong() != counted) {
+        if (query.complete && !authorClusters.sharded && !keying.dual && ids.size.toLong() != counted) {
             throw MatchSetMoved(
                 "a read that must see everything walked ${ids.size} ids in pages where the engine counted $counted: the match set moved " +
                     "between the count and the walk, or $UNBOUNDED_HITS_HINT; refused rather than derived from",
@@ -1387,9 +1424,10 @@ class VespaEventIndex(
         requireHeaderWalk(query)
         val whole = query.copy(complete = true)
         val built = EventYql.build(whole) ?: return
-        val page = minOf(HEADER_PAGE, unboundedHits)
+        val sizeKey = built.sizeKey
+        val page = documentBytes.fit(sizedKey(sizeKey, headersOnly = true), minOf(HEADER_PAGE, unboundedHits))
         val answer = headerPages.withPermit { headers(built) { searchRootOnce(it, page, servedWhole = false) } }
-        val first = if (authorClusters.sharded) distinctHits(answer) else answer
+        val first = if (authorClusters.sharded || keying.dual) distinctHits(answer) else answer
         val counted = first.fields.totalCount.toLong()
         val firstDocs = first.headerDocs()
         // A hit without its document is a card the fold would miss.
@@ -1404,10 +1442,13 @@ class VespaEventIndex(
             if (!rest.remove(doc.id)) throw MatchSetMoved("a read that must see everything read ${doc.id} in its first page and did not walk it: the match set moved between them")
         }
         onPage(firstDocs)
-        rest.chunked(page).forEachBounded(
-            QUERY_FANOUT,
-            produce = { ids -> headerPages.withPermit { hydrateRoot(ids, acceptsPartial = false, headersOnly = true).headerDocs() }.also { requireFound(ids.size, it.size) } },
-            consume = onPage,
+        inSizedChunks(
+            rest.toList(),
+            sizedKey(sizeKey, headersOnly = true),
+            permits = headerPages,
+            most = HEADER_PAGE,
+            read = { ids -> hydrateRoot(ids, acceptsPartial = false, headersOnly = true, sizeKey).headerDocs().also { requireFound(ids.size, it.size) } },
+            onChunk = onPage,
         )
     }
 
@@ -1575,6 +1616,7 @@ class VespaEventIndex(
         // Demoted only now: the head may have found the gated profiles missing, and a walk built
         // before it would still ask for them.
         val walk = fallbacks.demoteGated(query)
+        val sizeKey = EventYql.sizeKeyOf(walk)
         val headSpan = maxOf(1L, head.first().createdAt - boundary)
         val sliceRows = minOf(owed, idPageSize, STREAM_FIRST_SLICE).toLong()
         val firstSlice = maxOf(1L, (sliceRows * headSpan + head.size - 1) / head.size)
@@ -1597,15 +1639,15 @@ class VespaEventIndex(
                 }
             }
             for (page in pages) {
-                // Every chunk of the page in flight at once under the shared permits, each handed
-                // on the moment it and every chunk before it are back.
-                val chunks =
-                    page.chunked(HYDRATE_CHUNK).map { refs ->
-                        async { permits.withPermit { hydrate(refs.map { VespaSummary(id = it.id, createdAt = it.createdAt) }, walk.acceptsPartial) } }
-                    }
-                for (chunk in chunks) {
-                    for (doc in chunk.await()) emit(doc.toRaw() ?: continue)
-                }
+                // A few chunks ahead of the reader under the shared permits, each handed on the
+                // moment it and every chunk before it are back, and held no longer: launched all
+                // at once, a page of 20,000 follow lists stayed in this process whole.
+                inSizedChunks(
+                    page,
+                    sizedKey(sizeKey, headersOnly = false),
+                    permits = permits,
+                    read = { refs -> hydrateInOrder(refs.map { VespaSummary(id = it.id, createdAt = it.createdAt) }, walk.acceptsPartial, sizeKey) },
+                ) { chunk -> for (doc in chunk) emit(doc.toRaw() ?: continue) }
             }
         }
     }
@@ -1624,6 +1666,30 @@ class VespaEventIndex(
                 }
             }
         }
+    }
+
+    /** [search]'s recall off the attribute-only `idtime` summary: the same profile, so the same hits, and no document read. */
+    override suspend fun searchIds(query: EventQuery): List<DocRef> {
+        if (query.isPureIdLookup() || !fallbacks.idTimeSummaryAvailable) return super.searchIds(query)
+        // A limit over the deployed cap is refused by the engine. Asked for without one, the read
+        // is served up to the cap, as it was before its caller could name a limit.
+        val limit = query.limit
+        val asked = if (limit != null && limit > unboundedHits) query.copy(limit = null) else query
+        val found =
+            try {
+                pagedOverCap(asked, { _ -> buildList { visitIds(asked) { page -> addAll(page) } } }) {
+                    fallbacks.withNearFallback(asked) { qn ->
+                        fallbacks.withProfileFallback(planner.plan(fallbacks.demoteGated(qn))) { q ->
+                            recallPage(q, planned = false, idOnly = true).map { DocRef(it.id, it.createdAt) }
+                        }
+                    }
+                }
+            } catch (e: IllegalArgumentException) {
+                if (!fallbacks.isMissingIdTimeSummary(e)) throw e
+                fallbacks.markIdTimeSummaryMissing()
+                return super.searchIds(query)
+            }
+        return if (limit == null) found else found.take(limit)
     }
 
     /**
@@ -1675,19 +1741,20 @@ class VespaEventIndex(
         // contact list asked with no limit (the relay's 500) would otherwise read 500 ids and then
         // hydrate the one document there is — two queries for one event. Its first query asks for
         // documents at its own planned hits, which costs nothing past the matches there are.
-        val bounded = start != null && answerBound(q)?.let { it <= idFirstMaxDirectHits } == true
+        val matches = if (start == null) null else answerBound(q)
+        val bounded = matches != null && matches <= idFirstMaxDirectHits
         if (start != null && (start.hits <= idFirstMaxDirectHits || bounded) && !start.cutBefore) {
             IngestStats.tick(FETCH_DIRECT_STAGE)
             val page =
                 try {
-                    withContext(DirectRead(if (bounded) maxOf(idFirstMaxDirectHits, start.hits) else idFirstMaxDirectHits)) { recallPage(q, planned, idOnly = false, start = start) }
+                    withContext(DirectRead(if (bounded) maxOf(idFirstMaxDirectHits, start.hits) else idFirstMaxDirectHits, matches)) { recallPage(q, planned, idOnly = false, start = start) }
                 } catch (e: IllegalArgumentException) {
                     if (!fallbacks.isMissingIdTimeSummary(e)) throw e
                     fallbacks.markIdTimeSummaryMissing()
                     // No `idtime` summary to read ties by: documents all the way, as id-first off.
                     return recallPage(q, planned, idOnly = false)
                 }
-            return completeDocuments(page, q.acceptsPartial, q.headersOnly)
+            return completeDocuments(page, q.acceptsPartial, q.headersOnly, EventYql.sizeKeyOf(q))
         }
         IngestStats.tick(FETCH_IDFIRST_STAGE)
         val page =
@@ -1713,7 +1780,7 @@ class VespaEventIndex(
             }
         // A page whose exact rerun read documents ([ExactRerunDocuments]) is whole but for
         // its tie reads' members; every other page is ids, and this hydrates it all.
-        return completeDocuments(page, q.acceptsPartial, q.headersOnly)
+        return completeDocuments(page, q.acceptsPartial, q.headersOnly, EventYql.sizeKeyOf(q))
     }
 
     /**
@@ -1769,6 +1836,11 @@ class VespaEventIndex(
      */
     private class DirectRead(
         val maxHits: Int,
+        /**
+         * The most documents the read can match, where its filter says ([answerBound]). A contact
+         * list asked with the relay's limit of 500 is one document, and is sized as one.
+         */
+        val matches: Int? = null,
     ) : AbstractCoroutineContextElement(DirectRead) {
         companion object Key : CoroutineContext.Key<DirectRead>
     }
@@ -1782,11 +1854,12 @@ class VespaEventIndex(
         page: List<VespaSummary>,
         acceptsPartial: Boolean,
         headersOnly: Boolean,
+        sizeKey: Int,
     ): List<VespaSummary> {
         val missing = page.filter { it.isIdOnly() }
         if (missing.isEmpty()) return page
         val full = HashMap<String, VespaSummary>(missing.size * 2)
-        for (hit in hydrate(missing, acceptsPartial, headersOnly)) full[hit.id] = hit
+        for (hit in hydrate(missing, acceptsPartial, headersOnly, sizeKey)) full[hit.id] = hit
         return page.mapNotNull { if (!it.isIdOnly()) it else full[it.id] }
     }
 
@@ -1983,11 +2056,10 @@ class VespaEventIndex(
      * drops out of the page: one short page on a rare interleaving, the race
      * [RecencyPlanner.window] already accepts.
      *
-     * ONE round trip, however many chunks: a page past [HYDRATE_CHUNK] (a
-     * 5,000-limit REQ is three) reads its chunks CONCURRENTLY, at most
-     * [QUERY_FANOUT] in flight — the bound that keeps document reads from
-     * timing out proton's summary stage. They used to go back to back, three
-     * document-store round trips for one page. A failed chunk cancels the rest
+     * CHUNKS SIZED BY BYTES ([inSizedChunks]), and no more than [HYDRATE_CHUNK]
+     * documents: a page past one (a 5,000-limit REQ is three) reads them
+     * CONCURRENTLY, at most [QUERY_FANOUT] in flight — the bound that keeps
+     * document reads from timing out proton's summary stage. A failed chunk cancels the rest
      * and fails the read, as the loop did; the page keeps its own order, since
      * it is rebuilt from [page], not from the order chunks answered in.
      */
@@ -1997,14 +2069,75 @@ class VespaEventIndex(
         acceptsPartial: Boolean,
         /** The recall's [EventQuery.headersOnly]: no hydration of it reads a body either. */
         headersOnly: Boolean = false,
+        /** The recall's [EventYql.sizeKeyOf]: the ids alone say nothing of how large their documents are. */
+        sizeKey: Int = 0,
     ): List<VespaSummary> {
         if (page.isEmpty()) return page
-        val chunks = page.map { it.id }.chunked(HYDRATE_CHUNK)
-        // The common page is one chunk: no fan-out machinery for it.
-        val fetched = if (chunks.size == 1) listOf(hydrateChunk(chunks[0], acceptsPartial, headersOnly)) else chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial, headersOnly) }
         val full = HashMap<String, VespaSummary>(page.size * 2)
-        for (hits in fetched) for (hit in hits) full[hit.id] = hit
+        inSizedChunks(page.map { it.id }, sizedKey(sizeKey, headersOnly), read = { hydrateChunk(it, acceptsPartial, headersOnly, sizeKey) }) { hits ->
+            for (hit in hits) full[hit.id] = hit
+        }
         return page.mapNotNull { full[it.id] }
+    }
+
+    /** One chunk of a streamed page, whole and in [refs]' own order: [hydrate] without a fan-out of its own. */
+    private suspend fun hydrateInOrder(
+        refs: List<VespaSummary>,
+        acceptsPartial: Boolean,
+        sizeKey: Int,
+    ): List<VespaSummary> {
+        val full = hydrateChunk(refs.map { it.id }, acceptsPartial, headersOnly = false, sizeKey).associateBy { it.id }
+        return refs.mapNotNull { full[it.id] }
+    }
+
+    /** What [documentBytes] knows the documents of [sizeKey] by, off the summary they are read from ([EventYql.largeSummaryOf]). */
+    private fun sizedKey(
+        sizeKey: Int,
+        headersOnly: Boolean,
+    ): Int = sizeKey * 31 + if (headersOnly) 2 else 1
+
+    private fun sizedKeyOf(vq: VespaQuery): Int? = EventYql.largeSummaryOf(vq)?.let { vq.sizeKey * 31 + it }
+
+    /**
+     * [items] read in chunks sized by BYTES ([DocumentBytes.fit]), never more than [most] at once:
+     * [read] up to [QUERY_FANOUT] chunks side by side under [permits], [onChunk] one at a time in
+     * [items]' order. Each chunk is sized when it is asked for, from what those before it showed,
+     * and while a key's documents are still unknown each waits for the last. No more chunks are
+     * held than are in flight. A failed chunk cancels the rest and fails the read.
+     */
+    private suspend fun <T, R> inSizedChunks(
+        items: List<T>,
+        key: Int,
+        permits: Semaphore? = null,
+        most: Int = HYDRATE_CHUNK,
+        read: suspend (List<T>) -> R,
+        onChunk: suspend (R) -> Unit,
+    ) {
+        val cap = minOf(most, unboundedHits)
+
+        suspend fun one(chunk: List<T>): R = if (permits == null) read(chunk) else permits.withPermit { read(chunk) }
+        // The common page is one chunk: no fan-out machinery for it.
+        if (items.size <= documentBytes.fit(key, cap)) {
+            if (items.isNotEmpty()) onChunk(one(items))
+            return
+        }
+        coroutineScope {
+            // One chunk with the consumer, one waiting to be handed over, the rest buffered.
+            val ahead = Channel<Deferred<R>>(capacity = maxOf(0, QUERY_FANOUT - 2))
+            launch {
+                var at = 0
+                while (at < items.size) {
+                    val end = minOf(items.size, at + documentBytes.fit(key, cap))
+                    val chunk = items.subList(at, end)
+                    val answer = async { one(chunk) }
+                    ahead.send(answer)
+                    if (!documentBytes.settled(key, cap)) answer.join()
+                    at = end
+                }
+                ahead.close()
+            }
+            for (answer in ahead) onChunk(answer.await())
+        }
     }
 
     /** One [hydrate] lookup: the documents for [ids], by `id in (…)`. */
@@ -2012,21 +2145,24 @@ class VespaEventIndex(
         ids: List<String>,
         acceptsPartial: Boolean,
         headersOnly: Boolean = false,
-    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial, headersOnly).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
+        sizeKey: Int = 0,
+    ): List<VespaSummary> = hydrateRoot(ids, acceptsPartial, headersOnly, sizeKey).children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
 
     /** [hydrateChunk]'s answer as the engine gave it; [headersOnly] reads the documents without their bodies ([headers]). */
     private suspend fun hydrateRoot(
         ids: List<String>,
         acceptsPartial: Boolean,
         headersOnly: Boolean = false,
+        /** See [hydrate]. The chunk is already sized, so nothing below splits it again. */
+        sizeKey: Int = 0,
     ): SearchRoot {
         // COMPLETENESS IS COUNTED HERE, not read off the coverage flag: this
         // is a lookup of named ids, so an answer holding every one of them is
         // whole whatever the engine reports — and one that is short AND
         // degraded is a partial answer, refused like any other. (Short and
         // undegraded is the deletion race above.)
-        val vq = EventYql.build(EventQuery(ids = ids, ranking = EventYql.RANK_UNRANKED, limit = ids.size, acceptsPartial = acceptsPartial))?.copy(sampled = true) ?: return SearchRoot()
-        val root = if (headersOnly) headers(vq) { searchRoot(it, hits = ids.size) } else searchRoot(vq, hits = ids.size)
+        val vq = EventYql.build(EventQuery(ids = ids, ranking = EventYql.RANK_UNRANKED, limit = ids.size, acceptsPartial = acceptsPartial))?.copy(sampled = true, sizeKey = sizeKey) ?: return SearchRoot()
+        val root = if (headersOnly) headers(vq) { searchRoot(it, hits = ids.size, sized = true) } else searchRoot(vq, hits = ids.size, sized = true)
         if (root.children.count { !it.fields?.id.isNullOrEmpty() } < ids.size) root.coverage.requireComplete(allowMatchPhase = false, acceptsPartial = acceptsPartial)
         return root
     }
@@ -2061,7 +2197,7 @@ class VespaEventIndex(
         // asks for exactly the hits the decision weighed.
         start: ReadStart? = null,
     ): List<VespaSummary> {
-        if (!q.isRecencyOrdered()) return rankedHits(q).mapNotNull { it.fields }
+        if (!q.isRecencyOrdered()) return rankedHits(q, idOnly).mapNotNull { it.fields }
         val limit = q.limit
         // Under a direct read ([DirectRead]) a tie read and an over-cap query ask for ids only.
         val direct = if (idOnly) null else currentCoroutineContext()[DirectRead]
@@ -2189,7 +2325,7 @@ class VespaEventIndex(
             lowest.size < need
         }
         val kept = lowest.sortedWith(DOCREF_NEWEST_FIRST).take(need).map { VespaSummary(id = it.id, createdAt = it.createdAt) }
-        val members = if (idsOnly) kept else hydrate(kept, second.acceptsPartial, second.headersOnly)
+        val members = if (idsOnly) kept else hydrate(kept, second.acceptsPartial, second.headersOnly, EventYql.sizeKeyOf(second))
         return TieGroup(members, maxOf(ties.size, total, lowest.size))
     }
 
@@ -2609,7 +2745,10 @@ class VespaEventIndex(
             usesGatedProfile()
 
     /** The engine's hits for a query it ORDERS — no recency machinery, and the relevance still attached. */
-    private suspend fun rankedHits(q: EventQuery): List<SearchHit> = recallRoot(q)?.children?.filter { !it.fields?.id.isNullOrEmpty() } ?: emptyList()
+    private suspend fun rankedHits(
+        q: EventQuery,
+        idOnly: Boolean = false,
+    ): List<SearchHit> = recallRoot(q, idOnly)?.children?.filter { !it.fields?.id.isNullOrEmpty() } ?: emptyList()
 
     /**
      * [searchRanked]/[rawSearchRanked]: the same recall as [search], with each
@@ -2878,15 +3017,15 @@ class VespaEventIndex(
                 // fan-out machinery (its allocations matter at thousands of id
                 // lookups a second) and just get it.
                 hexes.size == 1 -> {
-                    listOfNotNull(get(hexes[0]))
+                    listOfNotNull(getEvent(hexes[0]))
                 }
 
                 else -> {
                     keying.refresh(strict = true)
-                    val at = hexes.mapBounded(ID_GET_FANOUT) { getAt(it) }.filterNotNull()
+                    val at = hexes.mapBounded(ID_GET_FANOUT) { getEventAt(it) }.filterNotNull()
                     val found = at.mapTo(HashSet()) { it.id }
                     val elsewhere = if (idKeyed) emptyList() else hexes.filter { it !in found }
-                    if (elsewhere.isEmpty()) at else at + hydrateChunk(elsewhere, query.acceptsPartial).mapNotNull { it.toDoc() }
+                    if (elsewhere.isEmpty()) at else at + hydrate(elsewhere.map { VespaSummary(id = it) }, query.acceptsPartial).mapNotNull { it.toDoc() }
                 }
             }
         // NIP-40: never serve an event already expired at the query's cutoff —
@@ -3865,25 +4004,25 @@ class VespaEventIndex(
      * [EventIndex.distinctTagIndexValues] against the engine: ONE grouping over
      * `tag_index`, then the `"<letter>:"` prefix stripped off each group.
      *
-     * The groups come back for EVERY tag letter the match set carries, not just
-     * the asked-for one — `tag_index` is one attribute — so the prefix filter
-     * here is what makes the answer the caller's question rather than a
-     * superset of it. Cheap: it runs over distinct values, of which a relay
-     * corpus has tens of thousands, not over the documents.
+     * The query container holds every group while it answers, so how many there are is what this
+     * costs: 1.2 million killed a 1.5 GB one, and 50 relay lists of 20,000 tags make a million.
+     * The grouping keeps the asked-for letter alone, and an answer past [MAX_DISTINCT_VALUES] is
+     * null, "this index cannot": the caller then walks the tags, slower and a page at a time. A
+     * cut answer is never returned, since a set that is short says nothing of what it lacks.
      */
     override suspend fun distinctTagIndexValues(
         query: EventQuery,
         tagName: String,
     ): Set<String>? {
-        val vq = EventYql.buildDistinctTagValues(query) ?: return emptySet()
+        val letter = tagName.singleOrNull()?.takeIf { it in 'a'..'z' || it in 'A'..'Z' } ?: return null
+        val vq = EventYql.buildDistinctTagValues(query, letter, MAX_DISTINCT_VALUES + 1) ?: return emptySet()
         val root = queryRoot(vq, hits = 0) ?: return emptySet()
-        // The grouping is over EVERY letter (see the builder): narrowing to the
-        // asked-for one is this side's job, and dropping this filter would
-        // silently widen the answer.
+        val groups = GroupingResults.groupCounts(root).keys
+        // Under author sharding each cluster stops at the cap alone, so a list that reached it
+        // anywhere has more than the cap merged, and one that did not lost nothing.
+        if (groups.size > MAX_DISTINCT_VALUES) return null
         val prefix = "$tagName:"
-        return GroupingResults
-            .groupCounts(root)
-            .keys
+        return groups
             .asSequence()
             .filter { it.startsWith(prefix) }
             .map { it.removePrefix(prefix) }
@@ -4241,6 +4380,7 @@ class VespaEventIndex(
                     if (form.newestFirst) sink.writeUtf8(",\"sorting\":\"-created_at\"")
                     sink.writeUtf8(",\"hits\":").writeJsonString((form.limit ?: hits).toString())
                 }
+                if (hits > 0) sink.writeUtf8(WHOLE_TOP_K)
                 sink.writeUtf8(",\"ranking\":").writeJsonString(vq.ranking)
                 // Vespa's own split of the time it spent. Asked for only when
                 // somebody is listening, so a store with no ledger sends the
@@ -4274,11 +4414,13 @@ class VespaEventIndex(
         hits: Int,
         /** Whether [hits] is [unboundedHits] standing for NO limit, not a caller's own: see [searchSized]. */
         limitless: Boolean = false,
+        /** Whether [hits] was already sized by bytes ([inSizedChunks]): sent as asked. */
+        sized: Boolean = false,
     ): SearchRoot {
         keying.refresh(strict = false)
         // Asked before and after: the stage may start while this read runs.
         val repeats = authorClusters.sharded || keying.dual
-        val first = searchSized(vq, hits, limitless)
+        val first = if (sized) searchSized(vq, hits, limitless) else searchInBytes(vq, hits, limitless)
         if (!repeats && !keying.dual) return first
         // Never past what the engine serves one request: an operator capping maxHits caps
         // [unboundedHits] with it, and a refetch over it would turn a short page into a 400.
@@ -4292,9 +4434,100 @@ class VespaEventIndex(
             // The page size is the yql's own `limit` where it has one, which wins over `hits`:
             // raising `hits` alone answers the same page again (the first cut did).
             // A `select` read's page size is its form's limit, sent as `hits`: raised with it.
-            root = searchSized(pagedAt(vq, asked), asked)
+            root = if (sized) searchSized(pagedAt(vq, asked), asked) else searchInBytes(pagedAt(vq, asked), asked, limitless = false)
         }
         return distinctHits(root).trimmedTo(hits)
+    }
+
+    /**
+     * [searchSized], for an answer no larger than the query container can build. EVERY document
+     * read of this client comes through here, whoever asks: a REQ, a ranked search, a guard read
+     * under a lock, the pass over every provider list.
+     *
+     * A read whose documents fit one answer ([DocumentBytes.fit]) is that one query, as before. A
+     * larger one is asked for its hits as ids first, with the relevance and the match features the
+     * ranking gave them, and its documents are then read by id in sized chunks: the same hits in
+     * the same order, for one more round trip. A limit-less read does not know which it is, so it
+     * asks for what fits and is done if that was everything, which a guard read nearly always is.
+     *
+     * A schema without the `idtime` summary has no way to ask for ids alone, and reads as before.
+     */
+    private suspend fun searchInBytes(
+        vq: VespaQuery,
+        hits: Int,
+        limitless: Boolean,
+    ): SearchRoot {
+        val key = sizedKeyOf(vq)
+        if (key == null || !fallbacks.idTimeSummaryAvailable) return searchSized(vq, hits, limitless)
+        val most = if (EventYql.largeSummaryOf(vq) == TAG_INDEX_SUMMARY) MAX_TAG_HITS else HYDRATE_CHUNK
+        val fit = documentBytes.fit(key, most)
+        val matches = currentCoroutineContext()[DirectRead]?.matches ?: hits
+        if (minOf(hits, matches) <= fit) return searchSized(vq, hits, limitless)
+        if (limitless) {
+            // What fits, and then all that was counted, if what the first answer showed of the
+            // documents' size says that fits too.
+            var ask = minOf(fit, firstAskHits)
+            for (first in listOf(true, false)) {
+                val root = searchRootOnce(pagedAt(vq, ask), ask, servedWhole = false)
+                val counted = root.fields.totalCount
+                if (counted <= root.children.size) {
+                    if (vq.complete) root.requireEverything()
+                    return root
+                }
+                val whole = counted + counted.toLong() / SIZED_HEADROOM_DIVISOR + 1
+                if (!first || whole > minOf(documentBytes.fit(key, most), hits)) break
+                ask = whole.toInt()
+            }
+        }
+        IngestStats.tick(SPLIT_STAGE)
+        repeat(REMOVED_HIT_REASKS) {
+            val ids =
+                try {
+                    searchSized(EventYql.idTimeOnly(vq), hits, limitless)
+                } catch (e: IllegalArgumentException) {
+                    if (!fallbacks.isMissingIdTimeSummary(e)) throw e
+                    fallbacks.markIdTimeSummaryMissing()
+                    return searchSized(vq, hits, limitless)
+                }
+            val wanted = ids.children.mapNotNullTo(LinkedHashSet()) { hit -> hit.fields?.id?.takeIf { it.isNotEmpty() } }.toList()
+            val full = HashMap<String, VespaSummary>(wanted.size * 2)
+            inSizedChunks(wanted, key, read = { largeHits(vq, it) }) { chunk -> for (hit in chunk) full[hit.id] = hit }
+            // One gone since the ids were read no longer matches: left out, except of a read that
+            // must see everything, which asks again.
+            if (!vq.complete || full.size == wanted.size) {
+                return SearchRoot(
+                    ids.children.mapNotNull { hit -> full[hit.fields?.id]?.let { SearchHit(it.rankedAs(hit.fields?.matchfeatures), hit.relevance) } },
+                    ids.coverage,
+                    ids.fields,
+                    ids.errors,
+                )
+            }
+        }
+        throw MatchSetMoved("a read that must see everything lost documents between their ids and their read, $REMOVED_HIT_REASKS times; refused rather than derived from")
+    }
+
+    /** The hits [ids] name, off the same large summary [vq] reads. */
+    private suspend fun largeHits(
+        vq: VespaQuery,
+        ids: List<String>,
+    ): List<VespaSummary> {
+        val summary = EventYql.largeSummaryOf(vq)
+        if (summary != TAG_INDEX_SUMMARY) return hydrateChunk(ids, vq.acceptsPartial, headersOnly = summary == HEADER_SUMMARY, vq.sizeKey)
+        val asked = EventYql.buildIdTime(EventQuery(ids = ids, limit = ids.size, acceptsPartial = vq.acceptsPartial), withDTag = true) ?: return emptyList()
+        val root = searchRoot(asked.copy(sizeKey = vq.sizeKey), hits = ids.size, sized = true)
+        if (root.children.size < ids.size) root.coverage.requireComplete(allowMatchPhase = false, acceptsPartial = vq.acceptsPartial)
+        return root.children.mapNotNull { hit -> hit.fields?.takeIf { it.id.isNotEmpty() } }
+    }
+
+    /** One search answer, counted against [documentBytes] while it is read, and its size learned, where its hits can be large. */
+    private suspend fun searchAnswer(
+        vq: VespaQuery,
+        hits: Int,
+    ): SearchEnvelope {
+        val key = sizedKeyOf(vq) ?: return queryBody(vq, hits).decodeSearch()
+        val resp = documentBytes.inFlight(key, minOf(hits, currentCoroutineContext()[DirectRead]?.matches ?: hits)) { queryBody(vq, hits) }
+        val bytes = resp.size
+        return resp.decodeSearch().also { documentBytes.learn(key, it.root.children.size, bytes) }
     }
 
     /**
@@ -4427,7 +4660,7 @@ class VespaEventIndex(
         // A recency page's depth only: an id walk's ([EventYql.WALK_SORT_MAX_HITS]) bounds memory on every node.
         val sent = if (vq.ranking == EventYql.RANK_RECENCY && EventYql.P_MATCH_PHASE_MAX_HITS in vq.params && servingNodes.get() != 1) vq.copy(params = vq.params - EventYql.P_MATCH_PHASE_MAX_HITS) else vq
         val askedAt = recovery.now()
-        var envelope = queryBody(sent, hits).decodeSearch()
+        var envelope = searchAnswer(sent, hits)
         // A HIT REMOVED WHILE IT WAS READ: matched, then deleted or replaced before its summary was
         // fetched, which Vespa answers as an error beside every other hit ([SearchError.emptySummary]).
         // Asked again, since the document that is gone no longer matches. Refused outright, about
@@ -4437,7 +4670,7 @@ class VespaEventIndex(
             publish(vq, envelope.root, envelope.timing, currentActivity())
             IngestStats.tick(REMOVED_HIT_STAGE)
             delay(REMOVED_HIT_WAIT_MS * reasks++)
-            envelope = queryBody(sent, hits).decodeSearch()
+            envelope = searchAnswer(sent, hits)
         }
         val root = envelope.root
         root.coverage.nodes
@@ -4856,6 +5089,28 @@ class VespaEventIndex(
         /** The wait before each such ask, times the asks already made: the first goes at once. */
         private const val REMOVED_HIT_WAIT_MS = 10L
 
+        /**
+         * EVERY NODE IS ASKED FOR THE WHOLE PAGE. By default Vespa asks each content node only for
+         * the share of the hits it expects there if documents are spread evenly, and a node holding
+         * more than its share is cut WITHOUT A SIGN: full coverage, no error, fewer hits. Measured
+         * on two nodes: of 100 ids all on one, 75 came back. A small store is spread that unevenly
+         * by itself. What it costs is the merge of each node's page of ids, not of documents.
+         */
+        private const val WHOLE_TOP_K = ",\"dispatch.topKProbability\":\"1.0\""
+
+        /** The most values [distinctTagIndexValues] answers with; a relay's lists name tens of thousands of relays. */
+        internal const val MAX_DISTINCT_VALUES = 200_000
+
+        /** Ticked once per read whose documents were too many bytes for one answer ([searchInBytes]). */
+        internal const val SPLIT_STAGE = "search.split"
+
+        /** [EventYql.largeSummaryOf]'s `eventheader` and `idtimetag`. */
+        private const val HEADER_SUMMARY = 2
+        private const val TAG_INDEX_SUMMARY = 3
+
+        /** The most `tag_index` rows one answer is asked for: a walk's page is ~20,000, and only their bytes are the risk. */
+        private const val MAX_TAG_HITS = 100_000
+
         /** Ticked per such ask. */
         internal const val REMOVED_HIT_STAGE = "search.removed.reask"
 
@@ -4919,6 +5174,12 @@ class VespaEventIndex(
 
         /** Concurrent GETs for [stubs]: the fan-out a kind 5's targets were resolved at when they were whole-document gets. */
         const val STUB_GET_FANOUT = 16
+
+        /** The fields a REQ by id is answered from ([getEvent]). */
+        const val EVENT_FIELDS = "$EVENT_DOCTYPE:id,pubkey,created_at,kind,tags,content,sig,owner"
+
+        /** What [documentBytes] knows [getEvent]'s documents by; no search summary's key ends here. */
+        private const val EVENT_GET_KEY = 4
 
         /** The fields a [stubs] GET asks for: what a [removalStub] holds, every one an attribute (`event.sd`). */
         const val STUB_FIELDS = "$EVENT_DOCTYPE:id,pubkey,kind,created_at,owner"

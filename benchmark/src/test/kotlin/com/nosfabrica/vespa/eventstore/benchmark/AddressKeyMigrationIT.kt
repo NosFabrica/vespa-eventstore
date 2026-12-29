@@ -21,11 +21,13 @@
 package com.nosfabrica.vespa.eventstore.benchmark
 
 import com.nosfabrica.vespa.eventstore.VespaEventStore
+import com.nosfabrica.vespa.eventstore.engine.MatchSetMoved
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
 import com.nosfabrica.vespa.eventstore.engine.client.AddressKeyMigration
 import com.nosfabrica.vespa.eventstore.engine.client.DocumentKeying
 import com.nosfabrica.vespa.eventstore.engine.client.DocumentKeying.Stage
 import com.nosfabrica.vespa.eventstore.engine.client.KeyingMarker
+import com.nosfabrica.vespa.eventstore.engine.client.PartialAnswer
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
@@ -85,7 +87,9 @@ class AddressKeyMigrationIT {
                 Process(url).use { other ->
                     val stored = (0 until ADDRESSES).map { version(it, 0) }
                     val notes = (0 until 500).map { note(it) }
-                    mover.index.putAll(stored + notes)
+                    // Never written while the store is moved, and more than one page: a trust derive reads its cards so.
+                    val folded = (0 until 3_000).map { version(ADDRESSES + it, 0, "f$it").copy(kind = LIST) }
+                    mover.index.putAll(stored + notes + folded)
                     // A version a second writer left beside the newer one, which the move settles. Not where the load
                     // below deletes: that takes the version it names, and would leave this one.
                     mover.index.putAll((ADDRESSES - 20 until ADDRESSES).map { version(it, -1) })
@@ -97,6 +101,8 @@ class AddressKeyMigrationIT {
                     val writes = AtomicInteger()
                     val missing = ConcurrentHashMap<String, Int>()
                     val twice = AtomicInteger()
+                    val folds = AtomicInteger()
+                    val refusals = AtomicInteger()
                     val moved =
                         withContext(Dispatchers.Default) {
                             coroutineScope {
@@ -134,6 +140,22 @@ class AddressKeyMigrationIT {
                                             }
                                         }
                                         launch {
+                                            while (writing.get()) {
+                                                // Refused is an answer here, a wrong one is not: a quarter of the store is read
+                                                // whole while all of it is moved, so its documents go away under every ask.
+                                                try {
+                                                    val met = cardsOf(other.index, LIST)
+                                                    if (met.toSet().size != folded.size) missing.merge("visitHeaders", 1, Int::plus)
+                                                    if (met.toSet().size != met.size) twice.incrementAndGet()
+                                                    folds.incrementAndGet()
+                                                } catch (_: PartialAnswer) {
+                                                    refusals.incrementAndGet()
+                                                } catch (_: MatchSetMoved) {
+                                                    refusals.incrementAndGet()
+                                                }
+                                            }
+                                        }
+                                        launch {
                                             val random = Random(99)
                                             while (writing.get()) {
                                                 val doc = stored[random.nextInt(ADDRESSES * 3 / 4, ADDRESSES)]
@@ -154,7 +176,7 @@ class AddressKeyMigrationIT {
                             }
                         }
 
-                    println("moved $moved during ${writes.get()} writes")
+                    println("moved $moved during ${writes.get()} writes and ${folds.get()} whole reads, ${refusals.get()} refused")
                     assertTrue(moved >= ADDRESSES / 4, "moved $moved")
                     assertTrue(writes.get() > 200, "the writers were running: ${writes.get()}")
                     assertEquals(emptyMap(), missing.toMap(), "an untouched event was always found")
@@ -166,7 +188,7 @@ class AddressKeyMigrationIT {
                     }
                     // By document id: nothing is left under an event id but the notes.
                     val ids = documentIds(url)
-                    assertEquals(expected.values.map { it.addressOrNull()!! }.toSet() + notes.map { it.id }, ids.toSet())
+                    assertEquals((expected.values + folded).map { it.addressOrNull()!! }.toSet() + notes.map { it.id }, ids.toSet())
                     assertEquals(ids.size, ids.toSet().size)
 
                     // At rest: replaced in place, removed by id, a note found by its own.
@@ -192,6 +214,18 @@ class AddressKeyMigrationIT {
                     // Dies in its first pass, some of it moved.
                     assertFailsWith<IllegalStateException> { a.migration().run { moved -> if (moved > 0) error("the process died") } }
                     assertEquals(Stage.MOVING, a.marker.read())
+                    // What it had copied is stored twice, and stays so until the move is run again.
+                    b.keying.refresh(strict = true)
+                    assertTrue(documentIds(url).size > ADDRESSES)
+                    val ids = stored.map { it.id }.sorted()
+                    assertEquals(ids, cardsOf(b.index, CARD).sorted(), "a trust derive's read counts each once")
+                    assertEquals(
+                        ids,
+                        b.index
+                            .search(EventQuery(kinds = listOf(CARD), complete = true))
+                            .map { it.id }
+                            .sorted(),
+                    )
                     coroutineScope {
                         val first = launch { a.migration().run() }
                         while (a.reputations.get(AddressKeyMigration.CLAIM) == null) delay(20)
@@ -253,6 +287,12 @@ class AddressKeyMigrationIT {
             }
         }
 
+    /** Every event id of [kind], as a trust derive reads its cards. */
+    private suspend fun cardsOf(
+        index: VespaEventIndex,
+        kind: Int,
+    ): List<String> = buildList { index.visitHeaders(EventQuery(kinds = listOf(kind))) { page -> page.mapTo(this) { it.id } } }
+
     /** The document ids stored, off a visit of the document API. */
     private fun documentIds(url: String): List<String> {
         val out = ArrayList<String>()
@@ -306,6 +346,7 @@ class AddressKeyMigrationIT {
 
     private companion object {
         const val CARD = 30382
+        const val LIST = 30000
         const val ADDRESSES = 8_000
         const val WORKERS = 8
         const val LEASE = 500L

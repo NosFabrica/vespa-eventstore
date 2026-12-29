@@ -116,7 +116,7 @@ internal class Deletions(
 
     /** NIP-62: a stored vanish request by this event's OWNER covering [relay] or an alias blocks their events up to its time. */
     suspend fun isVanished(event: Event): Boolean {
-        val vanishes = index.search(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = listOf(event.owner()), since = event.createdAt))
+        val vanishes = index.search(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = listOf(event.owner()), since = event.createdAt, headersOnly = true))
         return vanishes.any { doc -> (doc.toEvent() as? RequestToVanishEvent)?.vanishesFrom(relay, aliases) == true }
     }
 

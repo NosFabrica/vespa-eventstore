@@ -27,6 +27,8 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.text.EntityNames
 import kotlinx.coroutines.CancellationException
+import java.security.MessageDigest
+import java.util.Base64
 
 /**
  * THE TOPICAL INTENT OF A SEARCH: whether it asks ABOUT a subject or FOR one
@@ -79,7 +81,7 @@ internal class QueryIntent(
         if (q.observer == null || EventYql.profileOf(q) != EventYql.RANK_SEARCH) return null
         if (q.kinds.isNotEmpty() && q.kinds.all { it in QUIET_KINDS }) return null
         val text = textOf(q) ?: return null
-        val key = "$lens\u0000${text.lowercase()}"
+        val key = keyOf(lens, text)
         val now = nowMillis()
         synchronized(cache) { cache[key]?.takeIf { now - it.second < TTL_MILLIS }?.let { return it.first } }
         val topical =
@@ -126,6 +128,15 @@ internal class QueryIntent(
 
         /** How long a probe's answer is reused: entities and trust move on the scale of hours. */
         const val TTL_MILLIS = 10 * 60 * 1000L
+
+        /**
+         * A cached answer's key: a DIGEST of the lens and the text. A client's search is as long
+         * as its message may be, and [CACHE_ENTRIES] of those held as text are gigabytes.
+         */
+        internal fun keyOf(
+            lens: String,
+            text: String,
+        ): String = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest("$lens\u0000${text.lowercase()}".toByteArray()))
 
         /** Distinct (lens, text) answers kept. */
         const val CACHE_ENTRIES = 10_000

@@ -87,9 +87,12 @@ class BulkMixedInsertTest {
     ) : EventIndex by inner {
         val queries = CopyOnWriteArrayList<EventQuery>()
 
+        /** The ids of the documents those queries read. */
+        val read = CopyOnWriteArrayList<String>()
+
         override suspend fun search(query: EventQuery): List<EventDoc> {
             queries += query
-            return inner.search(query)
+            return inner.search(query).also { docs -> read += docs.map { it.id } }
         }
 
         override suspend fun putIfNewer(doc: EventDoc): Boolean = super<EventIndex>.putIfNewer(doc)
@@ -502,5 +505,43 @@ class BulkMixedInsertTest {
             } finally {
                 GuardOwners.environment = saved
             }
+        }
+
+    /**
+     * A deletion naming other people's events deletes none of them, and read them all: 2,000 follow
+     * lists, tags and all, under both locks. The authors' own are still found and removed.
+     */
+    @Test
+    fun `a deletion's targets are read only where its author owns them`() =
+        runBlocking {
+            val index = RecordingIndex(InMemoryEventIndex())
+            val store = NostrSemanticsStore(index, relay = relayUrl, writers = WriterTopology.SINGLE_WRITER)
+            val theirs = (1..40).map { note(stranger) }
+            val own = note(alice)
+            (theirs + own).forEach { store.insert(it) }
+            index.queries.clear()
+            index.read.clear()
+
+            store.batchInsert((1..20).map { note(bob) } + deletion(alice, ids = theirs.map { it.id } + own.id))
+
+            assertTrue(index.read.none { it in theirs.map { e -> e.id } }, "none of the stranger's events was read")
+            assertEquals(theirs.map { it.id }.toSet(), index.search(EventQuery(authors = listOf(stranger))).map { it.id }.toSet())
+            assertTrue(index.search(EventQuery(authors = listOf(alice), kinds = listOf(1))).isEmpty(), "and alice's own is gone")
+        }
+
+    /** Two authors at an addressable kind with no d: read as stubs, an author at a time, as one author is. */
+    @Test
+    fun `deletions of undesignated addresses read no document of the kind`() =
+        runBlocking {
+            val index = RecordingIndex(InMemoryEventIndex())
+            val store = NostrSemanticsStore(index, relay = relayUrl, writers = WriterTopology.SINGLE_WRITER)
+            val kept = listOf(article(alice, "kept"), article(bob, "kept"))
+            (kept + listOf(article(alice, ""), article(bob, ""))).forEach { store.insert(it) }
+            index.queries.clear()
+
+            store.batchInsert((1..20).map { note(stranger) } + listOf(alice, bob).map { deletion(it, addresses = listOf("30023:$it:")) })
+
+            assertEquals(emptyList(), index.queries.filter { 30023 in it.kinds }, "no search, which reads documents")
+            assertEquals(kept.map { it.id }.toSet(), index.search(EventQuery(kinds = listOf(30023))).map { it.id }.toSet())
         }
 }
