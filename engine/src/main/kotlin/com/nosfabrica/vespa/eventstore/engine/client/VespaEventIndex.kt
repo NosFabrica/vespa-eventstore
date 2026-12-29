@@ -951,8 +951,8 @@ class VespaEventIndex(
      * The newest-wins put of [doc] at [address], alone; true when it was written.
      *
      * Under a gate it first asks to REPLACE only: that has to see the stored version, so it is safe whatever node is gone,
-     * and it is all an ordinary replacement costs. Refused, there is a newer version, or none, or one that cannot be seen,
-     * and it is told to create only where there is none ([absentAt]). Not merely while every node is there: Vespa sends an
+     * and it is all an ordinary replacement costs, or a version that loses: Vespa says when it met another document. Refused
+     * otherwise, there is none, or one that cannot be seen, and it is told to create only where there is none ([absentAt]). Not merely while every node is there: Vespa sends an
      * operation again when its node dies under it, and that one then finds nothing.
      */
     private suspend fun putAtAddress(
@@ -960,8 +960,9 @@ class VespaEventIndex(
         address: String,
     ): Boolean {
         val gate = gate ?: return putAtAddress(doc, address, create = true)
-        if (putAtAddress(doc, address, create = false)) return true
-        return gate.absentAt(listOf(doc)).isNotEmpty() && putAtAddress(doc, address, create = true)
+        var beaten = false
+        if (putAtAddress(doc, address, create = false) { beaten = true }) return true
+        return !beaten && gate.absentAt(listOf(doc)).isNotEmpty() && putAtAddress(doc, address, create = true)
     }
 
     /** Which of [docs] have no document at their address, for certain: looked up, and no node was missing after that. */
@@ -1024,6 +1025,8 @@ class VespaEventIndex(
         doc: EventDoc,
         address: String,
         create: Boolean,
+        /** Told when a document is there and wins ([VespaBatchFeed.metAnother]). */
+        onBeaten: () -> Unit = {},
     ): Boolean {
         // Same write-side near-column net as [awaitPuts]; this path builds its
         // own operation (the test-and-set condition), so it carries its own.
@@ -1051,7 +1054,7 @@ class VespaEventIndex(
         // a Result here), so the else guards only a future enum addition.
         return when (result.type()) {
             Result.Type.success -> true
-            Result.Type.conditionNotMet -> false
+            Result.Type.conditionNotMet -> false.also { if (VespaBatchFeed.metAnother(result.resultMessage().orElse(null))) onBeaten() }
             else -> error("vespa conditional put for $address returned ${result.type()}")
         }
     }
@@ -1086,8 +1089,9 @@ class VespaEventIndex(
             if (empty.isNotEmpty()) stored += putBatchAtAddresses(batches, empty, create = true, ::oneByOne)
             val rest = if (empty.isEmpty()) chunk else chunk - empty.toSet()
             if (rest.isEmpty()) continue
-            stored += putBatchAtAddresses(batches, rest, create = false, ::oneByOne)
-            val absent = gate.absentAt(rest.filter { it.id !in stored })
+            val beaten = HashSet<String>()
+            stored += putBatchAtAddresses(batches, rest, create = false, ::oneByOne) { beaten += it.id }
+            val absent = gate.absentAt(rest.filter { it.id !in stored && it.id !in beaten })
             if (absent.isNotEmpty()) stored += putBatchAtAddresses(batches, absent, create = true, ::oneByOne)
         }
         return stored
@@ -1098,8 +1102,9 @@ class VespaEventIndex(
         docs: List<EventDoc>,
         create: Boolean,
         oneByOne: suspend (List<EventDoc>) -> Set<String>,
+        onBeaten: (EventDoc) -> Unit = {},
     ): Set<String> {
-        val (lost, unconfirmed) =
+        val answer =
             batchWrite {
                 batches.putAllIfNewer(
                     docs,
@@ -1110,8 +1115,9 @@ class VespaEventIndex(
                 )
             }
         val stored = docs.mapTo(HashSet()) { it.id }
-        lost.forEach { stored -= it.id }
-        unconfirmed.forEach { stored -= it.id }
+        val unconfirmed = answer.unconfirmed
+        for (lost in listOf(answer.beaten, answer.refused, unconfirmed)) lost.forEach { stored -= it.id }
+        answer.beaten.forEach(onBeaten)
         if (unconfirmed.isNotEmpty()) {
             val put = oneByOne(unconfirmed)
             stored += put
@@ -1256,12 +1262,18 @@ class VespaEventIndex(
         removeDocIds(ids)
     }
 
-    private suspend fun removeDocIds(ids: List<String>) = ids.chunked(FEED_CHUNK).forEach { chunk -> awaitRemoved(feed.sendAll(chunk, ::removeOp)) }
+    private suspend fun removeDocIds(
+        ids: List<String>,
+        proves: Boolean = true,
+    ) = ids.chunked(FEED_CHUNK).forEach { chunk -> awaitRemoved(feed.sendAll(chunk, ::removeOp), proves) }
 
-    /** Every removal of a document ends here: answered, and then proven to have reached every node ([EngineGate.proveRemoved]). */
-    private suspend fun awaitRemoved(removals: List<CompletableFuture<Result>>) {
+    /** Every removal of a document ends here: answered, and then proven to have reached every node ([EngineGate.proveRemoved]), unless more follow that will be. */
+    private suspend fun awaitRemoved(
+        removals: List<CompletableFuture<Result>>,
+        proves: Boolean = true,
+    ) {
         removals.forEach { it.await() }
-        if (removals.isNotEmpty()) gate?.proveRemoved()
+        if (proves && removals.isNotEmpty()) gate?.proveRemoved()
     }
 
     /**
@@ -1273,7 +1285,8 @@ class VespaEventIndex(
         askKeying()
         if (idKeyed) return removeDocIds(docs.map { it.id })
         val (addressed, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
-        removeDocIds(if (keying.dual) docs.map { it.id } else others.map { it.addressDocId() ?: it.id })
+        // Proven once for both, after the last of them.
+        removeDocIds(if (keying.dual) docs.map { it.id } else others.map { it.addressDocId() ?: it.id }, proves = addressed.isEmpty())
         removeAtAddresses(addressed)
     }
 

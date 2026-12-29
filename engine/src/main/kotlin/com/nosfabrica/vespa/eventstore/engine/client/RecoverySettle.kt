@@ -84,6 +84,8 @@ internal class RecoverySettle(
         var documents: Long,
         var seenAt: Long,
         var lostAt: Long? = null,
+        /** When it first was: a loss that is reported moves [lostAt] with every report. */
+        var goneSince: Long? = null,
         var reported: Boolean = false,
         /** Whether [nodes] is what a node that went left behind, rather than the size it has always answered with. */
         var shrunk: Boolean = false,
@@ -133,7 +135,8 @@ internal class RecoverySettle(
      * answered: a node shutting down is still counted for 0.1 s after it stopped searching (2,987 of
      * 6,000 on a `docker stop`). No delete is that fast. So is a node left alone by another, as that one comes
      * back: its documents are the other's to serve before it can (16,782 of 33,773 at redundancy 2, for
-     * 0.6 s, coverage 100). A node that was always alone answers for itself.
+     * 0.6 s, coverage 100). A node that was always alone answers for itself. The share is that of the nodes
+     * there were, or, once some have gone, of those left and the one that would come back.
      */
     private fun emptied(
         coverage: SearchCoverage,
@@ -141,7 +144,7 @@ internal class RecoverySettle(
     ): Boolean {
         if (last.most < 2 || !coverage.undegraded) return false
         val gone = last.documents - coverage.documents
-        return gone >= MIN_EMPTIED && gone >= last.documents / (2L * last.most) && (last.lostAt ?: nanoTime()) - last.seenAt < EMPTIED_NANOS
+        return gone >= MIN_EMPTIED && gone >= last.documents / (2L * minOf(last.most, last.nodes + 1)) && (last.goneSince ?: nanoTime()) - last.seenAt < EMPTIED_NANOS
     }
 
     /** Follows [scope]'s node count; true when [coverage] looks whole but a node is [lost] from it. */
@@ -154,6 +157,7 @@ internal class RecoverySettle(
         if (reported) {
             if (last != null && coverage.nodes < last.nodes) {
                 last.lostAt = nanoTime()
+                if (last.goneSince == null) last.goneSince = last.lostAt
                 last.reported = true
             }
             return false
@@ -167,6 +171,7 @@ internal class RecoverySettle(
         val emptied = emptied(coverage, last)
         if (coverage.nodes < last.nodes || emptied) {
             val since = last.lostAt ?: nanoTime().also { last.lostAt = it }
+            if (last.goneSince == null) last.goneSince = since
             // A node that comes back as the short wait ends has just emptied the ones that are left.
             val wait = if (coverage.nodes >= last.nodes || (last.reported && !emptied)) minOf(settleNanos, REPORTED_SETTLE_NANOS) else settleNanos
             // Past a reported hole the count proves nothing: writes landed since the last whole answer, and hid 21 missing of 6,000.
@@ -175,6 +180,7 @@ internal class RecoverySettle(
         // A smaller group of a grouped cluster is whole at once; only a node that went takes time to replace.
         if (coverage.nodes < last.nodes) last.shrunk = last.shrunk || last.lostAt?.let { nanoTime() - it >= SHRUNK_NANOS } == true
         last.lostAt = null
+        last.goneSince = null
         last.reported = false
         // Cut answers count here too: the first page over a returned node can be one, and a smaller cluster may send nothing else.
         if (coverage.nodes > last.nodes && (last.shrunk || coverage.nodes > last.most)) {

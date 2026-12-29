@@ -364,6 +364,48 @@ class RecoveryCoverageTest {
         }
     }
 
+    /** As below, but Vespa went on reporting the node for longer than a big delete is told from a node going. */
+    @Test
+    fun `a loss reported for long is still measured against what was there before it`() {
+        val recovery = RecoverySettle(30_000_000_000L) { nanos }
+
+        fun lost(
+            nodes: Int,
+            documents: Long,
+            errors: List<SearchError> = emptyList(),
+        ): Boolean {
+            nanos += 2_000_000_000L
+            val answer = SearchCoverage(nodes = nodes, documents = documents)
+            recovery.observe(answer, errors)
+            return recovery.lost(answer)
+        }
+        assertFalse(lost(2, 33_778))
+        repeat(5) { assertTrue(lost(1, 33_774, listOf(SearchError(SearchError.BACKEND_COMMUNICATION_ERROR, "Backend communication error")))) }
+        repeat(4) { assertTrue(lost(1, 33_774)) }
+        assertTrue(lost(1, 16_782), "the short wait ends as the other node comes back")
+    }
+
+    /** Ten nodes, made three: what one more would take of them is a quarter, not a tenth. */
+    @Test
+    fun `a delete on a cluster made smaller is no node going`() {
+        val recovery = RecoverySettle(SETTLE_MILLIS * 1_000_000L) { nanos }
+
+        fun lost(
+            nodes: Int,
+            documents: Long,
+        ): Boolean {
+            nanos += 1_000_000_000L
+            val answer = SearchCoverage(nodes = nodes, documents = documents)
+            recovery.observe(answer, emptyList())
+            return recovery.lost(answer)
+        }
+        assertFalse(lost(10, 100_000))
+        lost(3, 100_000)
+        assertFalse(lost(3, 100_000))
+        assertFalse(lost(3, 93_000), "a delete")
+        assertTrue(lost(3, 70_000), "a node coming back")
+    }
+
     /** Two nodes, two copies, one killed: as measured on 8.763.13, the first answer over half of it before the short wait was up, or just after. */
     @Test
     fun `the node left alone is not whole while the one that comes back takes its share`() {

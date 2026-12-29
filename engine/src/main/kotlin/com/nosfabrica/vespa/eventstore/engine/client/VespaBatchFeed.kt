@@ -149,9 +149,19 @@ internal class VespaBatchFeed(
         condition: (EventDoc) -> String,
     ): Pair<List<EventDoc>, List<EventDoc>> {
         val failures = sendAllAnswered(docs, ::weightOf) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition)) }
-        val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED }
+        val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED || it.second == BEATEN }
         return refused.map { it.first } to unconfirmed.map { it.first }
     }
+
+    /** [putAllIfNewer]'s answer, but for what was stored. */
+    class NotNewer(
+        /** A document is there and wins: settled. */
+        val beaten: List<EventDoc>,
+        /** Refused with no such word, so there may be no document. */
+        val refused: List<EventDoc>,
+        /** Not known to be stored or not; the caller sends them by the feed client. */
+        val unconfirmed: List<EventDoc>,
+    )
 
     /** [putAllIfStored], where a put can also [create] its document when there is none: newest-wins ([VespaEventIndex.putAllIfNewer]). */
     suspend fun putAllIfNewer(
@@ -160,10 +170,10 @@ internal class VespaBatchFeed(
         body: (EventDoc) -> String,
         condition: (EventDoc) -> String,
         create: Boolean,
-    ): Pair<List<EventDoc>, List<EventDoc>> {
+    ): NotNewer {
         val failures = sendAllAnswered(docs, ::weightOf) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition), create = create) }
-        val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED }
-        return refused.map { it.first } to unconfirmed.map { it.first }
+        val by = failures.groupBy({ it.second.takeIf { why -> why == CONDITION_FAILED || why == BEATEN } }, { it.first })
+        return NotNewer(by[BEATEN].orEmpty(), by[CONDITION_FAILED].orEmpty(), by[null].orEmpty())
     }
 
     /**
@@ -192,7 +202,8 @@ internal class VespaBatchFeed(
 
     /**
      * [sendAll], keeping WHY each item was not confirmed: the outcome the handler named for it
-     * (`CONDITION_FAILED`, `ERROR`, …), or null when its whole batch failed unanswered.
+     * (`CONDITION_FAILED`, `ERROR`, …; [BEATEN] for the first where a document is there), or null
+     * when its whole batch failed unanswered.
      */
     private suspend fun <T> sendAllAnswered(
         items: List<T>,
@@ -261,7 +272,7 @@ internal class VespaBatchFeed(
             return unanswered()
         }
         sentCount.incrementAndGet()
-        return answer.failed.map { batch[it.index] to it.outcome }
+        return answer.failed.map { batch[it.index] to if (it.outcome == CONDITION_FAILED && metAnother(it.message)) BEATEN else it.outcome }
     }
 
     @Serializable
@@ -350,6 +361,15 @@ internal class VespaBatchFeed(
 
         /** The handler's outcome for a put whose test-and-set condition failed, the document missing included. */
         const val CONDITION_FAILED = "CONDITION_FAILED"
+
+        /** Not an outcome of the handler's: a [CONDITION_FAILED] that says a document is there ([metAnother]). */
+        const val BEATEN = "BEATEN"
+
+        /**
+         * Whether a test-and-set refusal says it MET a document (`Condition did not match document`), not that there is
+         * none (`Document does not exist`; both measured on Vespa 8.763.13). Any other wording says neither.
+         */
+        fun metAnother(message: String?): Boolean = message != null && "did not match document" in message
 
         /** How a `BatchFeedHandler` that takes only puts and removes refuses an update. */
         private const val NO_UPDATES = "only put and remove are supported"

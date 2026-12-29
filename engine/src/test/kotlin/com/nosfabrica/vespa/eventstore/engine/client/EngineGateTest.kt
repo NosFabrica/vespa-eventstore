@@ -649,6 +649,25 @@ class EngineGateTest {
         mock.stop()
     }
 
+    /** Vespa says when it met a newer version, so nothing is looked up, and nothing need be proven, to refuse an older one. */
+    @Test
+    fun `an older version is refused without a search`() {
+        val mock = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true)).also { it.contentNodes = 6 }
+        VespaEventIndex(mock.url, addressKeyed = true, recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+            runBlocking {
+                assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
+                val docs = List(20) { i -> EventDoc("%064x".format(i + 100), "a1".repeat(32), 1_700_000_001L, 30_382, listOf(listOf("d", "$i")), "", "b2".repeat(32)) }
+                assertEquals(20, index.putAllIfNewer(docs).size)
+                val searches = mock.searchRequests.size
+                val older = docs.mapIndexed { i, doc -> doc.copy(id = "%064x".format(i + 1), createdAt = doc.createdAt - 1) }
+                assertEquals(emptySet(), index.putAllIfNewer(older))
+                assertFalse(index.putIfNewer(older[0]))
+                assertEquals(searches, mock.searchRequests.size)
+            }
+        }
+        mock.stop()
+    }
+
     /** The caller read before it, and that read may have missed the newer version that is there. */
     @Test
     fun `while a store is moved, no version is answered as stored while a node is gone`() {

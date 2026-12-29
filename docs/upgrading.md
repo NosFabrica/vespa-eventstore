@@ -14,8 +14,8 @@ newer one when the node returns: 599 of 1,998 offered. Now, in a store opened **
 - **Every removal** is followed by the gate's own small query, and refused if a node was missing
   (`isStoreRefusingWrites()`). A refused kind 5, vanish or `delete` is sent again whole: the request is stored only
   after what it erases. A replaced version left behind is swept when its address is next written.
-- **A version at its address** first replaces only. Where that is refused, one is created only if a lookup finds nothing
-  there and no node was missing after it; otherwise it is refused the same way.
+- **A version at its address** first replaces only. Where Vespa says a newer one is there, that is the answer. Otherwise it
+  is created only if a lookup finds nothing there and no node was missing after it, or refused the same way.
 - **While a store is moved to address keys**, a version is written only once no node was missing after the read that chose
   it: one small query more for each write, until the move is done.
 
@@ -23,11 +23,12 @@ newer one when the node returns: 599 of 1,998 offered. Now, in a store opened **
 |---|---|---|
 | a lone delete | 3.4 to 4.3 ms | 5.9 to 6.2 ms |
 | a replacement, keyed by event id | 12 to 13 ms | 15.6 to 16 ms |
-| a replacement, keyed by address | 4.5 to 4.6 ms | 4.5 to 4.8 ms |
-| the first version at an address | 4.3 to 4.7 ms | 12 to 13 ms |
-| an older version, refused | 2.5 to 3.2 ms | 4.3 to 4.5 ms |
-| 10,000 replacements in bulk, by address | 1.1 to 1.4 s | 1.2 to 1.4 s |
-| 10,000 first versions in bulk | 0.9 to 1.1 s | 2.0 to 2.6 s |
+| a replacement, keyed by address | 4.3 ms | 4.3 to 4.4 ms |
+| the first version at an address | 4.3 to 4.4 ms | 10 to 11 ms |
+| an older version, refused | 2.2 to 2.3 ms | 2.2 to 2.3 ms |
+| 10,000 replacements in bulk, by address | 1.0 s | 1.1 to 1.2 s |
+| 10,000 first versions in bulk | 0.9 to 1.0 s | 1.7 to 1.9 s |
+| 10,000 older versions in bulk, refused | 0.7 to 0.8 s | 0.8 to 0.9 s |
 
 **Without a gate nothing changes**: such a delete is still confirmed, and lost, and so is such a newer version. With one,
 a node that goes in the milliseconds between the check and the put can still let an older version in.
