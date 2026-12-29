@@ -96,7 +96,9 @@ cleanup, which deletes the moved documents from `content` once they are verified
 4. **Copy.** `BucketMove.copy()` copies the moving buckets inside Vespa (a visit with
    `destinationCluster`). For ~74/256 of ~945 M events (~273 M documents) at the 10,880 docs/s
    measured on one quiet 4-core host, about 7 hours. Production's 5 + 2 nodes copy in parallel,
-   so likely less, but that is a projection, not a measurement.
+   so likely less, but that is a projection, not a measurement. That figure leaves
+   out `derive()`, the part of the call that writes every copied event with text again through the
+   tool (author-shards.md, step 2): with it, 2,751 docs/s on that host, so up to about 28 hours.
 
 5. **Diff until clean.** `diff(repair = true)` until it reports nothing. After a copy it is
    incremental: one pass reads the source's documents written since the copy began, and one

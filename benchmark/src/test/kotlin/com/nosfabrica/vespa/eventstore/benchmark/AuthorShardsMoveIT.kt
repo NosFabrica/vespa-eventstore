@@ -226,6 +226,14 @@ class AuthorShardsMoveIT {
                             awaitSettled(after, oracle)
                             assertEquals("events=0 reputations=0", mv.remaining().toString(), "the old owner keeps nothing of the moved buckets")
                             assertExact(after, oracle, "after the move")
+                            // By a part of a word: matched by a field the schema derives, which the server-side copy leaves out.
+                            for (c in 0 until 3) {
+                                assertEquals(
+                                    oracle.values.count { to.shardOf(it.pubkey) == c },
+                                    matching(url, AuthorShards.clusterName(c), "search_text_gram contains 'ote'"),
+                                    "events in ${AuthorShards.clusterName(c)} matched by a derived field",
+                                )
+                            }
 
                             // ---- placement and trust, under the final map ----
                             for (c in 0 until 3) {
@@ -288,6 +296,23 @@ class AuthorShardsMoveIT {
         if (r.statusCode() == 404) return null
         check(r.statusCode() == 200) { "get $id in $cluster: ${r.statusCode()} ${r.body().take(300)}" }
         return Json.parseToJsonElement(r.body()).jsonObject.takeIf { "fields" in it }
+    }
+
+    /** How many events of [cluster] match [where]. */
+    private fun matching(
+        url: String,
+        cluster: String,
+        where: String,
+    ): Int {
+        val yql = URLEncoder.encode("select * from sources $cluster where $where limit 0", "UTF-8")
+        val body = HTTP.send(HttpRequest.newBuilder(URI.create("$url/search/?yql=$yql&model.restrict=event")).GET().build(), HttpResponse.BodyHandlers.ofString()).body()
+        return Json
+            .parseToJsonElement(body)
+            .jsonObject["root"]!!
+            .jsonObject["fields"]!!
+            .jsonObject["totalCount"]!!
+            .jsonPrimitive.content
+            .toInt()
     }
 
     private fun send(
