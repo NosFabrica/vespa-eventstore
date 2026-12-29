@@ -15,9 +15,9 @@ and every read of a card or list about to be replaced or removed now use the `ev
 tags without `content` or `sig`. A kind 5's cards are read in one query for 500 ids, not one get each.
 
 The stored deletions and vanishes (kinds 5 and 62) a write is checked against are read that way too.
-One vanish an author is read by every later write of theirs: 20 with 3 MB bodies took ~550 MB of the
-query container's heap for one read, and ~1 MB without them; 150 broke a 512 MB container. Ordinary
-ones have next to no body, so an ordinary batch saves little.
+One vanish an author is read by every later write of theirs: one read of 20 with 3 MB bodies allocated
+~550 MB in the query container (garbage included, so more than it holds at once), and ~1 MB without
+them; 150 broke a 512 MB container. Ordinary ones have next to no body, so an ordinary batch saves little.
 
 - **Redeploy** if the last deploy predates `eventheader`. Until then these reads load the bodies.
   A process that found the summary missing now tries it again after five minutes; it used to read
