@@ -237,7 +237,7 @@ class RecoveryCoverageTest {
 
     /**
      * A match-phase cut names no node missing, so it is as suspect inside the window as an
-     * undegraded answer: here a full cut page off one node, which the recall would serve as proven.
+     * undegraded answer: here a full cut page off one node, which the recall would only rerun.
      * Verified to fail with the settle check on undegraded answers only: the client page goes
      * unmarked and the strict one is served.
      */
@@ -245,14 +245,14 @@ class RecoveryCoverageTest {
     fun `a match-phase cut inside the window is settling too`() {
         repeat(100) { i -> runBlocking { index.put(doc(i.toString(16).padStart(64, '0')).copy(createdAt = 1_700_000_000L + i)) } }
         rejoined()
-        // Every hit asked for, cut by match-phase off one node: a full page the recall takes as proven, with no exact rerun.
+        // Every hit asked for, cut by match-phase off one node.
         mock.matchPhaseUnderdeliver = 1_000
         mock.matchPhaseNodes = 1
         mock.contentNodes = 1
         assertTrue(marked { index.search(EventQuery(kinds = listOf(1), limit = 6, acceptsPartial = true)) }, "a client page")
         assertEquals(PartialAnswer.SETTLING, refusal { index.search(EventQuery(kinds = listOf(1), limit = 6)) }?.degradation, "a strict page")
         pastTheWindow()
-        assertEquals(6, runBlocking { index.search(EventQuery(kinds = listOf(1), limit = 6)).size }, "past the window, the cut page is served")
+        assertEquals(6, runBlocking { index.search(EventQuery(kinds = listOf(1), limit = 6)).size }, "past the window, the page is served")
     }
 
     /**

@@ -1667,8 +1667,7 @@ class VespaEventIndexTest {
     /**
      * max-hits is PER CONTENT NODE: on a multi-node cluster each node cuts at
      * its own threshold, so even a FULL degraded page can silently omit
-     * mid-page docs. Full-page acceptance is single-node only — a multi-node
-     * degraded page must be rerun exact regardless of fill.
+     * mid-page docs, and must be rerun exact regardless of fill.
      */
     @Test
     fun `a full match-phase page from a multi-node cluster is rerun exact`() =
@@ -1686,6 +1685,81 @@ class VespaEventIndexTest {
             } finally {
                 mock.matchPhaseUnderdeliver = 0
                 mock.matchPhaseNodes = 1
+            }
+        }
+
+    /**
+     * ONE NODE'S FULL PAGE IS RERUN TOO. A source that holds much of the corpus and went quiet has
+     * nothing among the newest documents the cut keeps, so its page is filled from the engine's first
+     * sample: full, untied, and without its newest events (`QuietAuthorFeedIT`).
+     */
+    @Test
+    fun `a full match-phase page from one node is rerun exact`() =
+        runBlocking {
+            val stored = (1..40).map { doc(kind = 1, at = 1_000L + it) }
+            seed(*stored.toTypedArray())
+            mock.matchPhaseUnderdeliver = 1_000 // as many as asked for...
+            mock.matchPhaseMiss = stored.takeLast(20).mapTo(HashSet()) { it.id } // ...and not the newest
+            try {
+                for (strategy in listOf(RecencyStrategy.MATCH_PHASE, RecencyStrategy.SPECULATIVE)) {
+                    for (direct in listOf(0, 200)) {
+                        VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = strategy, idFirstMaxDirectHits = direct).use { one ->
+                            for (q in listOf(EventQuery(kinds = listOf(1), limit = 6), gated(EventQuery(kinds = listOf(1), limit = 6)))) {
+                                assertEquals(stored.takeLast(6).reversed().map { it.id }, one.search(q).map { it.id }, "$strategy direct=$direct ${q.ranking}")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseMiss = emptySet()
+            }
+        }
+
+    /** The inspector's reads are no exception: a scored read with no text takes the recency profile too. */
+    @Test
+    fun `a scored recency read the engine cut is rerun exact`() =
+        runBlocking {
+            val stored = (1..40).map { doc(kind = 1, at = 1_000L + it) }
+            seed(*stored.toTypedArray())
+            mock.matchPhaseUnderdeliver = 1_000
+            mock.matchPhaseMiss = stored.takeLast(20).mapTo(HashSet()) { it.id }
+            try {
+                assertEquals(stored.takeLast(6).reversed().map { it.id }, index.searchScored(EventQuery(kinds = listOf(1), limit = 6)).map { it.doc.id })
+            } finally {
+                mock.matchPhaseUnderdeliver = 0
+                mock.matchPhaseMiss = emptySet()
+            }
+        }
+
+    /**
+     * A shape learned narrow runs unwindowed, and one the engine cuts there costs two queries on
+     * every read. The page it ends with shows the window that would have proven it.
+     */
+    @Test
+    fun `a narrow read the engine cuts is read from its window the next time`() =
+        runBlocking {
+            // Nothing in the last days, so the windows come back empty and the shape is learned narrow.
+            val stored = (1..40).map { doc(kind = 1, at = 1_700_000_000L + it) }
+            seed(*stored.toTypedArray())
+            val q = EventQuery(kinds = listOf(1), limit = 1, nowSecs = 1_700_000_000L + 20 * 86_400)
+            VespaEventIndex(mock.url, dataBounds = false, recencyStrategy = RecencyStrategy.SPECULATIVE).use { client ->
+                assertEquals(listOf(stored.last().id), client.search(q).map { it.id })
+
+                suspend fun cost(): Int {
+                    val before = mock.protocols.count { it.first == "/search/" }
+                    assertEquals(listOf(stored.last().id), client.search(q).map { it.id })
+                    return mock.protocols.count { it.first == "/search/" } - before
+                }
+                mock.matchPhaseUnderdeliver = 1_000
+                try {
+                    assertEquals(2, cost(), "unwindowed, cut and rerun")
+                } finally {
+                    mock.matchPhaseUnderdeliver = 0
+                }
+                IngestStats.reset()
+                assertEquals(1, cost(), "from the window")
+                assertEquals(1L, speculativeCalls()[".recalled.window"])
             }
         }
 
@@ -5317,8 +5391,7 @@ class VespaEventIndexTest {
         }
 
     /**
-     * max-hits is per content node, and a match-phase-degraded page is proven exact only on ONE
-     * node. A recency read's depth scaled to its limit (100 for a limit of 1) cut almost every read
+     * max-hits is per content node, and a match-phase-degraded page is never served. A recency read's depth scaled to its limit (100 for a limit of 1) cut almost every read
      * on a cluster of several nodes, and each cut page was rerun exact: two queries where the
      * profile's own depth answers in one. The depth is sent only once the answers say one node
      * serves the corpus.

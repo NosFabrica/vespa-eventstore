@@ -477,9 +477,8 @@ class VespaEventIndex(
     /**
      * The content nodes the last answer covered (its `coverage.nodes`), 0 before the first.
      * A recency read sends its limit-sized match-phase depth ([EventYql.P_MATCH_PHASE_MAX_HITS])
-     * only while this is 1: max-hits is per node, and [recallRoot] proves a degraded page exact
-     * only on one node, so on more a small depth would cut most reads and rerun each one exact —
-     * two queries where the profile's own depth answers in one.
+     * only while this is 1. [recallRoot] reruns every cut answer; on one node the small depth and its
+     * rerun together cost what the profile's depth alone does, which at scale is cut as well.
      */
     private val servingNodes = AtomicInteger(0)
 
@@ -1655,6 +1654,13 @@ class VespaEventIndex(
         }
     }
 
+    /** Set when a page query under it was cut and read again exact ([recallRoot]). */
+    private class CutPage : AbstractCoroutineContextElement(CutPage) {
+        @Volatile var seen = false
+
+        companion object Key : CoroutineContext.Key<CutPage>
+    }
+
     /**
      * [block] with no documents rerun once a speculative read has [carried] rows from a short
      * attempt. Those rows are ids, hydrated whatever the next page reads, so a documents rerun
@@ -2259,7 +2265,16 @@ class VespaEventIndex(
             }
             if (recalled is RecencyWindowMemory.Recall.Narrow) {
                 outcome("recalled.narrow")
-                return@timed recallPage(planner.shipped(q), planned = true, idOnly = idOnly, shape = shape, coldSlack = MIN_TIE_SLACK, leased = narrowLease(firstLease))
+                val cut = CutPage()
+                val page = withContext(cut) { recallPage(planner.shipped(q), planned = true, idOnly = idOnly, shape = shape, coldSlack = MIN_TIE_SLACK, leased = narrowLease(firstLease)) }
+                // A page the engine cut cost two queries, and would each time. One that a window
+                // inside the narrow horizon proves is read from that window next time.
+                val span = if (cut.seen && page.size >= limit) minusSaturated(anchor, page[limit - 1].createdAt) else null
+                if (span != null && span <= RecencyPlanner.NARROW_HORIZON) {
+                    outcome("recalled.busy")
+                    learn(shape, RecencyWindowMemory.Recall.Window(RecencyPlanner.learnedWindow(span), limit))
+                }
+                return@timed page
             }
             // A COLD read (nothing remembered for its exact shape) of a family whose
             // cold reads vote narrow: the unwindowed read alone, as a remembered
@@ -2471,6 +2486,7 @@ class VespaEventIndex(
      * `partial` (an attempt the engine cut), `window` (past MAX_WINDOW) — and
      * `recalled.window` / `recalled.narrow` when [RecencyWindowMemory] supplied
      * the start (a remembered window) or skipped the attempts (a narrow shape),
+     * `recalled.busy` when such a skipped read was cut and its page proved a window,
      * `prior.narrow` when a cold read skipped them on its family's vote
      * ([NarrowPrior]), and `prior.busy` when that read's page proved a window.
      * With `recency.speculative` (every read, timed) and `.attempt` (every
@@ -2618,13 +2634,17 @@ class VespaEventIndex(
     override suspend fun rawSearchRanked(query: EventQuery): List<Ranked<RawEvent>> = if (query.isPureIdLookup()) rawSearch(query).map { Ranked(it, null) } else rankedRecall(query) { it.toRaw() }
 
     /**
-     * The recall query, guarded against match-phase UNDER-DELIVERY. A
-     * match-phase-limited query can return fewer hits than asked and Vespa
-     * does not re-run it on its own — so a degraded response short of the
-     * limit is rerun exact (unranked, or the full-scan gated variant for gated
-     * recall: the gate must survive the rerun or under-delivery would serve
-     * spam). A degraded response with a FULL page needs no rerun on a single
-     * node: everything the cut excluded is older than everything returned.
+     * The recall query, never trusted when the match phase CUT it: a cut answer is rerun exact
+     * (unranked, or the full-scan gated variant for gated recall: the gate must survive the rerun
+     * or the cut would serve spam), full page or short, one content node or many.
+     *
+     * A FULL PAGE PROVES NOTHING, not even from one node. The node matches until it has a sample,
+     * guesses from it how many more there are, and from then on takes only the newest documents of
+     * the WHOLE corpus; the sample stays in the answer however old it is. An author, or a kind, that
+     * holds a good share of the corpus and went quiet has nothing among those newest, so its page is
+     * the sample: every row wrong, no error, at any depth (200,000 notes ending three days before
+     * 166,000 others: 10 of 10 to 600 of 600 rows, 2026-12-29). The rerun is [EventYql.RANK_UNRANKED] and never the
+     * cutting profile again, which cut that window a second time.
      */
     private suspend fun recallRoot(
         q: EventQuery,
@@ -2640,61 +2660,53 @@ class VespaEventIndex(
         val root = searchRoot(vq, hits = hitsFor(q), limitless = q.limit == null)
         val matchPhased = vq.ranking == EventYql.RANK_RECENCY || vq.ranking == EventYql.RANK_RECENCY_GATED
         if (matchPhased && root.coverage.matchPhaseDegraded) {
-            // A FULL page proves exactness only on ONE content node: max-hits
-            // is per node and each node picks its own cut threshold. A
-            // boundary TIE also demotes: the match phase keeps candidates by
-            // created_at alone, so a tie straddling the cut can drop a
-            // lower-id member while a higher-id one fills the page.
+            currentCoroutineContext()[CutPage]?.seen = true
             val timestamps = root.children.mapNotNull { it.fields?.createdAt }
             val oldest = timestamps.minOrNull()
-            val boundaryTied = oldest != null && timestamps.count { it == oldest } > 1
-            val provablyExact = root.children.size >= (q.limit ?: 0) && root.coverage.nodes <= 1 && !boundaryTied
-            if (!provablyExact) {
-                val exactRanking = if (vq.ranking == EventYql.RANK_RECENCY_GATED) EventYql.RANK_RECENCY_GATED_EXACT else EventYql.RANK_UNRANKED
-                val exact = q.copy(ranking = exactRanking)
-                // The rerun must be exact but need not be UNBOUNDED:
-                //  - FULL page: any true top-`limit` doc the cut excluded is
-                //    newer than at least one returned doc, so `since = oldest
-                //    returned created_at` (ties included) bounds the rerun to a
-                //    page-sized window, provably lossless — gated too.
-                //  - SHORT page: nothing returned bounds the miss. Plain
-                //    recency routes through the count-probe ladder; a gated
-                //    short page cannot (the probes count the UNGATED match
-                //    set) and pays the full-scan gated rerun.
-                val rerun =
-                    when {
-                        root.children.size >= (q.limit ?: 0) && oldest != null -> {
-                            exact.copy(since = maxOf(q.since ?: Long.MIN_VALUE, oldest))
-                        }
-
-                        // The shape test must lift the exactness stamp first:
-                        // isBareRecencyScan reads `ranking == null` as the
-                        // planner opt-out, and `exact` always carries
-                        // RANK_UNRANKED here.
-                        planner.enabled && exactRanking == EventYql.RANK_UNRANKED && exact.copy(ranking = null).isBareRecencyScan() -> {
-                            planner.window(exact)
-                        }
-
-                        else -> {
-                            exact
-                        }
+            val exactRanking = if (vq.ranking == EventYql.RANK_RECENCY_GATED) EventYql.RANK_RECENCY_GATED_EXACT else EventYql.RANK_UNRANKED
+            val exact = q.copy(ranking = exactRanking)
+            // The rerun must be exact but need not be UNBOUNDED:
+            //  - FULL page: any true top-`limit` doc the cut excluded is
+            //    newer than at least one returned doc, so `since = oldest
+            //    returned created_at` (ties included) bounds the rerun to a
+            //    page-sized window, provably lossless — gated too.
+            //  - SHORT page: nothing returned bounds the miss. Plain
+            //    recency routes through the count-probe ladder; a gated
+            //    short page cannot (the probes count the UNGATED match
+            //    set) and pays the full-scan gated rerun.
+            val rerun =
+                when {
+                    root.children.size >= (q.limit ?: 0) && oldest != null -> {
+                        exact.copy(since = maxOf(q.since ?: Long.MIN_VALUE, oldest))
                     }
-                // An id-first page the rerun can carry whole reads its documents here
-                // ([ExactRerunDocuments]); [completeDocuments] then hydrates only its tie reads.
-                // Only a FULL first page bounds the rerun, and one whose limit-th hit is newer
-                // than its oldest second is expected to end short of a cut (a heuristic: see
-                // [ExactRerunDocuments]).
-                val documents =
-                    idOnly &&
-                        currentCoroutineContext()[ExactRerunDocuments]?.let { asked ->
-                            val full = root.children.size >= (q.limit ?: 0) && oldest != null
-                            val boundary = timestamps.sortedDescending().getOrNull(asked.limit - 1)
-                            hitsFor(q) <= asked.maxHits && full && boundary != null && boundary > checkNotNull(oldest)
-                        } == true
-                val rerunVq = EventYql.build(rerun)?.let { if (documents) withoutSortDegraderIfScanning(it) else shaped(it) } ?: return root
-                if (documents) IngestStats.tick(RERUN_DOCUMENTS_STAGE)
-                return searchRoot(rerunVq, hits = hitsFor(q), limitless = q.limit == null)
-            }
+
+                    // The shape test must lift the exactness stamp first:
+                    // isBareRecencyScan reads `ranking == null` as the
+                    // planner opt-out, and `exact` always carries
+                    // RANK_UNRANKED here.
+                    planner.enabled && exactRanking == EventYql.RANK_UNRANKED && exact.copy(ranking = null).isBareRecencyScan() -> {
+                        planner.window(exact)
+                    }
+
+                    else -> {
+                        exact
+                    }
+                }
+            // An id-first page the rerun can carry whole reads its documents here
+            // ([ExactRerunDocuments]); [completeDocuments] then hydrates only its tie reads.
+            // Only a FULL first page bounds the rerun, and one whose limit-th hit is newer
+            // than its oldest second is expected to end short of a cut (a heuristic: see
+            // [ExactRerunDocuments]).
+            val documents =
+                idOnly &&
+                    currentCoroutineContext()[ExactRerunDocuments]?.let { asked ->
+                        val full = root.children.size >= (q.limit ?: 0) && oldest != null
+                        val boundary = timestamps.sortedDescending().getOrNull(asked.limit - 1)
+                        hitsFor(q) <= asked.maxHits && full && boundary != null && boundary > checkNotNull(oldest)
+                    } == true
+            val rerunVq = EventYql.build(rerun)?.let { if (documents) withoutSortDegraderIfScanning(it) else shaped(it) } ?: return root
+            if (documents) IngestStats.tick(RERUN_DOCUMENTS_STAGE)
+            return searchRoot(rerunVq, hits = hitsFor(q), limitless = q.limit == null)
         }
         return root
     }
@@ -2722,8 +2734,11 @@ class VespaEventIndex(
             // an old serving schema 400s — same net as search().
             fallbacks.withProfileFallback(qn) { q ->
                 val vq = EventYql.build(q) ?: return@withProfileFallback emptyList()
-                searchRoot(vq, hits = q.limit ?: DEFAULT_SCORED_HITS)
-                    .children
+                // A recency page may be cut, and [recallRoot] serves no cut one.
+                val root = if (q.limit != null && q.isRecencyOrdered()) recallRoot(q) else searchRoot(vq, hits = q.limit ?: DEFAULT_SCORED_HITS)
+                root
+                    ?.children
+                    .orEmpty()
                     .mapNotNull { hit -> hit.fields?.let { f -> f.toDoc()?.let { ScoredHit(it, hit.relevance, tierOf(f.matchfeatures)) } } }
             }
         }

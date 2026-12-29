@@ -3016,13 +3016,12 @@ schema event {
     # only the ~max-hits newest candidates DURING matching. The client sends
     # this profile only when limit is far below max-hits (10x margin) and the
     # query's until anchor is recent; the response is marked
-    # match-phase-degraded, which the client accepts ONLY when the page is
-    # provably exact (full, single node) and otherwise reruns unranked —
-    # match-phase can under-deliver on skewed corpora, so a probe-shaped
+    # match-phase-degraded, and the client never serves such a page: it reruns
+    # it unranked, over the span the page covers. A full one can be wrong too
+    # (a source that went quiet: VespaEventIndex.recallRoot), and a probe-shaped
     # query (a NIP-09 guard's limit-1 lookup) stays exact through that rerun.
     # Counts and groupings never use this profile at all.
-    # NOTE: max-hits is PER CONTENT NODE; the client treats any multi-node
-    # degraded page as needing the exact rerun.
+    # NOTE: max-hits is PER CONTENT NODE.
     rank-profile recency {
         match-phase {
             attribute: created_at
