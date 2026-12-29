@@ -92,6 +92,12 @@ internal class RecoverySettle(
 
     private val wholes = HashMap<List<String>?, Whole>()
 
+    /**
+     * Vespa is moving documents to lower slots ([EngineGate]'s marker says so). While it does, searches miss the
+     * ones on their way and call themselves complete, as after a rejoin, but for as long as the marker stands.
+     */
+    @Volatile var compacting = false
+
     fun now(): Long = nanoTime()
 
     /**
@@ -186,7 +192,9 @@ internal class RecoverySettle(
         scope: List<String>? = null,
     ): Boolean = synchronized(lock) { wholes[scope]?.let { it.lostAt != null && (coverage.nodes < it.nodes || emptied(coverage, it)) } ?: false }
 
+    /** Whether a complete-looking answer may be short: a node rejoined moments ago, or documents are being moved. */
     fun settling(): Boolean {
+        if (compacting) return true
         val at = rejoinedAt ?: return false
         return nanoTime() - at < settleNanos
     }

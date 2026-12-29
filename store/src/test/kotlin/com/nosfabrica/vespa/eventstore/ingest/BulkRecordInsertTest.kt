@@ -196,6 +196,40 @@ class BulkRecordInsertTest {
     }
 
     @Test
+    fun `putIfNewer bulk branch answers a run that crosses the stored version`() {
+        val subject = "5b".repeat(32)
+        for (ats in listOf(listOf(100, 200, 600, 700, 800), listOf(600, 100, 700, 650, 900), listOf(100, 200, 300))) {
+            assertBulkMatchesSequential(
+                prelude = listOf(card(subject, at = 500)),
+                batch = padding(14) + ats.map { card(subject, at = it.toLong()) },
+                bulkSupersedesViaPut = true,
+            )
+        }
+    }
+
+    /** A thousand saves of one draft are two writes, not a thousand. */
+    @Test
+    fun `putIfNewer bulk branch writes a run's first and last version only`() =
+        runBlocking<Unit> {
+            val inner = InMemoryEventIndex(supersedesViaPut = true)
+            val writes = ArrayList<Int>()
+            val index =
+                object : EventIndex by inner {
+                    override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> {
+                        writes += docs.size
+                        return inner.putAllIfNewer(docs)
+                    }
+                }
+            val saves = (1..1000).map { Event(id(), alice, 1_000L + it, 0, emptyArray(), "{}", "") }
+
+            val outcomes = NostrSemanticsStore(index, relay = relayUrl).batchInsert(saves)
+
+            assertEquals(listOf(1, 1), writes)
+            assertTrue(outcomes.all { it is IEventStore.InsertOutcome.Accepted })
+            assertEquals(listOf(saves.last().id), inner.search(EventQuery()).map { it.id })
+        }
+
+    @Test
     fun `putIfNewer bulk branch loses the whole address to a stored newer version`() {
         val subject = "6c".repeat(32)
         // stored@500 beats both batch versions -> both rejected, even the in-run winner.

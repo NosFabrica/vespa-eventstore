@@ -31,6 +31,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -46,6 +47,15 @@ class AuthorClustersTest {
     private fun key(middle: String) = "0".repeat(32) + middle + "0".repeat(30)
 
     /** Vespa 8's answer to a visit naming a cluster it does not have, as measured. */
+    @Test
+    fun `the gate's queries can be kept off a pending cluster`() {
+        for ((yql, schema) in listOf(EngineGate.PROBE_YQL to "event", EngineGate.COMPACTION_YQL to "reputation")) {
+            val scoped = assertNotNull(VespaEventIndex.scopedYql(yql, listOf("content", "content1")), yql)
+            assertTrue(" from sources content, content1 where " in scoped.first, scoped.first)
+            assertEquals(schema, scoped.second)
+        }
+    }
+
     @Test
     fun `the deployed clusters read off a no-such-cluster refusal`() {
         assertEquals(

@@ -379,7 +379,7 @@ class VespaEventIndex(
         gateSettings?.let {
             // Its own readings too, or queries held by a dying node would hide that node's memory.
             val memory = EngineResources(gateHttp!!, EndpointRotation(queryEndpoints, baseUrl)::next)
-            EngineGate(it, ::probeEngine, memory::usage, recovery, endpoints = searchApi.urls.size)
+            EngineGate(it, ::probeEngine, memory::usage, recovery, endpoints = searchApi.urls.size, compacting = ::probeCompaction)
         }
 
     private val visits =
@@ -495,21 +495,41 @@ class VespaEventIndex(
         gate?.start()
     }
 
-    /** The gate's question, over the serving clusters; asked once, since the gate asks again by itself. */
-    private suspend fun probeEngine(endpoint: Int): SearchRoot {
-        val scoped = authorClusters.clustersFor(authors = null)?.let { scopedYql(EngineGate.PROBE_YQL, it) }
+    /** One of the gate's queries, over the serving clusters: a pending one is being filled, and may not be up. */
+    private suspend fun askOnce(
+        endpoint: Int,
+        yql: String,
+    ): VespaHttp.HttpResp {
+        val scoped = authorClusters.clustersFor(authors = null)?.let { scopedYql(yql, it) }
         val body =
             buildJsonObject {
-                put("yql", scoped?.first ?: EngineGate.PROBE_YQL)
+                put("yql", scoped?.first ?: yql)
                 scoped?.let { put("model.restrict", it.second) }
                 put("hits", 0)
                 put("timeout", EngineGate.PROBE_TIMEOUT)
             }
-        val resp = gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
+        return gateHttp!!.postJsonOnce("${searchApi.urls[endpoint]}/search/", body.toString())
+    }
+
+    /** The gate's question, over the serving clusters; asked once, since the gate asks again by itself. */
+    private suspend fun probeEngine(endpoint: Int): SearchRoot {
+        val resp = askOnce(endpoint, EngineGate.PROBE_YQL)
         // A 503 or 504 can carry the coverage block too, and that is the answer. Without one it is a container
         // shedding load, which says nothing of the content nodes.
         check(resp.statusCode() < 400 || "\"coverage\"" in resp.body()) { "vespa probe ${resp.statusCode()}: ${resp.body().take(200)}" }
         return resp.decodeSearch().root
+    }
+
+    /** Whether the compaction marker is stored; throws when the answer does not say. */
+    private suspend fun probeCompaction(endpoint: Int): Boolean {
+        val resp = askOnce(endpoint, EngineGate.COMPACTION_YQL)
+        // A package without this store's `reputation` type refuses the query, and holds no marker.
+        if (resp.statusCode() == 400) return false
+        check(resp.statusCode() < 400) { "vespa compaction probe ${resp.statusCode()}: ${resp.body().take(200)}" }
+        val root = resp.decodeSearch().root
+        if (root.fields.totalCount > 0) return true
+        check(root.errors.isEmpty() && !root.coverage.missingDocuments) { "vespa compaction probe was not whole" }
+        return false
     }
 
     override suspend fun get(id: String): EventDoc? {
@@ -828,9 +848,6 @@ class VespaEventIndex(
         // A non-hex id from a direct caller falls back to the default, which
         // builds no expression from it.
         if (!Hex.isHexKey(doc.id)) return super.putIfNewer(doc)
-        val condition =
-            "event.created_at < ${doc.createdAt} or " +
-                "(event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")"
 
         // Same write-side near-column net as [awaitPuts]; this path builds its
         // own operation (the test-and-set condition), so it carries its own.
@@ -840,7 +857,7 @@ class VespaEventIndex(
                     feed.client.put(
                         DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, address),
                         doc.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable),
-                        feedParams().createIfNonExistent(true).testAndSetCondition(condition),
+                        feedParams().createIfNonExistent(true).testAndSetCondition(newerCondition(doc)),
                     )
                 }.await()
         var refusals = 0
@@ -861,6 +878,40 @@ class VespaEventIndex(
             Result.Type.conditionNotMet -> false
             else -> error("vespa conditional put for $address returned ${result.type()}")
         }
+    }
+
+    /** [putIfNewer]'s condition: [doc] beats the version stored at its address (NIP-01). Its id is 64 hex by then. */
+    private fun newerCondition(doc: EventDoc): String = "event.created_at < ${doc.createdAt} or (event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")"
+
+    /**
+     * [putIfNewer] in batches, address-keyed: one request per [VespaBatchFeed.batchSize] docs, where a call each was a
+     * request each. Whatever the batches do not settle is put one by one. Such a doc may have landed with its answer
+     * lost, and then the second put finds itself stored and loses: still stored by this call, so it is counted.
+     */
+    override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> {
+        val batches = batchFeed
+        if (!addressKeyed || batches == null || docs.size < 2) return super.putAllIfNewer(docs)
+        val (batched, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+        val (lost, unconfirmed) =
+            batchWrite {
+                batches.putAllIfNewer(
+                    batched,
+                    docId = ::docIdOf,
+                    body = { it.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable) },
+                    condition = ::newerCondition,
+                )
+            }
+        val stored = batched.mapTo(HashSet()) { it.id }
+        lost.forEach { stored -= it.id }
+        unconfirmed.forEach { stored -= it.id }
+        if (others.isNotEmpty()) stored += super.putAllIfNewer(others)
+        if (unconfirmed.isNotEmpty()) {
+            val put = super.putAllIfNewer(unconfirmed)
+            stored += put
+            val refused = unconfirmed.map { it.id }.filter { it !in put }
+            refused.chunked(FEED_CHUNK).forEach { stored += existingIds(it) }
+        }
+        return stored
     }
 
     /**
@@ -4469,9 +4520,10 @@ class VespaEventIndex(
     ) {
         val lost = recovery.lost(coverage, scope)
         if (!lost && !recovery.settling()) return
+        val label = if (recovery.compacting) PartialAnswer.COMPACTING else PartialAnswer.SETTLING
         DegradedReads.record(
             profile = vq.ranking,
-            flags = setOf(PartialAnswer.SETTLING),
+            flags = setOf(label),
             shape = shapeOf(vq),
             refused = !vq.acceptsPartial,
             coverage = coverage.coverage,
@@ -4479,12 +4531,17 @@ class VespaEventIndex(
         )
         if (!vq.acceptsPartial) {
             throw PartialAnswer(
-                degradation = PartialAnswer.SETTLING,
+                degradation = label,
                 message =
-                    "vespa answered with no node missing over ${coverage.documents} document(s), but " +
-                        (if (lost) "only ${coverage.nodes} content node(s) answered, fewer than before, " else "a content node rejoined moments ago, ") +
-                        "and a node's documents can stay unsearchable while every search calls itself complete " +
-                        "(VESPA_RECOVERY_SETTLE_SECS); refused rather than derived from until the cluster has settled.",
+                    if (recovery.compacting) {
+                        "vespa answered complete over ${coverage.documents} document(s) while it compacts its lid space, and searches " +
+                            "miss the documents being moved; refused rather than derived from until the compaction is released."
+                    } else {
+                        "vespa answered with no node missing over ${coverage.documents} document(s), but " +
+                            (if (lost) "only ${coverage.nodes} content node(s) answered, fewer than before, " else "a content node rejoined moments ago, ") +
+                            "and a node's documents can stay unsearchable while every search calls itself complete " +
+                            "(VESPA_RECOVERY_SETTLE_SECS); refused rather than derived from until the cluster has settled."
+                    },
             )
         }
         ServedDegraded.markCurrent()

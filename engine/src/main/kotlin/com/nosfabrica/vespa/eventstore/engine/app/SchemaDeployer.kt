@@ -339,6 +339,9 @@ class SchemaDeployer(
     /** The content cluster ids of the application Vespa has ACTIVE, off its services.xml; null when it cannot be read. */
     fun activeContentClusters(): List<String>? = runCatching { VespaApp.contentClusters(get("$root$INSTANCE/content/$SERVICES").decodeToString()) }.getOrNull()
 
+    /** Whether the ACTIVE application never compacts its lid space ([VespaApp.neverCompactsLids]) and every service runs it; false on any doubt. */
+    fun lidCompactionOff(): Boolean = runCatching { VespaApp.neverCompactsLids(get("$root$INSTANCE/content/$SERVICES").decodeToString()) && converged(null) }.getOrDefault(false)
+
     /** Every document [queryUrl] serves, of every type in every cluster; null when the count cannot be read, or not from every node. */
     fun storedDocuments(queryUrl: String): Long? = count(queryUrl, "select * from sources * where true", Duration.ofSeconds(10))
 

@@ -28,7 +28,9 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +69,8 @@ class EngineGate internal constructor(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     /** Query containers to try: one that is down says nothing of the content nodes while another answers. */
     private val endpoints: Int = 1,
+    /** Whether the [COMPACTION_MARKER] is stored, asked of one endpoint after a whole answer; throws when unknown. */
+    private val compacting: suspend (Int) -> Boolean = { false },
 ) {
     /** Why something is held; [words] name no host and no figure, so a client may read them. */
     enum class Reason(
@@ -77,6 +81,7 @@ class EngineGate internal constructor(
         UNANSWERED("the storage is too slow to answer"),
         NODES_MISSING("part of the storage is reloading"),
         SETTLING("part of the storage came back moments ago"),
+        COMPACTING("the storage is being compacted"),
         MEMORY("the storage is short of memory"),
         FEED_BLOCKED("the storage is not accepting writes"),
     }
@@ -120,6 +125,9 @@ class EngineGate internal constructor(
 
     /** Whether the last probe had a usable answer; under [asking]. */
     private var lastUsable = false
+
+    /** Whole answers in a row without the marker, while [RecoverySettle.compacting]; under [asking]. */
+    private var unmarked = 0
 
     /** The endpoint that answered last, asked first; under [asking]. */
     private var endpoint = 0
@@ -169,11 +177,11 @@ class EngineGate internal constructor(
         lastUsable = false
         var refused = 0
         var failure = PROBE_TIMED_OUT
-        repeat(endpoints) { i ->
+        for (i in 0 until endpoints) {
             val at = (endpoint + i) % endpoints
             try {
                 val askedAt = recovery.now()
-                val root = withTimeoutOrNull(PROBE_DEADLINE_MILLIS) { probe(at) }
+                val root = withTimeoutOrNull(PROBE_DEADLINE_MILLIS) { probeWithMarker(at) }
                 if (root != null) {
                     endpoint = at
                     lastUsable = answered(root, counted, askedAt)
@@ -188,6 +196,11 @@ class EngineGate internal constructor(
             } catch (e: Exception) {
                 failure = "${e.javaClass.simpleName}: ${e.message?.take(200)}"
             }
+            // Bounded, or a client of many hanging endpoints is not held within [COMPACTION_NOTICE_MILLIS]; the next ask goes on from here.
+            if (i + 1 - refused == SLOW_ENDPOINTS_PER_ASK && i + 1 < endpoints) {
+                endpoint = (at + 1) % endpoints
+                break
+            }
         }
         if (!counted) return false
         note {
@@ -199,6 +212,38 @@ class EngineGate internal constructor(
             }
         }
         return false
+    }
+
+    /**
+     * One endpoint's answer, with the marker read into [recovery]. Asked side by side: a walk waits on this for every
+     * page. The marker's answer counts only beside a whole one; one missing a node holds everything already, and could
+     * be missing the marker.
+     */
+    private suspend fun probeWithMarker(at: Int): SearchRoot =
+        coroutineScope {
+            val marked = async { runCatching { compacting(at) } }
+            val root = probe(at)
+            if (root.errors.isEmpty() && !root.coverage.missingDocuments && root.coverage.nodes > 0) {
+                readCompaction(marked.await().getOrThrow())
+            } else {
+                marked.cancel()
+            }
+            root
+        }
+
+    /**
+     * Takes the marker's word for whether Vespa is compacting. A failure to read it fails the probe, so a process
+     * that cannot see it ends up held as [Reason.UNANSWERED]. The marker is a document too and can be missed while
+     * it moves, so [UNMARKED_LIMIT] answers without it end the hold, not one.
+     */
+    private fun readCompaction(marked: Boolean) {
+        if (marked) {
+            unmarked = 0
+            recovery.compacting = true
+        } else if (recovery.compacting && ++unmarked >= UNMARKED_LIMIT) {
+            unmarked = 0
+            recovery.compacting = false
+        }
     }
 
     /**
@@ -330,6 +375,7 @@ class EngineGate internal constructor(
             unanswered >= UNANSWERED_LIMIT -> Hold(Reason.UNANSWERED, "$unanswered probes in a row had no usable answer" + lastFailure?.let { " ($it)" }.orEmpty(), since)
             seen.reachable < 100 -> Hold(Reason.NODES_MISSING, missingDetail(seen), since)
             seen.lost -> Hold(Reason.NODES_MISSING, "${seen.nodes} of $mostNodes content node(s) answering; Vespa has not reported the others down yet", since)
+            recovery.compacting -> Hold(Reason.COMPACTING, "Vespa is compacting its lid space, and searches miss the documents being moved; releaseAfterCompaction() ends it", since)
             recovery.settling() -> Hold(Reason.SETTLING, "a content node came back moments ago and its documents may not all be searchable yet", since)
             awaitingMemory -> Hold(Reason.STARTING, "the content nodes' memory has not been read yet", since)
             else -> null
@@ -410,11 +456,30 @@ class EngineGate internal constructor(
 
     internal fun close() = scope.cancel()
 
-    internal companion object {
-        /** An author nothing can have: an attribute lookup that touches every node and matches nothing. */
-        val PROBE_YQL = "select * from event where pubkey in (\"${"0".repeat(64)}\") limit 0"
+    companion object {
+        /**
+         * The `reputation` document that says an operator has Vespa compacting: a document, because every process on
+         * this Vespa has to hold, not only the one that asked. Not 64 hex, so no subject's.
+         */
+        const val COMPACTION_MARKER = "lid-space-compaction"
 
-        const val PROBE_TIMEOUT = "3s"
+        internal const val COMPACTION_YQL = "select * from reputation where pubkey contains \"$COMPACTION_MARKER\""
+
+        /**
+         * How long after the marker is written every gate holds. One sees it on its next probe; one that cannot read it
+         * holds as [Reason.UNANSWERED] after [UNANSWERED_LIMIT] asks, 5 s apart and of [SLOW_ENDPOINTS_PER_ASK] endpoints
+         * at 5 s each at most: 45 s.
+         */
+        const val COMPACTION_NOTICE_MILLIS = 60_000L
+
+        private const val UNMARKED_LIMIT = 3
+
+        private const val SLOW_ENDPOINTS_PER_ASK = 2
+
+        /** An author nothing can have: an attribute lookup that touches every node and matches nothing. */
+        internal val PROBE_YQL = "select * from event where pubkey in (\"${"0".repeat(64)}\") limit 0"
+
+        internal const val PROBE_TIMEOUT = "3s"
 
         private const val PROBE_DEADLINE_MILLIS = 5_000L
 
@@ -422,10 +487,10 @@ class EngineGate internal constructor(
         private const val CONNECTIONS_REFUSED = 2
 
         /** About 25 s of an engine that answers no id lookup in time: a node thrashing, not one slow query. */
-        const val UNANSWERED_LIMIT = 3
+        internal const val UNANSWERED_LIMIT = 3
 
         /** Four readings missed. */
-        const val MEMORY_STALE_MILLIS = 60_000L
+        internal const val MEMORY_STALE_MILLIS = 60_000L
 
         private const val SPREAD_MAX_MILLIS = 60_000L
 

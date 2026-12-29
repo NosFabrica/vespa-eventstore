@@ -118,11 +118,9 @@ atomically. Two admission rules fit inside it:
   100 like any put. Lock time per reindex page matched the existence check it
   replaced (benchmark/README.md, `reindexLockProbe`).
 
-  Scope note: the fast path engages on the raw `VespaEventIndex`. Through the
-  production trust-projection decorator, supersession deliberately stays
-  read-based so the projection's write reactions still see both the superseded
-  and the new version (the atomic conditional put never exposes the removed
-  doc); see `TrustProjection`. `BENCH_ADDR_SMOKE` is the live end-to-end
+  The bulk path sends these 100 per request ([`EventIndex.putAllIfNewer`]), through the trust
+  projection too, whose cells need only the version that won: 5,731 re-signed cards a second against
+  3,111 for the default (benchmark/README.md, "One assistant run"). `BENCH_ADDR_SMOKE` is the live end-to-end
   correctness smoke for the flag (dual id+address addressing, reject-stale).
 
 The limitation that shapes everything: **a condition can only see the one

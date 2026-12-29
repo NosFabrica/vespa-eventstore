@@ -2457,6 +2457,29 @@ class VespaEventIndexTest {
             }
         }
 
+    @Test
+    fun `many address-keyed supersessions are one batch request, each decided by the engine`() =
+        runBlocking<Unit> {
+            val stored = InMemoryEventIndex(supersedesViaPut = true)
+            val keyed = MockVespaEngine(stored)
+            VespaEventIndex(keyed.url, addressKeyed = true, feedBatch = 100).use { idx ->
+                val authors = (10..49).map { it.toString().repeat(32) }
+                val old = authors.map { doc(kind = 0, pubkey = it, at = 1_700_000_000L) }
+                assertEquals(old.mapTo(HashSet()) { it.id }, idx.putAllIfNewer(old), "a missing address is created")
+                val offered = old.mapIndexed { i, d -> doc(kind = 0, pubkey = d.pubkey, at = d.createdAt + if (i % 2 == 0) 1 else -1) }
+                val requests = keyed.batchRequests
+                val reads = keyed.searchRequests.size
+
+                val kept = idx.putAllIfNewer(offered)
+
+                assertEquals(offered.filterIndexed { i, _ -> i % 2 == 0 }.mapTo(HashSet()) { it.id }, kept)
+                assertEquals(1, keyed.batchRequests - requests)
+                assertEquals(0, keyed.searchRequests.size - reads, "nothing read")
+                assertEquals(kept + old.filterIndexed { i, _ -> i % 2 == 1 }.map { it.id }, stored.search(EventQuery()).mapTo(HashSet()) { it.id })
+            }
+            keyed.stop()
+        }
+
     /**
      * ADDRESS-KEYED REMOVES RESOLVE THEIR DOCIDS IN ONE QUERY. A replaceable
      * lives at its address, so removing by event id has to read the document
