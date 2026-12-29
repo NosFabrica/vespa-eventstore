@@ -14,6 +14,11 @@ old versions were read whole (`LargeBodyTrustReadsIT`). The pass, the walk that 
 and every read of a card or list about to be replaced or removed now use the `eventheader` summary,
 tags without `content` or `sig`. A kind 5's cards are read in one query for 500 ids, not one get each.
 
+The stored deletions and vanishes (kinds 5 and 62) a write is checked against are read that way too.
+One vanish an author is read by every later write of theirs: 20 with 3 MB bodies took ~550 MB of the
+query container's heap for one read, and ~1 MB without them; 150 broke a 512 MB container. Ordinary
+ones have next to no body, so an ordinary batch saves little.
+
 - **Redeploy** if the last deploy predates `eventheader`. Until then these reads load the bodies.
   A process that found the summary missing now tries it again after five minutes; it used to read
   whole documents until it restarted, a mirror started before the relay's deploy for one.
@@ -21,8 +26,8 @@ tags without `content` or `sig`. A kind 5's cards are read in one query for 500 
   card is ~520 bytes, and one node's share of 36,870 is a block of under 3 MB on 7 nodes (Vespa
   8.763.13); the dump's was 70 MB, and names `content`, which an empty body never does. Which cards
   those were is not known: ~52,600 read from the live relay on 2026-12-29 were all under 1.8 KB.
-- **What this does not bound**: large TAGS, reads that serve events, and the guard reads of a batch
-  (stored kinds 5 and 62). The relay's `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do.
+- **What this does not bound**: large TAGS, and reads that serve events. The relay's
+  `MAX_CONTENT_LENGTH` and `MAX_EVENT_TAGS` do.
 
 ## The trust derive reads its cards in pages: REDEPLOY to get all of it (2026-12)
 

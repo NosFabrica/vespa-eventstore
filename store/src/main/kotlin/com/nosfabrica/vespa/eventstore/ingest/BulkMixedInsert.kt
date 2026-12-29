@@ -266,7 +266,7 @@ internal class BulkMixedInsert(
                 val flagged = flaggedDeleters.toHashSet()
                 addAll(tombstoneQueries(records.filter { it.owner() in flagged }.groupBy { it.owner() }, PRELOAD_CHUNK))
                 flaggedVanishers.chunked(PRELOAD_CHUNK).forEach { auth ->
-                    add(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = auth))
+                    add(EventQuery(kinds = listOf(RequestToVanishEvent.KIND), authors = auth, headersOnly = true))
                 }
 
                 // Supersession: existing versions of every record address (same

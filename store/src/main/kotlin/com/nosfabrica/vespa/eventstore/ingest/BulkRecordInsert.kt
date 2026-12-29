@@ -596,6 +596,8 @@ internal class BulkRecordInsert(
      * Every guard event of [kind] for [owners], bucketed by author. One query
      * per [CHECK_CHUNK] of owners; no query carries a limit, so a chunk always
      * comes back whole and one prolific deleter cannot crowd out its chunk.
+     * Whole but for the bodies ([EventQuery.headersOnly]): a guard is its tags and
+     * its date, and one stored vanish is read by every batch holding its author.
      */
     private suspend fun guardDocs(
         owners: Collection<String>,
@@ -606,7 +608,7 @@ internal class BulkRecordInsert(
             .toList()
             .chunked(CHECK_CHUNK)
             .mapGated(gate) { chunk ->
-                index.search(EventQuery(kinds = listOf(kind), authors = chunk))
+                index.search(EventQuery(kinds = listOf(kind), authors = chunk, headersOnly = true))
             }.flatten()
             .groupBy { it.pubkey }
 
@@ -719,7 +721,7 @@ internal class BulkRecordInsert(
  * NIP-09 is same-owner-only ([Deletions.isDeleted]), so a tombstone by owner
  * X can only cover X's own events: pairing X's chunk with X's keys loses
  * nothing and makes the query count LINEAR in the batch. No query carries a
- * limit: each feeds a write decision.
+ * limit: each feeds a write decision, which reads tags and dates and no body.
  */
 internal fun tombstoneQueries(
     owned: Map<String, List<Event>>,
@@ -730,10 +732,10 @@ internal fun tombstoneQueries(
         val evs = owners.flatMap { it.value }
         buildList {
             evs.map { it.id }.distinct().chunked(chunk).forEach {
-                add(EventQuery(kinds = listOf(DeletionRequestEvent.KIND), authors = authors, tags = mapOf("e" to it)))
+                add(EventQuery(kinds = listOf(DeletionRequestEvent.KIND), authors = authors, tags = mapOf("e" to it), headersOnly = true))
             }
             evs.mapNotNull { it.addressTagOrNull() }.distinct().chunked(chunk).forEach {
-                add(EventQuery(kinds = listOf(DeletionRequestEvent.KIND), authors = authors, tags = mapOf("a" to it)))
+                add(EventQuery(kinds = listOf(DeletionRequestEvent.KIND), authors = authors, tags = mapOf("a" to it), headersOnly = true))
             }
         }
     }
