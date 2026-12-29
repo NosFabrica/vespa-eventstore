@@ -23,6 +23,7 @@ package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
+import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.metrics.Activity
 import com.nosfabrica.vespa.eventstore.engine.metrics.withActivity
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
@@ -55,7 +56,7 @@ class EngineGateTest {
 
     private val gate =
         EngineGate(
-            EngineGateSettings(readFloor = 50, memoryHold = 0.90, memoryResume = 0.88),
+            EngineGateSettings(readFloor = 50, memoryHold = 0.90, memoryResume = 0.88, lockedProofMillis = 200),
             probe = { answer() },
             usage = { usage },
             recovery = RecoverySettle(SETTLE_NANOS) { nanos },
@@ -576,6 +577,80 @@ class EngineGateTest {
             answer = { throw IllegalStateException("vespa probe 504") }
             assertNull(withTimeoutOrNull(300) { gate.stillWhole() }, "it asks until it knows")
             assertNull(state.corpus)
+        }
+
+    /** The loop's own probe is a minute away, so only the removal's can tell. Fails with [EngineGate.proveRemoved] doing nothing. */
+    @Test
+    fun `a removal answered while a node is gone is refused, and is done when sent again`() {
+        for (addressKeyed in listOf(false, true)) {
+            val mock = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = addressKeyed)).also { it.contentNodes = 6 }
+            VespaEventIndex(mock.url, addressKeyed = addressKeyed, recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+                runBlocking {
+                    assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
+                    val docs = List(3) { i -> EventDoc("%064x".format(i + 1), "a1".repeat(32), 1_700_000_000L + i, 30_382, listOf(listOf("d", "$i")), "", "b2".repeat(32)) }
+                    index.putAll(docs)
+                    val removals =
+                        listOf<suspend () -> Unit>(
+                            { index.remove(docs[0].id) },
+                            { index.removeAll(listOf(docs[1].id)) },
+                            { index.removeDocs(listOf(docs[2])) },
+                        )
+                    for (remove in removals.drop(if (addressKeyed) 2 else 0)) {
+                        mock.contentUnreachable = true
+                        assertFailsWith<EngineRefusesWrites> { remove() }
+                        assertNotNull(
+                            index.gate!!
+                                .state.value.corpus,
+                            "and every write is held from then on",
+                        )
+                        mock.contentUnreachable = false
+                        withTimeout(20_000) { index.gate.awaitWrites() }
+                        remove()
+                    }
+                }
+            }
+            mock.stop()
+        }
+    }
+
+    /** The older version meets an address whose document is there, then one that seems empty because its node is gone. */
+    @Test
+    fun `at an address nothing is created while a node is gone`() {
+        val mock = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true)).also { it.contentNodes = 6 }
+        VespaEventIndex(mock.url, addressKeyed = true, recoverySettleMillis = 0, gateSettings = EngineGateSettings(openProbeMillis = 60_000, heldProbeMillis = 50)).use { index ->
+            runBlocking {
+                assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
+                val docs = List(4) { i -> EventDoc("%064x".format(i + 1), "a1".repeat(32), 1_700_000_000L, 30_382, listOf(listOf("d", "$i")), "", "b2".repeat(32)) }
+
+                fun EventDoc.moved(by: Int) = copy(id = "%064x".format(createdAt * 100 + by * 10 + id.last().digitToInt()), createdAt = createdAt + by)
+                assertTrue(index.putIfNewer(docs[0]))
+                assertEquals(setOf(docs[1].id), index.putAllIfNewer(listOf(docs[1], docs[0].moved(-1))))
+                assertFalse(index.putIfNewer(docs[0].moved(-1)))
+                assertEquals(setOf(docs[1].moved(1).id), index.putAllIfNewer(listOf(docs[1].moved(1), docs[0].moved(-2))))
+
+                mock.contentUnreachable = true
+                assertFailsWith<EngineRefusesWrites> { index.putAllIfNewer(docs.drop(2)) }
+                mock.contentUnreachable = false
+                withTimeout(20_000) { index.gate!!.awaitWrites() }
+                mock.contentUnreachable = true
+                assertFailsWith<EngineRefusesWrites> { index.putIfNewer(docs[2]) }
+                mock.contentUnreachable = false
+                withTimeout(20_000) { index.gate!!.awaitWrites() }
+                assertEquals(2, index.count(EventQuery(kinds = listOf(30_382))), "neither was stored")
+                assertTrue(index.putIfNewer(docs[2]))
+            }
+        }
+        mock.stop()
+    }
+
+    @Test
+    fun `under a writer lock an engine that cannot prove a removal refuses it in bounded time`() =
+        runBlocking {
+            open()
+            answer = { throw IllegalStateException("vespa probe 504") }
+            assertFailsWith<EngineRefusesWrites> { withContext(WriterLockHeld) { gate.proveRemoved() } }
+            answer = { whole() }
+            withContext(WriterLockHeld) { gate.proveRemoved() }
         }
 
     private companion object {

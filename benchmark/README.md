@@ -3515,18 +3515,28 @@ longer needs a caveat: with nodelay the proxy hop costs ~0.5ms, not 45.
 
 ### Address-keying and the id paths (analysis, verified against the code)
 
-`VESPA_ADDRESS_KEYED` is opt-in and default-off. What it changes for id work:
+A store that starts empty is address-keyed. What it changes for id work:
 
 - **Stage B dedup is identical in both modes** — 500-id chunks always exceed
   `ID_GET_FANOUT`, so they ride the search stack either way, and the `id`
   attribute resolves docs at any docid. Nothing in this A/B moves.
-- **Point reads get slower under address-keying**: `isPureIdLookup` is gated
-  on `!addressKeyed`, so even a single-id REQ routes through `/search/`
-  (~35–55% slower than the direct get, per the optimization notes above).
+- **A replaceable's point read is slower**: a lookup by id is a document GET at the event id, and only what
+  is not there, a replaceable among it, is searched for. One node, 8.763.13, 2026-12-29, 300 events each through
+  the store, medians of the last of three rounds, id-keyed against address-keyed:
+
+  | | event ids | addresses |
+  |---|---:|---:|
+  | replace an addressable event, one at a time | 12.58 ms | **6.85 ms** |
+  | first version of one | 6.58 ms | 6.70 ms |
+  | insert a note | 5.31 ms | 5.40 ms |
+  | re-insert a stored addressable | 2.26 ms | 2.36 ms |
+  | look up a note by id | 1.22 ms | 1.07 ms |
+  | look up an addressable by id | **1.10 ms** | 2.54 ms |
+
 - **Stage D gets cheaper**: supersession becomes one conditional put per event
   (engine-side test-and-set, no read at all) — already the cheapest exact
   "do I hold this address and is mine newer" (§2c measured it at 1,940 ev/s
-  vs 1,569 for read-then-supersede on draft churn). In default mode stage D's
+  vs 1,569 for read-then-supersede on draft churn). Id-keyed, stage D's
   version reads are per-(kind, author-chunk) queries that return few docs —
   a different shape from stage B's 99%-hit id sets, and not the bottleneck
   the ingest stage timings point at (`dedup 88.4s  versions 10.5s`).
@@ -3756,7 +3766,7 @@ crash durability, and feed concurrency, already tuned for mixed read/write load 
 **What is left.** The fixed cost is one HTTP/2 request plus one messagebus message per document.
 Three things reduce it, none of them a setting:
 - Fewer operations per event. Superseding a replaceable or addressable event is a search, a put
-  and a remove by default; `VESPA_ADDRESS_KEYED=1` makes it one conditional put. The live-relay
+  and a remove on an id-keyed store; address-keyed (what a new store is) it is one conditional put. The live-relay
   slice cannot price this (it holds only current versions), and the mode changes how ids are
   looked up.
 - More than one document per request: measured in the next section, and the largest of the three.

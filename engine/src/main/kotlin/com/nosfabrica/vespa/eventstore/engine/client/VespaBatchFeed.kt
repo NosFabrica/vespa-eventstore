@@ -153,14 +153,15 @@ internal class VespaBatchFeed(
         return refused.map { it.first } to unconfirmed.map { it.first }
     }
 
-    /** [putAllIfStored], where a put also CREATES its document when there is none: newest-wins ([VespaEventIndex.putAllIfNewer]). */
+    /** [putAllIfStored], where a put can also [create] its document when there is none: newest-wins ([VespaEventIndex.putAllIfNewer]). */
     suspend fun putAllIfNewer(
         docs: List<EventDoc>,
         docId: (EventDoc) -> String,
         body: (EventDoc) -> String,
         condition: (EventDoc) -> String,
+        create: Boolean,
     ): Pair<List<EventDoc>, List<EventDoc>> {
-        val failures = sendAllAnswered(docs, ::weightOf) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition), create = true) }
+        val failures = sendAllAnswered(docs, ::weightOf) { batch -> operations(batch.map(docId), batch.map(body), batch.map(condition), create = create) }
         val (refused, unconfirmed) = failures.partition { it.second == CONDITION_FAILED }
         return refused.map { it.first } to unconfirmed.map { it.first }
     }

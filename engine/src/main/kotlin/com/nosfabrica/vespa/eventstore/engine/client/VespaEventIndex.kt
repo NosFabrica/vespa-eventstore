@@ -39,6 +39,7 @@ import com.nosfabrica.vespa.eventstore.engine.VersionCensus
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.VespaApp
+import com.nosfabrica.vespa.eventstore.engine.async.PUT_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
 import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
@@ -282,8 +283,8 @@ class VespaEventIndex(
     private val tiePrefixQueries: Int = MAX_TIE_PREFIX_QUERIES,
     // The two knobs no test ever set by name, read from [tuning] like the rest.
     // Last, after [tiePrefixQueries], for the same reason it is.
-    /** Address-keyed storage (`VESPA_ADDRESS_KEYED`); see [addressKeyed]. */
-    private val addressKeyed: Boolean = tuning.addressKeyedOrEnv(),
+    /** Address-keyed storage (`VESPA_ADDRESS_KEYED`); see [keying]. */
+    addressKeyed: Boolean = tuning.addressKeyedOrEnv(),
     /** The hit ceiling for a query with no limit (`VESPA_UNBOUNDED_HITS`); see [hitsFor]. */
     private val unboundedHits: Int = tuning.unboundedHitsOrEnv(),
     /**
@@ -332,9 +333,11 @@ class VespaEventIndex(
     /**
      * How many documents of kinds this client has not read before one query asks for
      * ([DocumentBytes.PROBE]). Exposed, like [tiePrefixQueries], so a test of a read's shape need
-     * not first teach the client how large its documents are. Last.
+     * not first teach the client how large its documents are.
      */
     answerProbe: Int = DocumentBytes.PROBE,
+    /** Where replaceables are stored, for a store whose processes agree on it by a marker; else what [addressKeyed] says. Last. */
+    private val keying: DocumentKeying = DocumentKeying.fixed(addressKeyed),
 ) : EventIndex {
     /** What this client's document reads are sized by, and bounded by together. */
     private val documentBytes = DocumentBytes(probe = answerProbe)
@@ -482,20 +485,31 @@ class VespaEventIndex(
      */
     private val servingNodes = AtomicInteger(0)
 
-    // ADDRESS-KEYED mode (VESPA_ADDRESS_KEYED=1, the [addressKeyed] parameter):
-    // replaceable/addressable events are stored under their NIP-01 address as
-    // the document id, so the engine enforces newest-wins with a conditional put
-    // (see [putIfNewer]) instead of the client's read-then-supersede. Regular
-    // events stay id-keyed. Default OFF. When ON, id lookups can no longer ride
-    // the document-API get, so they route through the `id`-attribute search,
-    // which finds both.
+    // ADDRESS-KEYED ([DocumentKeying.Stage.ADDRESS]): a replaceable or addressable
+    // event is stored under its NIP-01 address as the document id, so the engine
+    // enforces newest-wins with a conditional put (see [putIfNewer]) instead of
+    // the client's read-then-supersede, and the bulk path skips its version reads.
+    // Regular events stay at their event id. An id lookup tries the document
+    // there, and asks the `id` attribute, which finds both, only for what is not.
+    // A store being moved from one to the other is [DocumentKeying.dual].
 
-    // Under address-keying the engine enforces newest-wins (conditional put), so
-    // the bulk path skips its version-read stage and calls putIfNewer instead.
-    override val supersedesViaPut: Boolean get() = addressKeyed
+    override val supersedesViaPut: Boolean get() = keying.stage == DocumentKeying.Stage.ADDRESS
 
-    /** The document id for [doc]: its address when address-keyed and replaceable, else its event id. */
-    private fun docIdOf(doc: EventDoc): String = if (addressKeyed) doc.addressOrNull() ?: doc.id else doc.id
+    /** Whether every event is at its event id, so that a document GET answers for an id. */
+    private val idKeyed: Boolean get() = keying.stage == DocumentKeying.Stage.EVENT_ID
+
+    /** The document id [doc] is WRITTEN under: its address when replaceables are stored there, else its event id. */
+    private fun docIdOf(doc: EventDoc): String = if (keying.writesAddresses) doc.addressDocId() ?: doc.id else doc.id
+
+    /**
+     * [DocumentKeying.refresh] for what depends on the answer. A closed gate is waited out, or refused, HERE, as the
+     * operation itself would be, and not by the one asking the marker for everybody.
+     */
+    private suspend fun askKeying(writing: Boolean = false) {
+        if (keying.isCurrent(writing)) return
+        gate?.admitRead(whole = false)
+        keying.refresh(strict = true, writing)
+    }
 
     // ---- get / put / remove -------------------------------------------------
 
@@ -545,13 +559,21 @@ class VespaEventIndex(
         // never reaches a url: kind-5 targets arrive here having passed only
         // quartz's length check.
         if (!Hex.isHexKey(id)) return null
-        // Address-keyed replaceables aren't at the id docid; resolve by the id
-        // attribute instead (finds regular AND replaceable).
-        if (addressKeyed) return searchById(id)
+        askKeying()
+        // Not at its event id: a replaceable is at its address, and the id attribute says which.
+        return getAt(id) ?: if (idKeyed) null else searchById(id)
+    }
+
+    /** The document whose id is the event id [id], or null when there is none there. */
+    private suspend fun getAt(
+        id: String,
+        onBytes: (Long) -> Unit = {},
+    ): EventDoc? {
         gate?.admitRead(whole = false)
         val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return null
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
+        onBytes(resp.size)
         return resp.decode(VESPA_JSON, DocEnvelope.serializer()).fields?.toDoc(withNearState = true)
     }
 
@@ -561,7 +583,12 @@ class VespaEventIndex(
      * for a read that drops them. Counted against [documentBytes], like any document read.
      */
     private suspend fun getEvent(id: String): EventDoc? {
-        if (addressKeyed) return searchById(id)
+        askKeying()
+        return getEventAt(id) ?: if (idKeyed) null else searchById(id)
+    }
+
+    /** [getEvent] of the document whose id is the event id [id], or null when there is none there. */
+    private suspend fun getEventAt(id: String): EventDoc? {
         gate?.admitRead(whole = false)
         val resp =
             documentBytes.inFlight(EVENT_GET_KEY, 1) {
@@ -578,8 +605,8 @@ class VespaEventIndex(
      * `fieldSet=event:id`: the same GET, the same answers (a real 404 is absent, a 200 whose id
      * field is set is stored, anything else is refused), but only the id comes back. A whole
      * document is its search columns, stems and near arrays as well, and its tags parsed into a
-     * tree (a stored kind 3 is 50-500 KB of them), all to answer one bit. Not for an
-     * address-keyed index, whose replaceables are not at the id docid.
+     * tree (a stored kind 3 is 50-500 KB of them), all to answer one bit. Alone it does not
+     * answer for a replaceable stored at its address.
      *
      * Proton skips the document-store read for it: `pubkey` is an attribute (`id` no longer is,
      * [IdWords]; the measurement below was taken on it when it was), and a field set held
@@ -591,10 +618,12 @@ class VespaEventIndex(
      * GET; per small duplicate 2.29, 2.27, 2.46 and 2.27 ms (benchmark/README.md §2bc). `[none]`
      * is no alternative: Vespa answers it 404 for a stored document.
      */
-    private suspend fun stored(id: String): Boolean {
-        if (!Hex.isHexKey(id)) return false
+    private suspend fun stored(id: String): Boolean = Hex.isHexKey(id) && storedAt(id)
+
+    /** [stored], of any document id: an address too. */
+    private suspend fun storedAt(docId: String): Boolean {
         gate?.admitRead(whole = false)
-        val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(id)}?fieldSet=$EVENT_DOCTYPE:pubkey")
+        val resp = http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/${docIdSegment(docId)}?fieldSet=$EVENT_DOCTYPE:pubkey")
         if (resp.statusCode() == 404 && isAbsentDocument(resp.body())) return false
         require(resp.statusCode() < 400) { "vespa get ${resp.statusCode()}: ${resp.body().take(300)}" }
         // [get]'s null for a 200 with no document in it: every stored event has an author.
@@ -613,13 +642,19 @@ class VespaEventIndex(
      * thousands of tags are neither read, sent nor parsed. The answers are [get]'s: a real 404 is
      * absent, a 200 is stored, anything else is refused.
      *
-     * Address-keyed, an id is not a docid, so each is resolved by the id attribute as [get]
-     * resolves it, whole, and stripped: no attribute-only summary carries kind and author.
+     * Address-keyed, a replaceable is not at its event id: those not found there are read together by
+     * the id attribute, without their bodies, and stripped: no attribute-only summary carries kind and author.
      */
     override suspend fun stubs(ids: List<String>): List<EventDoc> {
         val hexes = ids.distinct().filter(Hex::isHexKey)
-        if (addressKeyed) return hexes.mapBounded(STUB_GET_FANOUT) { searchById(it)?.removalStub(withDTag = true) }.filterNotNull()
-        return hexes.mapBounded(STUB_GET_FANOUT) { stub(it) }.filterNotNull()
+        askKeying()
+        val at = hexes.mapBounded(STUB_GET_FANOUT) { stub(it) }.filterNotNull()
+        if (idKeyed) return at
+        // One found at its event id with a `d` tag to it is being moved: read again below, since a removal needs the tag.
+        val whole = at.filterNot { it.kind.isAddressable() }
+        val found = whole.mapTo(HashSet()) { it.id }
+        val elsewhere = hexes.filter { it !in found }.chunked(HYDRATE_CHUNK)
+        return whole + elsewhere.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.flatten().mapNotNull { it.toDoc()?.removalStub(withDTag = true) }
     }
 
     /** One id's [removalStub] off the document API, or null when it is not stored. */
@@ -728,7 +763,19 @@ class VespaEventIndex(
 
     private fun removeOp(id: String) = feed.client.remove(DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, id), feedParams())
 
+    /** [doc] removed from its address, only while the address still holds it: by now a newer version may be there. */
+    private fun removeAtAddressOp(doc: EventDoc) =
+        feed.client.remove(
+            DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, checkNotNull(doc.addressDocId())),
+            feedParams().testAndSetCondition(storedCondition(doc)),
+        )
+
+    /** Whether a [put] of [doc] is a newest-wins one: at an address a newer version may be there, from a writer this one never read. */
+    private fun putsConditionally(doc: EventDoc) = keying.writesAddresses && doc.addressOrNull() != null && Hex.isHexKey(doc.id)
+
     override suspend fun put(doc: EventDoc) {
+        askKeying(writing = true)
+        if (putsConditionally(doc)) return putAll(listOf(doc))
         if (putDirect(doc)) return
         awaitPuts(listOf(doc), listOf(feed.send { putOp(doc) }))
     }
@@ -831,6 +878,18 @@ class VespaEventIndex(
      * is why every operation here is handed over through [VespaFeed.sendAll].
      */
     override suspend fun putAll(docs: List<EventDoc>) {
+        askKeying(writing = true)
+        val (contested, plain) = docs.partition(::putsConditionally)
+        // One version of each address: what the newest-wins puts of them all would leave.
+        contested
+            .groupBy { it.addressDocId() }
+            .values
+            .map { versions -> versions.minWith(EventDoc.NEWEST_FIRST) }
+            .let { putAtAddresses(it) }
+        if (plain.isNotEmpty()) putAllAt(plain)
+    }
+
+    private suspend fun putAllAt(docs: List<EventDoc>) {
         // Batched first when it is on: whatever it does not confirm stored goes the feed client's
         // way below, which keeps that path's retries and schema-fallback net for those documents.
         // A lone document too: the batch handler answers a feed block at once (EngineRefusesWrites),
@@ -874,14 +933,95 @@ class VespaEventIndex(
      * address-keying is off or the doc is not replaceable.
      */
     override suspend fun putIfNewer(doc: EventDoc): Boolean {
-        val address = doc.addressOrNull()
-        if (!addressKeyed || address == null) return super.putIfNewer(doc)
+        askKeying(writing = true)
+        val address = doc.addressDocId()
+        if (!supersedesViaPut || address == null) return super.putIfNewer(doc)
         // The id is interpolated into the engine condition, so it obeys the
         // module's injection rule (64-hex before it reaches an expression).
         // A non-hex id from a direct caller falls back to the default, which
         // builds no expression from it.
         if (!Hex.isHexKey(doc.id)) return super.putIfNewer(doc)
+        return putAtAddress(doc, address)
+    }
 
+    /**
+     * The newest-wins put of [doc] at [address], alone; true when it was written.
+     *
+     * Under a gate it first asks to REPLACE only: that has to see the stored version, so it is safe whatever node is gone,
+     * and it is all an ordinary replacement costs. Refused, there is a newer version, or none, or one that cannot be seen,
+     * and it is told to create only where there is none ([absentAt]). Not merely while every node is there: Vespa sends an
+     * operation again when its node dies under it, and that one then finds nothing.
+     */
+    private suspend fun putAtAddress(
+        doc: EventDoc,
+        address: String,
+    ): Boolean {
+        val gate = gate ?: return putAtAddress(doc, address, create = true)
+        if (putAtAddress(doc, address, create = false)) return true
+        return gate.absentAt(listOf(doc)).isNotEmpty() && putAtAddress(doc, address, create = true)
+    }
+
+    /** Which of [docs] have no document at their address, for certain: looked up, and no node was missing after that. */
+    private suspend fun EngineGate.absentAt(docs: List<EventDoc>): List<EventDoc> {
+        val found =
+            try {
+                if (keying.dual) emptyMap() else newestAt(docs)
+            } catch (e: PartialAnswer) {
+                // A GET each, then: a node that is gone is for [EngineGate.proveAbsent] to say, as a refusal a caller knows.
+                emptyMap()
+            }
+        val absent =
+            docs
+                .mapBounded(ID_GET_FANOUT) { doc ->
+                    val newest = found[doc.id]
+                    val there =
+                        when {
+                            // Looked for, and nothing: as good as the GET's 404.
+                            newest == null && doc.id in found -> false
+
+                            newest != null && DocRef.NEWEST_FIRST.compare(newest, DocRef(doc.id, doc.createdAt)) <= 0 -> true
+
+                            else -> storedAt(checkNotNull(doc.addressDocId()))
+                        }
+                    doc.takeIf { !there }
+                }.filterNotNull()
+        if (absent.isNotEmpty()) proveAbsent()
+        return absent
+    }
+
+    /**
+     * The newest version stored at the address of each of [docs], by the doc's id, null where there is none, off one
+     * attribute-only read for many: a GET each cost a batch of 10,000 two seconds more than its puts. Only what is worth a
+     * query of its own is in the answer. Not while a store is moved, when it would find what is still at an event id.
+     */
+    private suspend fun newestAt(docs: List<EventDoc>): Map<String, DocRef?> {
+        val out = HashMap<String, DocRef?>()
+        val (addressable, replaceable) = docs.partition { it.kind.isAddressable() }
+        for ((kind, some) in replaceable.groupBy { it.kind }) {
+            if (some.size < SHARED_LOOKUP) continue
+            val held = versionCensus(kind, some.map { it.pubkey }.distinct())
+            some.associateTo(out) { it.id to held[it.pubkey]?.newest }
+        }
+        // An empty `d` is no term to ask by.
+        val byAuthor = addressable.filter { it.dTagOrEmpty().isNotEmpty() }.groupBy { it.kind to it.pubkey }.filterValues { it.size >= SHARED_LOOKUP }
+        byAuthor.entries
+            .toList()
+            .mapBounded(QUERY_FANOUT) { (address, some) ->
+                val held = HashMap<String, DocRef>()
+                visitIds(EventQuery(kinds = listOf(address.first), authors = listOf(address.second), tags = mapOf("d" to some.map { it.dTagOrEmpty() }), complete = true), withDTag = true) { page ->
+                    for (ref in page) held.merge(ref.dTag.orEmpty(), ref) { x, y -> minOf(x, y, DocRef.NEWEST_FIRST) }
+                    true
+                }
+                some.map { it.id to held[it.dTagOrEmpty()] }
+            }.forEach { out.putAll(it) }
+        return out
+    }
+
+    private suspend fun putAtAddress(
+        doc: EventDoc,
+        address: String,
+        create: Boolean,
+    ): Boolean {
         // Same write-side near-column net as [awaitPuts]; this path builds its
         // own operation (the test-and-set condition), so it carries its own.
         suspend fun attempt(): Result =
@@ -890,7 +1030,7 @@ class VespaEventIndex(
                     feed.client.put(
                         DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, address),
                         doc.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable),
-                        feedParams().createIfNonExistent(true).testAndSetCondition(newerCondition(doc)),
+                        feedParams().createIfNonExistent(create).testAndSetCondition(newerCondition(doc)),
                     )
                 }.await()
         var refusals = 0
@@ -922,24 +1062,55 @@ class VespaEventIndex(
      * lost, and then the second put finds itself stored and loses: still stored by this call, so it is counted.
      */
     override suspend fun putAllIfNewer(docs: List<EventDoc>): Set<String> {
-        val batches = batchFeed
-        if (!addressKeyed || batches == null || docs.size < 2) return super.putAllIfNewer(docs)
-        val (batched, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+        askKeying(writing = true)
+        if (!supersedesViaPut || batchFeed == null || docs.size < 2) return super.putAllIfNewer(docs)
+        val (addressed, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+        return putAtAddresses(addressed) + if (others.isEmpty()) emptySet() else super.putAllIfNewer(others)
+    }
+
+    /** [docs], replaceables at distinct addresses with hex ids, each put at its address if it wins there: the ids stored. */
+    private suspend fun putAtAddresses(docs: List<EventDoc>): Set<String> {
+        if (docs.isEmpty()) return emptySet()
+
+        suspend fun oneByOne(some: List<EventDoc>) = some.mapBounded(PUT_FANOUT) { doc -> doc.id.takeIf { putAtAddress(doc, checkNotNull(doc.addressDocId())) } }.filterNotNullTo(HashSet())
+        val batches = batchFeed ?: return oneByOne(docs)
+        val gate = gate ?: return putBatchAtAddresses(batches, docs, create = true, ::oneByOne)
+        // As [putAtAddress], a chunk at a time.
+        val stored = HashSet<String>()
+        for (chunk in docs.chunked(PROVEN_CHUNK)) {
+            // Moving a store, nearly every address is still empty: asked first, or each page is sent twice.
+            val empty = if (keying.dual) gate.absentAt(chunk) else emptyList()
+            if (empty.isNotEmpty()) stored += putBatchAtAddresses(batches, empty, create = true, ::oneByOne)
+            val rest = if (empty.isEmpty()) chunk else chunk - empty.toSet()
+            if (rest.isEmpty()) continue
+            stored += putBatchAtAddresses(batches, rest, create = false, ::oneByOne)
+            val absent = gate.absentAt(rest.filter { it.id !in stored })
+            if (absent.isNotEmpty()) stored += putBatchAtAddresses(batches, absent, create = true, ::oneByOne)
+        }
+        return stored
+    }
+
+    private suspend fun putBatchAtAddresses(
+        batches: VespaBatchFeed,
+        docs: List<EventDoc>,
+        create: Boolean,
+        oneByOne: suspend (List<EventDoc>) -> Set<String>,
+    ): Set<String> {
         val (lost, unconfirmed) =
             batchWrite {
                 batches.putAllIfNewer(
-                    batched,
-                    docId = ::docIdOf,
+                    docs,
+                    docId = { checkNotNull(it.addressDocId()) },
                     body = { it.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable) },
                     condition = ::newerCondition,
+                    create = create,
                 )
             }
-        val stored = batched.mapTo(HashSet()) { it.id }
+        val stored = docs.mapTo(HashSet()) { it.id }
         lost.forEach { stored -= it.id }
         unconfirmed.forEach { stored -= it.id }
-        if (others.isNotEmpty()) stored += super.putAllIfNewer(others)
         if (unconfirmed.isNotEmpty()) {
-            val put = super.putAllIfNewer(unconfirmed)
+            val put = oneByOne(unconfirmed)
             stored += put
             val refused = unconfirmed.map { it.id }.filter { it !in put }
             refused.chunked(FEED_CHUNK).forEach { stored += existingIds(it) }
@@ -970,6 +1141,19 @@ class VespaEventIndex(
      * drops with a success, as it does for [putAll]. It was about to be swept.
      */
     override suspend fun putAllIfStored(docs: List<EventDoc>): Set<String> {
+        askKeying()
+        if (!keying.dual) return putAllIfStoredAt(docs, ::docIdOf)
+        // Not moved yet, or moved: the address first, then the event id for what is not there.
+        val (addressed, others) = docs.partition { it.addressOrNull() != null }
+        val moved = if (addressed.isEmpty()) emptySet() else putAllIfStoredAt(addressed) { checkNotNull(it.addressDocId()) }
+        val rest = others + addressed.filter { it.id !in moved }
+        return if (rest.isEmpty()) moved else moved + putAllIfStoredAt(rest) { it.id }
+    }
+
+    private suspend fun putAllIfStoredAt(
+        docs: List<EventDoc>,
+        docId: (EventDoc) -> String,
+    ): Set<String> {
         // The id is interpolated into the engine condition, so it must be 64
         // hex before it reaches an expression; a stored event's id always is,
         // so anything else is simply not stored.
@@ -982,7 +1166,7 @@ class VespaEventIndex(
                     batchWrite {
                         batches.putAllIfStored(
                             eligible,
-                            docId = ::docIdOf,
+                            docId = docId,
                             body = { it.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable) },
                             condition = ::storedCondition,
                         )
@@ -1000,7 +1184,7 @@ class VespaEventIndex(
                 val params = if (handedBack) fallbackParams(pending.size) else feedParams()
                 // Handed over through sendAll like every feed operation: past the client's
                 // throttle window a hand-over sleeps on its thread, which was the caller's here.
-                val ops = feed.sendAll(pending) { ifStoredOp(it, params) }
+                val ops = feed.sendAll(pending) { ifStoredOp(it, docId(it), params) }
                 val refused = ArrayList<EventDoc>()
                 var failure: Throwable? = null
                 // Every op is awaited before anything is thrown: they are in
@@ -1029,9 +1213,10 @@ class VespaEventIndex(
 
     private fun ifStoredOp(
         doc: EventDoc,
-        params: OperationParameters = feedParams(),
+        docId: String,
+        params: OperationParameters,
     ) = feed.client.put(
-        DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, docIdOf(doc)),
+        DocumentId.of(EVENT_NAMESPACE, EVENT_DOCTYPE, docId),
         doc.feedJson(includeNear = fallbacks.nearFieldsAvailable, includeEdge = feedsEdge(), includeStem = fallbacks.stemFieldsAvailable),
         params.testAndSetCondition(storedCondition(doc)),
     )
@@ -1040,10 +1225,10 @@ class VespaEventIndex(
     private fun storedCondition(doc: EventDoc): String = "event.id == \"${doc.id}\""
 
     override suspend fun remove(id: String) {
-        // Under address-keying the doc may live at an address docid, so resolve
-        // it before removing.
-        val docId = if (addressKeyed) get(id)?.let { docIdOf(it) } ?: id else id
-        feed.send { removeOp(docId) }.await()
+        askKeying()
+        // At its address, a document is found by the event it holds.
+        if (!idKeyed) return removeAll(listOf(id))
+        removeDocIds(listOf(id))
     }
 
     /** All removes in flight together over HTTP/2, like [putAll]. */
@@ -1052,26 +1237,186 @@ class VespaEventIndex(
         // id, so a raw removeOp(id) would silently miss them: each docid has to
         // come off its document. ONE `id in (…)` per [HYDRATE_CHUNK] ids reads
         // them — the id attribute finds address-keyed and id-keyed documents
-        // alike — where this used to resolve each id the way remove() does,
+        // alike — where this used to resolve each id the way remove() did,
         // one search per id (the expiry sweep paid 50 for 50 expired notes,
         // inside its writer-lock hold). Headers: no attribute-only
         // summary carries kind, pubkey and the d tag, which an address needs.
-        // An id that is no longer stored resolves to nothing, as remove()'s
-        // removeOp of a missing docid did nothing.
-        if (addressKeyed) {
+        // An id that is no longer stored resolves to nothing, as a removeOp of
+        // a missing docid does nothing.
+        askKeying()
+        if (!idKeyed) {
             val chunks = ids.distinct().chunked(HYDRATE_CHUNK)
             val docs = chunks.mapBounded(QUERY_FANOUT) { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.flatten().mapNotNull { it.toDoc() }
             if (docs.isNotEmpty()) removeDocs(docs)
             return
         }
-        ids.chunked(FEED_CHUNK).forEach { chunk -> feed.sendAll(chunk, ::removeOp).forEach { it.await() } }
+        removeDocIds(ids)
     }
 
-    /** Bulk remove with the docs in hand: the docid comes straight from each doc, so no address-keyed resolve-by-get per id. Chunked like [putAll]. */
+    private suspend fun removeDocIds(ids: List<String>) = ids.chunked(FEED_CHUNK).forEach { chunk -> awaitRemoved(feed.sendAll(chunk, ::removeOp)) }
+
+    /** Every removal of a document ends here: answered, and then proven to have reached every node ([EngineGate.proveRemoved]). */
+    private suspend fun awaitRemoved(removals: List<CompletableFuture<Result>>) {
+        removals.forEach { it.await() }
+        if (removals.isNotEmpty()) gate?.proveRemoved()
+    }
+
+    /**
+     * Bulk remove with the docs in hand: the docid comes straight from each doc, so no address-keyed resolve-by-get per id.
+     * Chunked like [putAll]. While a store is moved a version may be at its event id, at its address or at both, and the
+     * event id goes FIRST: the mover, finding it gone, takes its own copy back ([moveToAddresses]).
+     */
     override suspend fun removeDocs(docs: List<EventDoc>) {
+        askKeying()
+        if (idKeyed) return removeDocIds(docs.map { it.id })
+        val (addressed, others) = docs.partition { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+        removeDocIds(if (keying.dual) docs.map { it.id } else others.map { it.addressDocId() ?: it.id })
+        removeAtAddresses(addressed)
+    }
+
+    private suspend fun removeAtAddresses(docs: List<EventDoc>) =
         docs.chunked(FEED_CHUNK).forEach { chunk ->
-            feed.sendAll(chunk) { removeOp(docIdOf(it)) }.forEach { it.await() }
+            // conditionNotMet is an answer, not a failure: the address holds another event, or none.
+            awaitRemoved(feed.sendAll(chunk, ::removeAtAddressOp))
         }
+
+    /**
+     * Moves every replaceable and addressable event still stored under its event id to its address, once through the
+     * corpus: how many it moved, and how many it met. For [AddressKeyMigration], which owns the rules this relies on:
+     * every process on this Vespa is at [DocumentKeying.Stage.MOVING], and only one runs this ([proceed] throws when that
+     * is no longer known).
+     *
+     * A page is copied, then given [settleMillis], then removed from the event ids. The wait is for searches already
+     * running: one that passed over the copy before it was there would otherwise find neither. A read meets both
+     * meanwhile, and serves one ([searchRoot]). An event whose old document is GONE by then was deleted or superseded
+     * under the move, so its copy goes too: whoever did it removed the event id before the address ([removeDocs]), so one
+     * of the two always sees the other's work. That takes a mover that lives to look, and a page may wait behind others
+     * for much longer than [settleMillis]; so [pending] is told of a page before it is copied, and what a dead mover left
+     * there is for [takeBackCopies].
+     */
+    internal suspend fun moveToAddresses(
+        settleMillis: Long,
+        pending: PendingCopies,
+        proceed: () -> Unit,
+        onMoved: suspend (met: Long, moved: Long) -> Unit,
+    ): Pair<Long, Long> {
+        check(keying.stage == DocumentKeying.Stage.MOVING) { "this process is at ${keying.stage}, not MOVING" }
+        val met = AtomicLong()
+        val moved = AtomicLong()
+        coroutineScope {
+            val slots = Channel<Int>(MOVE_PAGES).apply { repeat(MOVE_PAGES) { trySend(it) } }
+            val working = Semaphore(MOVE_WORKING)
+
+            suspend fun move(ids: List<String>) {
+                val slot = slots.receive()
+                launch {
+                    try {
+                        met.addAndGet(ids.size.toLong())
+                        moved.addAndGet(movePage(ids, settleMillis, pending, slot, proceed, working).toLong())
+                    } finally {
+                        slots.trySend(slot)
+                    }
+                    onMoved(met.get(), moved.get())
+                }
+            }
+            // Full pages: a visit hands over a few dozen at a time, and each page is a wait of [settleMillis] whatever it holds.
+            var waiting = ArrayList<String>(MOVE_PAGE)
+            visits.pages(ID_KEYED_REPLACEABLES, "$EVENT_DOCTYPE:pubkey") { documents ->
+                for (document in documents) {
+                    waiting += document.id.substringAfterLast(":")
+                    if (waiting.size == MOVE_PAGE) {
+                        move(waiting)
+                        waiting = ArrayList(MOVE_PAGE)
+                    }
+                }
+                true
+            }
+            if (waiting.isNotEmpty()) move(waiting)
+        }
+        return met.get() to moved.get()
+    }
+
+    /** [getAt], counted against [documentBytes]: whole follow lists, up to [MOVE_WORKING] times [ID_GET_FANOUT] at once. */
+    private suspend fun getToMove(id: String): EventDoc? = documentBytes.inFlight(MOVE_GET_KEY, 1) { getAt(id) { bytes -> documentBytes.learn(MOVE_GET_KEY, 1, bytes) } }
+
+    /** How many of [ids] this took from their event ids. */
+    private suspend fun movePage(
+        ids: List<String>,
+        settleMillis: Long,
+        pending: PendingCopies,
+        slot: Int,
+        proceed: () -> Unit,
+        working: Semaphore,
+    ): Int {
+        // Stubs from here on: the documents are not held through the wait.
+        val moving = ArrayList<EventDoc>()
+        val copies = ArrayList<EventDoc>()
+        gate?.awaitWrites()
+        working.withPermit {
+            // Read now, not off the visit: what it says is as old as the page, and the event may be gone since.
+            val docs = ids.mapBounded(ID_GET_FANOUT) { getToMove(it) }.filterNotNull().filter { it.addressOrNull() != null && Hex.isHexKey(it.id) }
+            docs.mapTo(moving) { it.removalStub(withDTag = true) }
+            // An older version of an address in the same page has nothing to win: only its old document goes.
+            val newest = docs.groupBy { it.addressDocId() }.values.map { versions -> versions.minWith(EventDoc.NEWEST_FIRST) }
+            proceed()
+            if (newest.isNotEmpty()) pending.begin(slot, newest.map { it.id })
+            proceed()
+            val copied = putAtAddresses(newest)
+            newest.filter { it.id in copied }.mapTo(copies) { it.removalStub(withDTag = true) }
+        }
+        if (moving.isEmpty()) return 0
+        delay(settleMillis)
+        return working.withPermit {
+            val still = moving.mapBounded(ID_GET_FANOUT) { doc -> doc.id.takeIf { stored(it) } }.filterNotNullTo(HashSet())
+            proceed()
+            removeAtAddresses(copies.filter { it.id !in still })
+            // Before the originals go: from here on, one that is missing says nothing of a deletion.
+            pending.end(slot)
+            removeDocIds(still.toList())
+            still.size
+        }
+    }
+
+    /**
+     * Takes back the copies a mover that died left of [ids], where the original was deleted or superseded since. Only what
+     * is at the address, never the event id: with one copy of a document, an original on a node that is down looks
+     * deleted, and the next pass copies it again once it is back.
+     */
+    internal suspend fun takeBackCopies(ids: List<String>) {
+        val gone = ids.mapBounded(ID_GET_FANOUT) { id -> id.takeIf { !stored(it) } }.filterNotNull()
+        val copies = gone.chunked(HYDRATE_CHUNK).flatMap { hydrateChunk(it, acceptsPartial = false, headersOnly = true) }.mapNotNull { it.toDoc() }
+        removeAtAddresses(copies.filter { it.addressOrNull() != null })
+    }
+
+    /** The events being copied to their addresses, as a mover that dies leaves them to the next. */
+    internal interface PendingCopies {
+        /** Stored before the first copy; [slot] is one of [MOVE_PAGES], used by one page at a time. */
+        suspend fun begin(
+            slot: Int,
+            ids: List<String>,
+        )
+
+        suspend fun end(slot: Int)
+    }
+
+    /**
+     * Whether an event is stored at its address, asked of the newest few of the common replaceable kinds; null when there
+     * are none to ask. Only a document FOUND there says yes: one missing at its event id may just have been replaced.
+     */
+    internal suspend fun holdsAddressKeys(): Boolean? {
+        val newest = search(EventQuery(kinds = COMMON_REPLACEABLES, limit = KEYING_SAMPLE, headersOnly = true))
+        if (newest.isEmpty()) return null
+        return newest.any { doc -> doc.addressDocId()?.let { docIdSegment(it) }?.let { http.get("${documentEndpoint()}/document/v1/$EVENT_NAMESPACE/$EVENT_DOCTYPE/docid/$it?fieldSet=$EVENT_DOCTYPE:pubkey").statusCode() == 200 } == true }
+    }
+
+    /** Whether nothing is stored: a visit, which stops at the first document, then a complete count, which asks the index too. */
+    internal suspend fun isEmpty(): Boolean {
+        var empty = true
+        visits.pages(EVENT_DOCTYPE, "$EVENT_DOCTYPE:pubkey") { documents ->
+            empty = documents.isEmpty()
+            empty
+        }
+        return empty && count(EventQuery()) == 0
     }
 
     // ---- recall -------------------------------------------------------------
@@ -1094,7 +1439,8 @@ class VespaEventIndex(
     override suspend fun existingIds(ids: List<String>): Set<String> {
         // ONE id is a key lookup, whoever asks: the per-event insert's dup probe under the
         // writer lock, a bulk chunk of one, Deletions.sweepWalk's survivor check of one id.
-        if (ids.size == 1 && !addressKeyed) return ids[0].lowercase().let { if (stored(it)) setOf(it) else emptySet() }
+        askKeying()
+        if (ids.size == 1 && idKeyed) return ids[0].lowercase().let { if (stored(it)) setOf(it) else emptySet() }
         // Demotion first: a demoted client must not build (and discard) the
         // ~35KB YQL per chunk — super rides search(), which handles the
         // no-valid-ids case itself.
@@ -1183,7 +1529,7 @@ class VespaEventIndex(
      * THE PAGES ARE NOT ONE SNAPSHOT. For a `complete` read the proof of "everything" is two
      * counts: the walk must meet exactly as many distinct ids as the refused answer counted
      * (skipped under author sharding, where a bucket move can count one document in two
-     * clusters), and the id read must find every one of them. A write landing between the pages
+     * clusters, and while a store is moved to address keys, where an event is counted at both), and the id read must find every one of them. A write landing between the pages
      * can still keep both counts while changing the set, a replaced version whose new id the walk
      * passed above and whose old one it reached after the removal, so a caller that writes from
      * what it reads holds the writes of what it reads out for the read: the trust derive runs
@@ -1220,7 +1566,7 @@ class VespaEventIndex(
             page.forEach { ids += it.id }
             true
         }
-        if (query.complete && !authorClusters.sharded && ids.size.toLong() != counted) {
+        if (query.complete && !authorClusters.sharded && !keying.dual && ids.size.toLong() != counted) {
             throw MatchSetMoved(
                 "a read that must see everything walked ${ids.size} ids in pages where the engine counted $counted: the match set moved " +
                     "between the count and the walk, or $UNBOUNDED_HITS_HINT; refused rather than derived from",
@@ -1263,7 +1609,7 @@ class VespaEventIndex(
         val sizeKey = built.sizeKey
         val page = documentBytes.fit(sizedKey(sizeKey, headersOnly = true), minOf(HEADER_PAGE, unboundedHits))
         val answer = headerPages.withPermit { headers(built) { searchRootOnce(it, page, servedWhole = false) } }
-        val first = if (authorClusters.sharded) distinctHits(answer) else answer
+        val first = if (authorClusters.sharded || keying.dual) distinctHits(answer) else answer
         val counted = first.fields.totalCount.toLong()
         val firstDocs = first.headerDocs()
         // A hit without its document is a card the fold would miss.
@@ -2830,10 +3176,9 @@ class VespaEventIndex(
      * gets are N, so the bulk-insert dedup preload must stay on the search path.
      */
     private fun EventQuery.isPureIdLookup(): Boolean =
-        !addressKeyed && // address-keyed replaceables aren't at the id docid — route ids through search
-            // A present limit <= 0 is the "matches nothing" sentinel; only the
-            // search path implements it, so it must not take this shortcut.
-            (limit == null || limit > 0) &&
+        // A present limit <= 0 is the "matches nothing" sentinel; only the
+        // search path implements it, so it must not take this shortcut.
+        (limit == null || limit > 0) &&
             ids.isNotEmpty() && ids.size <= ID_GET_FANOUT &&
             idPrefix == null &&
             kinds.isEmpty() && authors.isEmpty() && owners.isEmpty() &&
@@ -2850,7 +3195,10 @@ class VespaEventIndex(
             // notSearch exclusion must take the search path to honor it.
             search == null && phrases.isEmpty() && notSearch.isEmpty() && ranking == null
 
-    /** Resolve [EventQuery.ids] through parallel document-API gets, then filter expiry, order, and cap like the search path. */
+    /**
+     * Resolve [EventQuery.ids] through parallel document-API gets, then filter expiry, order, and cap like the search path.
+     * What is not at its event id may be a replaceable at its address: ONE search over the id attribute asks for all of those.
+     */
     private suspend fun getByIds(query: EventQuery): List<EventDoc> {
         val hexes =
             query.ids
@@ -2859,14 +3207,24 @@ class VespaEventIndex(
                 .distinct()
         val docs =
             when {
-                hexes.isEmpty() -> return emptyList()
+                hexes.isEmpty() -> {
+                    return emptyList()
+                }
 
                 // The overwhelmingly common REQ-by-id is a SINGLE id: skip the
                 // fan-out machinery (its allocations matter at thousands of id
                 // lookups a second) and just get it.
-                hexes.size == 1 -> listOfNotNull(getEvent(hexes[0]))
+                hexes.size == 1 -> {
+                    listOfNotNull(getEvent(hexes[0]))
+                }
 
-                else -> hexes.mapBounded(ID_GET_FANOUT) { getEvent(it) }.filterNotNull()
+                else -> {
+                    askKeying()
+                    val at = hexes.mapBounded(ID_GET_FANOUT) { getEventAt(it) }.filterNotNull()
+                    val found = at.mapTo(HashSet()) { it.id }
+                    val elsewhere = if (idKeyed) emptyList() else hexes.filter { it !in found }
+                    if (elsewhere.isEmpty()) at else at + hydrate(elsewhere.map { VespaSummary(storedId = it) }, query.acceptsPartial).mapNotNull { it.toDoc() }
+                }
             }
         // NIP-40: never serve an event already expired at the query's cutoff —
         // the same guard EventYql emits as `expires_at > notExpiredAt`.
@@ -3607,7 +3965,8 @@ class VespaEventIndex(
         // walk, offered a peer ids that exist nowhere. It comes off the
         // document store (`id` is no attribute, [IdWords]), so a store keyed
         // by id, whose docid IS the id, does not ask for it.
-        val fieldSet = "$EVENT_DOCTYPE:" + (if (addressKeyed) "id," else "") + "created_at" + if (withDTag) ",tag_index" else ""
+        askKeying()
+        val fieldSet = "$EVENT_DOCTYPE:" + (if (idKeyed) "" else "id,") + "created_at" + if (withDTag) ",tag_index" else ""
         // THE ONE WALK NOTHING COULD SEE. Every other branch here is timed, and
         // this — the most expensive of them — was not: a document-API visit is
         // not a query, so it books no engine time against any caller on the
@@ -3639,13 +3998,19 @@ class VespaEventIndex(
                                 } else {
                                     null
                                 }
-                            DocRef(d.fields.id ?: d.id.substringAfterLast(":"), at, dTag)
+                            DocRef(d.fields.id ?: eventIdOf(d.id), at, dTag)
                         }
                     page.isEmpty() || onPage(page)
                 }
             }
         }
     }
+
+    /** The event id [documentId] is, asked of a store that was keyed by it when the walk began: at an address, it is no longer. */
+    private fun eventIdOf(documentId: String): String =
+        documentId.substringAfter("::").also {
+            if (it.contains(':')) throw MatchSetMoved("the store began to move to address keys during this walk, which did not ask for event ids; ask again")
+        }
 
     /** One [EventYql.buildIdTime] recall, decoded to [DocRef] and newest-first. */
     private suspend fun idTimeHits(
@@ -4316,12 +4681,12 @@ class VespaEventIndex(
     }
 
     /**
-     * [searchRootOnce], and under author sharding with a document met twice served once
+     * [searchRootOnce], and, under author sharding or while a store is moved to address keys, with a document met twice served once
      * ([distinctHits]). Vespa applies `hits` before the client can see the repeats, so a page that
      * came back FULL but shrank when deduplicated is asked again for more, until it holds [hits]
      * distinct documents or the engine runs out: a reader that stops on a short page would
      * otherwise stop early. Repeats exist only while a bucket move's old owner still holds copies
-     * ([BucketMove]); outside one, no page shrinks and nothing is asked twice.
+     * ([BucketMove]), or an event is on its way to its address ([moveToAddresses]); outside those, no page shrinks and nothing is asked twice.
      */
     private suspend fun searchRoot(
         vq: VespaQuery,
@@ -4331,8 +4696,11 @@ class VespaEventIndex(
         /** Whether [hits] was already sized by bytes ([inSizedChunks]): sent as asked. */
         sized: Boolean = false,
     ): SearchRoot {
+        keying.refresh(strict = false)
+        // Asked before and after: the stage may start while this read runs.
+        val repeats = authorClusters.sharded || keying.dual
         val first = if (sized) searchSized(vq, hits, limitless) else searchInBytes(vq, hits, limitless)
-        if (!authorClusters.sharded) return first
+        if (!repeats && !keying.dual) return first
         // Never past what the engine serves one request: an operator capping maxHits caps
         // [unboundedHits] with it, and a refetch over it would turn a short page into a 400.
         val ceiling = maxOf(hits, unboundedHits)
@@ -4754,7 +5122,7 @@ class VespaEventIndex(
             // One grouping root per content cluster under author sharding: merged before anything reads it.
             ?.let(GroupingResults::mergeRoots)
             // And any hits in the answer served once, as [searchRoot]'s are ([GroupingResults.distinctHits]).
-            ?.let { if (authorClusters.sharded) GroupingResults.distinctHits(it) else it }
+            ?.let { if (authorClusters.sharded || keying.dual) GroupingResults.distinctHits(it) else it }
             ?.also { root ->
                 // Before the coverage check, as in [searchRoot]: a node that did not answer is outside what coverage counts.
                 val errors = root["errors"]?.let { VESPA_JSON.decodeFromJsonElement(ListSerializer(SearchError.serializer()), it) }.orEmpty()
@@ -5086,6 +5454,33 @@ class VespaEventIndex(
 
         /** Concurrent document-API gets for a pure-id lookup. Gets are light (no summary stage to overrun), so this floats above QUERY_FANOUT. */
         const val ID_GET_FANOUT = 32
+
+        /** What [holdsAddressKeys] asks about: profiles, follow, relay and mute lists, trust cards, articles. */
+        private val COMMON_REPLACEABLES = listOf(0, 3, 10_000, 10_002, 30_023, 30_382)
+        private const val KEYING_SAMPLE = 5
+
+        /** Addresses of one author, or authors of one kind, worth a query of their own over a GET each ([newestAt]). */
+        private const val SHARED_LOOKUP = 8
+
+        /** Addresses put by one batch call, looked up and proven together ([EngineGate.proveAbsent]). */
+        private const val PROVEN_CHUNK = 1_000
+
+        /** What [documentBytes] knows [getToMove]'s documents by, beside [EVENT_GET_KEY]. */
+        private const val MOVE_GET_KEY = 5
+
+        /** Documents [moveToAddresses] copies, waits for and removes as one step. */
+        private const val MOVE_PAGE = 500
+
+        /** Of those steps, how many at once: most of one is its wait. */
+        internal const val MOVE_PAGES = 32
+
+        /** Of those, how many may be asking Vespa for something. */
+        private const val MOVE_WORKING = 4
+
+        /** The replaceable and addressable kinds (NIP-01) whose document id is an event id: what [moveToAddresses] has left to do. */
+        private const val ID_KEYED_REPLACEABLES =
+            "(event.kind == 0 or event.kind == 3 or (event.kind >= 10000 and event.kind < 20000) or (event.kind >= 30000 and event.kind < 40000)) " +
+                "and id.specific =~ \"^[0-9a-f]{64}$\""
 
         /** Concurrent GETs for [stubs]: the fan-out a kind 5's targets were resolved at when they were whole-document gets. */
         const val STUB_GET_FANOUT = 16

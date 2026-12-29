@@ -164,11 +164,9 @@ routing at all — reads are stateless against the cluster.
 ## Engine-side hardening (optional, orthogonal)
 
 - **Address-keyed replaceables + test-and-set** (docs/server-side-constraints.md):
-  if replaceables used their address as the docid with a newest-wins
-  condition, supersession would be atomic under ANY number of writers — the
-  one constraint that could leave the client entirely. (Measured slower on a
-  single node for latency, but in a multi-writer deployment it is a
-  *correctness* device, which changes the calculus.)
+  a new store, and one moved with `migrateToAddressKeys`, stores a replaceable
+  under its address with a newest-wins condition, so supersession is atomic
+  under ANY number of writers.
 - **NIP-40 expiry** already holds under any writer count — the GC selection
   is engine-side.
 - Deletion/vanish blocking cannot be a condition (cross-document); it stays

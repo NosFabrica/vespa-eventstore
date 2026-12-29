@@ -143,7 +143,10 @@ class ClientTuning(
     internal fun bodyEdgeFeedOrEnv(): Boolean = bodyEdgeFeed ?: env(BODY_EDGE)?.let { it == "1" || it.equals("true", ignoreCase = true) } ?: false
 
     /** Opt-IN, like [bodyEdgeFeedOrEnv]. */
-    internal fun addressKeyedOrEnv(): Boolean = addressKeyed ?: env(ADDRESS_KEYED).let { it == "1" || it?.toBooleanStrictOrNull() == true }
+    internal fun addressKeyedOrEnv(): Boolean = addressKeyedOrUnset() == true
+
+    /** Null when neither names one: the store's own marker says, and an empty store is address-keyed ([KeyingMarker]). */
+    fun addressKeyedOrUnset(): Boolean? = addressKeyed ?: env(ADDRESS_KEYED)?.takeIf { it.isNotBlank() }?.let { it == "1" || it.toBooleanStrictOrNull() == true }
 
     internal fun unboundedHitsOrEnv(): Int = unboundedHits ?: env(UNBOUNDED_HITS)?.toIntOrNull() ?: Int.MAX_VALUE
 
