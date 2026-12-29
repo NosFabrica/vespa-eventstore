@@ -23,8 +23,11 @@ package com.nosfabrica.vespa.eventstore
 import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.app.IdForm
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
+import com.nosfabrica.vespa.eventstore.engine.client.AddressKeyMigration
+import com.nosfabrica.vespa.eventstore.engine.client.DocumentKeying
 import com.nosfabrica.vespa.eventstore.engine.client.EngineGate
 import com.nosfabrica.vespa.eventstore.engine.client.IdWordsProgress
+import com.nosfabrica.vespa.eventstore.engine.client.KeyingMarker
 import com.nosfabrica.vespa.eventstore.engine.client.VespaEventIndex
 import com.nosfabrica.vespa.eventstore.engine.client.VespaReputationIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
@@ -108,6 +111,8 @@ class VespaEventStore internal constructor(
     /** The background move of stored ids to their words; null unless opened with `VESPA_ID_FORM=both`. */
     private val idWords: Job? = null,
     private val idWordsProgress: IdWordsProgress = IdWordsProgress(),
+    /** Moves the stored replaceables to address keys; null for a store built without [open]. */
+    private val addressKeys: AddressKeyMigration? = null,
 ) : LensedEventStore by store {
     private fun checkWritable(operation: String) {
         if (readOnly) readOnlyRefusal(operation)
@@ -183,6 +188,21 @@ class VespaEventStore internal constructor(
                 "deploy it with allowedlidbloatfactor 1.0 first. The hold stands."
         }
         trust.reputations.remove(EngineGate.COMPACTION_MARKER)
+    }
+
+    /**
+     * Moves a store whose replaceable and addressable events are stored under their event ids to their NIP-01 addresses,
+     * with every process serving and writing meanwhile, and leaves it there for good. A new version then overwrites the
+     * old one in place, decided by Vespa: no version read, no remove, and no removed id for Vespa to remember.
+     *
+     * Returns how many events moved; 0 for a store already there, as every store created empty is. It takes three minutes
+     * of notice to the other processes, then walks the corpus at least twice. Run it again if it fails or the process
+     * dies: it goes on from what is left. **Stop every process on an older version first, and do not go back to one**:
+     * it would look for these events, and write them, under their event ids (`docs/upgrading.md`).
+     */
+    suspend fun migrateToAddressKeys(onProgress: ((moved: Long) -> Unit)? = null): Long {
+        checkWritable("migrateToAddressKeys")
+        return checkNotNull(addressKeys) { "migrateToAddressKeys needs a store from VespaEventStore.open" }.run(onProgress)
     }
 
     /** The engine's feed-health status line (bulk-ingest backpressure), for progress/status output. */
@@ -571,8 +591,23 @@ class VespaEventStore internal constructor(
             // The events' feed client is built here, unless nothing will write: a feed setting it
             // refuses stops the store from opening. The reputations' reads the same settings, so it
             // is left to its first write, and the open pays one client's handshake instead of two.
-            val eventIndex = VespaEventIndex(url, feedEndpoints = feedEndpoints, queryEndpoints = queryEndpoints, tuning = client, ledger = ledger, eagerFeed = !readOnly, gateSettings = gate)
+            // Read off the store itself, on its first use: processes with different settings must not key one store two ways.
+            lateinit var marker: KeyingMarker
+            val addressKeyed = client.addressKeyedOrUnset()
+            val documentKeying = DocumentKeying(if (addressKeyed == true) DocumentKeying.Stage.ADDRESS else DocumentKeying.Stage.EVENT_ID) { writing -> marker.load(writing) }
+            val eventIndex =
+                VespaEventIndex(
+                    url,
+                    feedEndpoints = feedEndpoints,
+                    queryEndpoints = queryEndpoints,
+                    tuning = client,
+                    ledger = ledger,
+                    eagerFeed = !readOnly,
+                    gateSettings = gate,
+                    keying = documentKeying,
+                )
             val reputations = VespaReputationIndex(url, endpoints = feedEndpoints, eagerFeed = false, tuning = client, gate = eventIndex.gate)
+            marker = KeyingMarker(reputations, eventIndex, adoptsEmpty = !readOnly && addressKeyed != false)
             // METERED AT THE ENGINE SEAM: everything below this line is what
             // actually reached Vespa, whichever route asked for it — the
             // store's own reads, the projection's, a sweep's. Nothing above
@@ -661,6 +696,8 @@ class VespaEventStore internal constructor(
             // The gauges the migration was missing. Every layer already
             // reported; the store called each of them with `onProgress` left
             // out, so an hours-long walk looked identical to one not started.
+            // 0 event ids, 1 and 2 on the way, 3 addresses ([DocumentKeying.Stage]).
+            ledger.gauge("documents.keying.stage") { documentKeying.stage.ordinal.toLong() }
             ledger.gauge("trust.keying.phase") {
                 keyingMigration.progress.phase.ordinal
                     .toLong()
@@ -672,7 +709,7 @@ class VespaEventStore internal constructor(
             val idWords = if (!readOnly && tuning.idFormOrEnv() == IdForm.BOTH) moveIdWords(eventIndex, idWordsProgress) else null
             ledger.gauge("idwords.missing") { idWordsProgress.left.get() }
             ledger.gauge("idwords.written") { idWordsProgress.moved.get() }
-            return VespaEventStore(store, eventIndex, metered, reconciler, trust, drainScope, keying, keyingMigration.progress, readOnly, idWords, idWordsProgress)
+            return VespaEventStore(store, eventIndex, metered, reconciler, trust, drainScope, keying, keyingMigration.progress, readOnly, idWords, idWordsProgress, AddressKeyMigration(eventIndex, documentKeying, marker, reputations))
         }
 
         /** [VespaEventIndex.backfillIdWords] until no document is left without its words, retried on failure: what is written stays written. */

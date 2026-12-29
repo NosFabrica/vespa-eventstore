@@ -46,15 +46,11 @@ class InMemoryEventIndex(
      * ADDRESS-KEYED, as the real engine is under `VESPA_ADDRESS_KEYED`: a
      * replaceable or addressable doc is stored AT its NIP-01 address, so
      *  - a [put] of any version REPLACES whatever version held the address,
-     *  - a removal by document ([removeDocs]) removes what the address holds
-     *    NOW, whichever version that is — the engine's `remove(docid)`,
+     *  - a removal by document ([removeDocs]) removes the version it names, and nothing
+     *    when the address holds another by now, as the engine's conditional remove does,
      *  - [putIfNewer] is the engine's conditional put, decided against the
      *    one document at the address, with no read and no removal.
-     * Regular events stay keyed by id. It used to be a flag the bulk path read
-     * and nothing else (the reference still resolved supersession by reading
-     * and kept every version under its own id), which is how a removal that
-     * the real engine applies to the WINNER's document went untested: see
-     * [EventIndex.supersedesViaPut].
+     * Regular events stay keyed by id. See [EventIndex.supersedesViaPut].
      */
     override val supersedesViaPut: Boolean = false,
 ) : EventIndex {
@@ -133,15 +129,10 @@ class InMemoryEventIndex(
         }
     }
 
-    /**
-     * The engine's `remove(docid)` per doc: address-keyed, that removes
-     * whatever version the address holds NOW, not necessarily [docs]' own —
-     * the real engine's semantics, held here so a caller that removes a
-     * version it just replaced in place is caught by a unit test.
-     */
+    /** The engine's remove per doc: address-keyed, a conditional one, so the version named and no other. */
     override suspend fun removeDocs(docs: List<EventDoc>) {
         if (!supersedesViaPut) return super.removeDocs(docs)
-        docs.forEach { removeDocument(docIdOf(it)) }
+        docs.forEach { removeDocument(docIdOf(it), onlyIf = it.id) }
     }
 
     /**

@@ -47,12 +47,12 @@ interface EventIndex : AutoCloseable {
      *
      * True also says WHERE a version lives: at its NIP-01 address, one
      * document per address. So a [put] of a new version replaces the old one
-     * IN PLACE, and a removal of ANY version of that address ([removeDocs],
-     * which resolves each doc to its address) removes what the address holds
-     * NOW — the version just put, if one was. A caller that writes a winner
-     * and then sweeps the versions it replaced must not sweep, on such an
-     * index, an address it has just put: that deleted the winner, and the
-     * address ended empty under an Accepted outcome.
+     * IN PLACE, and there is nothing left to sweep: a removal ([removeDocs])
+     * takes the version it names and no other, so one of a version already
+     * replaced costs a request and does nothing.
+     *
+     * It may turn true while the index is open, once, when a store has been
+     * moved to address keys.
      */
     val supersedesViaPut: Boolean get() = false
 
@@ -539,8 +539,7 @@ interface EventIndex : AutoCloseable {
         // pipelines the removes of a drift-repair address with N stale versions.
         // NOT on an address-keyed index (an engine that falls back here for a
         // doc its conditional put cannot express): the put above replaced the
-        // address's one document in place, and removing a version by address
-        // would remove the winner ([supersedesViaPut]).
+        // address's one document in place ([supersedesViaPut]).
         // Retried in place ([retryingSweep]): a sweep that fails leaves a stale
         // version that a re-offer of the winner, now a duplicate, never revisits.
         if (existing.isNotEmpty() && !supersedesViaPut) retryingSweep { removeDocs(existing.map { doc.versionStub(it) }) }

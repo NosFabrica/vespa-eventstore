@@ -271,6 +271,29 @@ class EngineGate internal constructor(
         return false
     }
 
+    /**
+     * Throws [EngineRefusesWrites] unless a probe begun after this call finds the whole corpus searchable: for removals
+     * already ANSWERED. With one copy of a document, Vespa answers 200 to its removal while the node that holds it is
+     * gone, and the document is back when the node is (measured on 8.763.13: 2,306 of 6,303 in the 6 s after a stop).
+     * Nothing in the answer says so. A caller told of a refusal sends it again; [admitWrite] holds those until then.
+     *
+     * Under a writer lock an engine too slow to answer the probe is given [EngineGateSettings.lockedProofMillis], not until it is known.
+     */
+    internal suspend fun proveRemoved() = prove("a removal is not certain")
+
+    /**
+     * The same question after a lookup that found NOTHING, and before a put that creates a document there: one on a node
+     * that is gone is not found either, and what is put in its place is what Vespa keeps when the node is back, an older
+     * version over a newer one, for good. Nothing said afterwards undoes that.
+     */
+    internal suspend fun proveAbsent() = prove("what is stored cannot be known")
+
+    private suspend fun prove(unless: String) {
+        val locked = currentCoroutineContext()[WriterLockHeld.Key] != null
+        val whole = if (locked) withTimeoutOrNull(settings.lockedProofMillis) { stillWhole() } ?: false else stillWhole()
+        if (!whole) throw EngineRefusesWrites("$unless: ${(states.value.corpus?.reason ?: Reason.UNANSWERED).words}")
+    }
+
     internal suspend fun readUsage() {
         val read =
             try {
@@ -515,6 +538,8 @@ class EngineGateSettings(
     val readsWait: Boolean = false,
     internal val openProbeMillis: Long = 5_000,
     internal val heldProbeMillis: Long = 2_000,
+    /** One probe at its deadline, and a second one: [EngineGate.proveRemoved], [EngineGate.proveAbsent]. */
+    internal val lockedProofMillis: Long = 12_000,
 ) {
     init {
         require(readFloor in 0..100) { "readFloor $readFloor is not a percentage" }

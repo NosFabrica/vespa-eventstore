@@ -23,6 +23,7 @@ package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.MockVespaEngine
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
+import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -107,14 +108,16 @@ class DirectPutTest {
         runBlocking<Unit> {
             // Address-keyed, an addressable event's docid is its address, and a d tag with a space
             // (or a `/`, or anything non-ASCII) cannot be one path segment of a document-API url.
-            VespaEventIndex(mock.url, addressKeyed = true).use { keyed ->
+            val engine = MockVespaEngine(InMemoryEventIndex(supersedesViaPut = true))
+            VespaEventIndex(engine.url, addressKeyed = true).use { keyed ->
                 val article = doc(kind = 30023).copy(tags = listOf(listOf("d", "my post")))
                 keyed.put(article)
-                val docPaths = mock.protocols.map { it.first }.filter { it.startsWith("/document/v1/") }
+                val docPaths = engine.protocols.map { it.first }.filter { it.startsWith("/document/v1/") }
                 assertEquals(emptyList(), docPaths.filter { it.endsWith("/docid/null") }, "nothing is stored under the docid `null`")
                 assertEquals(0, keyed.directPuts, "the feed client took the put")
                 assertNotNull(keyed.get(article.id), "and it is stored")
             }
+            engine.stop()
         }
 
     @Test

@@ -553,11 +553,12 @@ class TrustProjection(
      * outranks is [Pair.first] — its removal retracts nothing — and one that
      * WAS the newest but left an older version behind is [Pair.second], whose
      * subject is re-derived from what is stored after its retraction. Most
-     * card removals (a kind 5 of a card, a vanish page, an address-keyed
-     * index) find nothing and change nothing; they pay the one walk.
+     * card removals (a kind 5 of a card, a vanish page) find nothing and change nothing; they pay
+     * the one walk. On an address-keyed index too: a removal there takes the version it names, so a
+     * card another process replaced meanwhile leaves its successor stored, whose cell must stay.
      */
     private suspend fun survivingVersions(cards: List<EventDoc>): Pair<Set<String>, Set<String>> {
-        if (cards.isEmpty() || inner.supersedesViaPut) return emptySet<String>() to emptySet()
+        if (cards.isEmpty()) return emptySet<String>() to emptySet()
         val left = HashMap<Pair<String, String>, DocRef>()
         for ((service, ofService) in cards.groupBy { it.pubkey }) {
             for (chunk in ofService.mapNotNull { subjectOf(it) }.distinct().chunked(WALK_CHECK_CHUNK)) {

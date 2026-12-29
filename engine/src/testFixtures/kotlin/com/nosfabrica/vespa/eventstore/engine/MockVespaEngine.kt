@@ -763,6 +763,12 @@ class MockVespaEngine(
             heldWritesCount.incrementAndGet()
             it.await()
         }
+        // How a store keys its documents is a marker of its own ([com.nosfabrica.vespa.eventstore.engine.client.KeyingMarker]),
+        // and this one keys them as [inner] does.
+        if (method == "GET" && path == "/document/v1/reputation/reputation/docid/document-keying") {
+            val stage = if (inner.supersedesViaPut) "address" else "event-id"
+            return Reply(200, """{"pathId":"$path","fields":{"pubkey":"document-keying","influence_scores":{"type":"tensor<int8>(observer{})","cells":{"$stage":1}}}}""")
+        }
         val docPrefix = "/document/v1/event/event/docid/"
         updateReply?.takeIf { method == "PUT" && path.startsWith("/document/v1/") }?.let { (status, reply) ->
             updateRequestsCount.incrementAndGet()
@@ -856,12 +862,29 @@ class MockVespaEngine(
                 documentRemovesCount.incrementAndGet()
                 val docId = URLDecoder.decode(path.removePrefix(docPrefix), Charsets.UTF_8)
                 removedDocIds += docId
-                runBlocking { removeAt(docId) }
-                Reply(200, """{"id":"$path"}""")
+                val condition = rawQuery?.let { params(it)["condition"] }
+                if (condition == null) {
+                    runBlocking { removeAt(docId) }
+                    Reply(200, """{"id":"$path"}""")
+                } else {
+                    val wanted = Regex("""^event\.id\s*==\s*"([0-9a-f]{64})"$""").find(condition.trim())?.groupValues?.get(1)
+                    val at = wanted?.let { runBlocking { inner.get(it) } }?.takeIf { it.id == docId || it.addressOrNull() == docId }
+                    if (wanted == null) return Reply(400, """{"message":"mock: unsupported test-and-set condition '$condition'"}""")
+                    at?.let { runBlocking { inner.remove(it.id) } }
+                    // Vespa 8.763.13, measured: 412 for a missing document as for one holding another event.
+                    if (at != null) Reply(200, """{"id":"$path"}""") else Reply(412, """{"pathId":"$path","id":"id:event:event::$docId","message":"ReturnCode(TEST_AND_SET_CONDITION_FAILED)"}""")
+                }
             }
 
             method == "GET" && path.startsWith(docPrefix) -> {
-                val doc = runBlocking { inner.get(path.removePrefix(docPrefix)) }
+                // Address-keyed, a replaceable is not at its event id.
+                val docId = URLDecoder.decode(path.removePrefix(docPrefix), Charsets.UTF_8)
+                val doc =
+                    if (inner.supersedesViaPut && ':' in docId) {
+                        runBlocking { inner.search(EventQuery()) }.firstOrNull { it.addressOrNull() == docId }
+                    } else {
+                        runBlocking { inner.get(docId) }?.takeUnless { inner.supersedesViaPut && it.addressOrNull() != null }
+                    }
                 val fieldSet = rawQuery?.let { params(it)["fieldSet"] }
                 documentGetFieldSets += fieldSet
                 if (doc == null) {
@@ -1622,7 +1645,7 @@ class MockVespaEngine(
         create: Boolean,
     ): Boolean? {
         if (inner.supersedesViaPut && condition == "event.created_at < ${doc.createdAt} or (event.created_at == ${doc.createdAt} and event.id > \"${doc.id}\")") {
-            return if (create) runBlocking { inner.putIfNewer(doc) } else null
+            return runBlocking { (create || inner.search(EventQuery(authors = listOf(doc.pubkey))).any { it.addressOrNull() == docId }) && inner.putIfNewer(doc) }
         }
         val wanted = Regex("""^event\.id\s*==\s*"([0-9a-f]{64})"$""").find(condition.trim())?.groupValues?.get(1) ?: return null
         return synchronized(conditionalPuts) {
