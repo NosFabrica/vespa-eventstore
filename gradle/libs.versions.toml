@@ -8,7 +8,23 @@ mavenPublish = "0.37.0"
 # FROM MAGPIE, so the published POM names com.vitorpamplona.quartz:quartz-jvm:<pin> and a consumer of
 # this store needs Magpie serving quartz's groups (settings.gradle.kts); it needs no JitPack.
 #
-# 2.42.1 = vitorpamplona/quartz's release 2.42.1 (the v2.42.1 tag 497aa3770), 4 commits over 2.42.0
+# 2.43.1 = vitorpamplona/quartz's release 2.43.1 (the v2.43.1 tag 742d84234), 2 source commits over
+# 2.42.1 (below) plus release/merge commits, which it descends from, through 2.43.0 (the v2.43.0 tag
+# 1a5efe321).
+#  - SEARCH. NO KIND JOINS the searchable set: 33401 was already there (ExerciseTemplateEvent). It now
+#    also deserializes to the new CatallaxTaskEvent when the event's tags carry a known task status, a
+#    `funding_type`, or `t=catallax` (EventFactory splits the shared kind), and SearchFieldExtractor gains
+#    a CatallaxTaskEvent branch: title() as the primary tier and description()+requirements() (from the
+#    JSON content) joined by NL as the body tier, in place of the exercise template's title()+content.
+#    A 33401 Catallax task stored before this pin was indexed as an exercise template, so
+#    store.reindexFullTextSearch(listOf(33401)) re-extracts the lot. No other extractor branch,
+#    indexableContent() or forEachIndexableField moves; README's kind-table row notes the split.
+#  - RELAY CLIENT ONLY, nothing this store calls: the NIP-46 remote signer now hears an EOSE that arrives
+#    before the signer is opened (d0358bc9b, with DynamicSubscription).
+#  - No filter or store contract moves, no dependency moves, and the distributed skill (.claude/skills/quartz)
+#    has no diff.
+#
+# Prev 2.42.1 = vitorpamplona/quartz's release 2.42.1 (the v2.42.1 tag 497aa3770), 4 commits over 2.42.0
 # (below) plus 3 merges, which it descends from. One fix: a relay url whose host has an empty label
 # (`wss://relay..example.com`) no longer normalizes, where it read as another server (`example.com`),
 # so a NIP-62 request naming one no longer vanishes its author from that other relay. No kind joins,
@@ -589,7 +605,7 @@ mavenPublish = "0.37.0"
 # catch-all; SearchableEvent grows the read-path forEachIndexableField, no reindex).
 # Prev cecc3287b2 (2026-09-01: 17 catch-all kinds split into title/body roles, four
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
-quartz = "2.42.1"
+quartz = "2.43.1"
 coroutines = "1.11.0"
 serialization = "1.13.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.
