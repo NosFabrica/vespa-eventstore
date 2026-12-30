@@ -132,13 +132,24 @@ deployment, that invariant must survive:
    then unzip that), or programmatically via `VespaApp.zipBytes()`.
    **Over documents stored before the ids became longs, do not deploy the jar's zip**: it is the
    `longs` schema, and nothing checks an out-of-band deploy. Every event stored earlier would read as
-   not stored, with no error. Take the package from `VespaApp.zipBytes()` with `VESPA_ID_FORM` set
-   to the step you are at ([upgrading.md](upgrading.md)).
+   not stored, with no error. Write the package in the form of the step you are at
+   ([upgrading.md](upgrading.md)) with `PackageWriter`, a command in the `:engine` jar:
+
+   ```bash
+   java -cp "/libs/*" com.nosfabrica.vespa.eventstore.engine.app.PackageWriter \
+     --id-form string --out /work/app
+   ```
+
+   `--id-form` is `string`, `both`, `ready` or `longs`, and has no default. `--out` is a new or empty
+   directory, or a name ending in `.zip`. The access log is off unless `--access-log default`. It
+   prints the form and each schema's SHA-256, and exits 0 only when the package is written.
 2. **Replace `services.xml`** with your topology —
    [`services-multinode-example.xml`](services-multinode-example.xml) is an
    annotated starting point (keep/change split marked inline).
 3. **Deploy out of band** — `vespa deploy` or POST the zip to the config
-   server's `prepareandactivate`, same as the library does.
+   server's `prepareandactivate`, same as the library does. Run `DeployGuard` on the finished
+   package first and deploy only when it exits 0
+   ([author-shards-production.md](author-shards-production.md), "The guard on production").
 4. **Open with `autoDeploy = false`** and name every container endpoint:
 
    ```kotlin
