@@ -4775,7 +4775,7 @@ class VespaEventIndex(
             }
         }
         IngestStats.tick(SPLIT_STAGE)
-        repeat(REMOVED_HIT_REASKS) {
+        repeat(WHOLE_READ_TRIES) {
             val ids =
                 try {
                     searchSized(EventYql.idTimeOnly(vq), hits, limitless)
@@ -4798,7 +4798,7 @@ class VespaEventIndex(
                 )
             }
         }
-        throw MatchSetMoved("a read that must see everything lost documents between their ids and their read, $REMOVED_HIT_REASKS times; refused rather than derived from")
+        throw MatchSetMoved("a read that must see everything lost documents between their ids and their read, $WHOLE_READ_TRIES times; refused rather than derived from")
     }
 
     /** The hits [ids] name, off the same large summary [vq] reads. */
@@ -4979,10 +4979,10 @@ class VespaEventIndex(
         // Asked again, since the document that is gone no longer matches. Refused outright, about
         // one read in ten of an author whose articles were being replaced failed.
         var reasks = 0
-        while (reasks < REMOVED_HIT_REASKS && envelope.root.errors.isNotEmpty() && envelope.root.errors.all { it.emptySummary }) {
+        while (reasks < REMOVED_HIT_WAITS_MS.size && envelope.root.errors.isNotEmpty() && envelope.root.errors.all { it.emptySummary }) {
             publish(vq, envelope.root, envelope.timing, currentActivity())
             IngestStats.tick(REMOVED_HIT_STAGE)
-            delay(REMOVED_HIT_WAIT_MS * reasks++)
+            delay(REMOVED_HIT_WAITS_MS[reasks++])
             envelope = ask()
         }
         val root = envelope.root
@@ -5396,11 +5396,16 @@ class VespaEventIndex(
          */
         internal const val FIRST_ASK_HITS = 10_000
 
-        /** How many times [searchRootOnce] asks again when a hit was removed between its match and its summary. */
-        private const val REMOVED_HIT_REASKS = 5
+        /**
+         * The wait before each time [searchRootOnce] asks again when a hit was removed between its match and its summary:
+         * the first goes at once. A node busy removing goes on matching what it no longer has: under bulk removals on
+         * 8.763.13 a read of ONE event was answered so for 128 ms (p50) and up to 227, of an author's page for up to 893.
+         * 100 ms in all, as it was, refused both.
+         */
+        private val REMOVED_HIT_WAITS_MS = longArrayOf(0, 10, 20, 40, 80, 160, 320, 640)
 
-        /** The wait before each such ask, times the asks already made: the first goes at once. */
-        private const val REMOVED_HIT_WAIT_MS = 10L
+        /** How many times a read that must see everything reads its ids and then all their documents ([searchInBytes]). */
+        private const val WHOLE_READ_TRIES = 5
 
         /**
          * EVERY NODE IS ASKED FOR THE WHOLE PAGE. By default Vespa asks each content node only for

@@ -28,6 +28,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 /**
  * A document deleted or replaced between a search's match and its summary fetch: Vespa answers
@@ -55,6 +56,17 @@ class RemovedHitTest {
 
             mock.removedHitAnswers.set(1)
             assertEquals(listOf(doc.id), index.rawSearch(EventQuery(kinds = listOf(1), limit = 10)).map { it.id })
+        }
+
+    /** A node busy removing answers so for hundreds of milliseconds, however often it is asked. */
+    @Test
+    fun `a read racing many removals is served once they are through`() =
+        runBlocking {
+            index.put(doc)
+            mock.removedHitAnswers.set(8)
+            val started = System.nanoTime()
+            assertEquals(listOf(doc.id), index.search(EventQuery(kinds = listOf(1))).map { it.id })
+            assertTrue(System.nanoTime() - started > 1_000_000_000L, "it waited for them, not only asked often")
         }
 
     @Test
