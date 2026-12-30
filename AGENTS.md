@@ -210,7 +210,7 @@ the finished query (`IdWords.onWords`), and a schema that matches strings answer
 and is asked by string (`SchemaFallbacks.idMatches`). So: write a new id clause in one of the shapes `IdWords` reads (or teach it
 the new one), and never match `id` as a string in raw YQL, which finds NOTHING and reports no error.
 `MockVespaEngine` refuses that outright. `IdForm` writes the older schemas for the migration
-(`docs/upgrading.md`): moving a passage of `event.sd` it edits fails the deploy and `IdFormTest`.
+(`docs/upgrading.md`), `PackageWriter` as a command for a deployment that pushes its own package: moving a passage of `event.sd` it edits fails the deploy and `IdFormTest`.
 
 ### Trust projection (`store/trust/`)
 

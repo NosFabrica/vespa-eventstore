@@ -100,14 +100,19 @@ To move a Vespa that holds documents:
    Without the wait a client could ask by string in the moment Vespa changes over, and be told that
    what is stored is not. A pipeline that deploys its own zip does the same with
    `VESPA_ID_FORM=ready`, then `longs` 90 s after it serves.
-   Take that zip from `VespaApp.zipBytes()` with the variable set: the one in the jar is the `longs`
-   schema, and nothing checks a deploy that does not go through `SchemaDeployer`.
+   The zip in the jar is the `longs` schema alone: see below for writing the others.
    Not while Vespa compacts its lid space (`docs/lid-space.md`) or a content node is coming back: the
    count could miss a document. It is taken twice, 30 s apart, which a longer recovery outlasts.
 6. **Restart the content nodes' `searchnode`, one at a time.** Vespa frees the old string only then.
    As at any restart, a Vespa with ONE content node answers searches "none, 100% covered" until it has
    loaded, 10 to 20 s on 800 documents and longer on more, with either form of id. Open every process
    with a gate (`StoreGateSettings`) first, or stop them for it: without one they believe that answer.
+
+**A deployment that deploys its own package** (`AUTO_DEPLOY=false`) writes each step's with
+`PackageWriter --id-form string|both|ready|longs` and checks it with `DeployGuard`, both commands in
+the engine jar (`docs/scaling.md`, "Workflow"). Until step 3 it deploys `string`, never the jar's zip.
+`VESPA_ID_FORM=both` is still needed on the read-write store in step 3: it is what starts the
+backfill, whoever deployed the schema.
 
 There is no way back from the longs over documents: every other form is refused. Before step 5, deploying
 `string` undoes everything.
