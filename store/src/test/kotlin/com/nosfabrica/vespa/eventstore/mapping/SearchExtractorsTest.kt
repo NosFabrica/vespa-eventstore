@@ -22,9 +22,11 @@ package com.nosfabrica.vespa.eventstore.mapping
 
 import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
 import com.nosfabrica.vespa.eventstore.engine.query.EventYql
+import com.vitorpamplona.quartz.catallax.arbiter.CatallaxArbiterEvent
 import com.vitorpamplona.quartz.experimental.citations.ExternalCitationEvent
 import com.vitorpamplona.quartz.experimental.decentralizedLists.item.AddressableListItemEvent
 import com.vitorpamplona.quartz.experimental.decentralizedLists.item.ListItemEvent
+import com.vitorpamplona.quartz.experimental.fitness.workout.ExerciseTemplateEvent
 import com.vitorpamplona.quartz.experimental.library.BookshelfDirectoryEvent
 import com.vitorpamplona.quartz.experimental.library.LearningResourceEvent
 import com.vitorpamplona.quartz.experimental.nip82SoftwareApps.application.SoftwareApplicationEvent
@@ -354,6 +356,41 @@ class SearchExtractorsTest {
             SearchFields(primary = "My Reads"),
             SearchExtractors.extract(build(BookmarkListEvent.KIND, arrayOf(arrayOf("name", "My Reads")), "")),
         )
+    }
+
+    /**
+     * What the 2.45.0 pin moves: a Catallax arbiter (33400) is found by its name before what it says of
+     * itself, and a 33401 is indexed only as a Catallax task or as an exercise template that says so.
+     */
+    @Test
+    fun `the 2_45_0 pin indexes arbiters and drops a 33401 that is neither task nor exercise`() {
+        fun fields(
+            kind: Int,
+            tags: Array<Array<String>>,
+            content: String,
+        ) = SearchExtractors.extract(EventFactory.create<Event>("7".repeat(64), alice, 1L, kind, tags, content, ""))
+
+        assertEquals(
+            SearchFields(primary = "Fair Judge", text = "Ten years of disputes\nBoth sides are heard"),
+            fields(
+                CatallaxArbiterEvent.KIND,
+                arrayOf(arrayOf("d", "x")),
+                """{"name":"Fair Judge","about":"Ten years of disputes","policy_text":"Both sides are heard"}""",
+            ),
+        )
+        assertEquals(
+            SearchFields(primary = "Back squat", text = "Bar on the shoulders"),
+            fields(ExerciseTemplateEvent.KIND, arrayOf(arrayOf("d", "x"), arrayOf("title", "Back squat"), arrayOf("equipment", "barbell")), "Bar on the shoulders"),
+        )
+        assertEquals(
+            SearchFields(primary = "Fix the roof", secondary = "catallax", text = "It leaks\nBring a ladder"),
+            fields(
+                ExerciseTemplateEvent.KIND,
+                arrayOf(arrayOf("d", "x"), arrayOf("t", "catallax")),
+                """{"title":"Fix the roof","description":"It leaks","requirements":"Bring a ladder"}""",
+            ),
+        )
+        assertEquals(SearchFields(), fields(ExerciseTemplateEvent.KIND, arrayOf(arrayOf("d", "x"), arrayOf("title", "Chess night")), "Two players"))
     }
 
     /**
