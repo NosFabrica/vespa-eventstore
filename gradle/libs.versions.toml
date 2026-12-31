@@ -8,7 +8,24 @@ mavenPublish = "0.37.0"
 # FROM MAGPIE, so the published POM names com.vitorpamplona.quartz:quartz-jvm:<pin> and a consumer of
 # this store needs Magpie serving quartz's groups (settings.gradle.kts); it needs no JitPack.
 #
-# 2.43.1 = vitorpamplona/quartz's release 2.43.1 (the v2.43.1 tag 742d84234), 2 source commits over
+# 2.45.0 = vitorpamplona/quartz's release 2.45.0 (the v2.45.0 tag 2155f886f), 44 commits over 2.43.1
+# (below) plus 11 merges, which it descends from, through 2.44.0 (the v2.44.0 tag ed199ce38).
+#  - SEARCH. ONE KIND JOINS: 33400, a Catallax arbiter (CatallaxArbiterEvent): name() as the primary tier,
+#    about()+policyText() joined by NL as the body tier. SOME 33401s LEAVE: one is an exercise template only
+#    when it carries `format_units` or `equipment` (before, every 33401 that was no Catallax task was), and
+#    the rest, onelasttab's game listings, parse as UnrecognizedKind33401Event and are not indexed. Stored
+#    before this pin, both kinds are re-extracted by store.reindexFullTextSearch(listOf(33400, 33401)).
+#    No other extractor branch, indexableContent() or forEachIndexableField moves; README's rows follow.
+#  - KINDS that parse to a new class and are not indexed: 3402 (Catallax task conclusion) and 30403 (an
+#    inactive classified). Open Markets orders reuse 16 and 17 only for unsigned rumors, which no store holds.
+#  - FILTERS. An `a` tag value is checked by its shape before it is parsed; the same values pass.
+#  - RELAY CLIENT ONLY, nothing this store calls: a negentropy sync whose by-id downloads went unanswered
+#    delivers the rest and then throws, where it returned short, and signs in wherever a relay asks. The
+#    store helper of that client gains verifyAndInsertAll, one batchInsert for a batch of downloads.
+#  - No store contract moves, no dependency moves. The distributed skill (.claude/skills/quartz) is
+#    re-copied from the v2.45.0 tag: it gains references/open-markets-orders.md and names verifyAndInsertAll.
+#
+# Prev 2.43.1 = vitorpamplona/quartz's release 2.43.1 (the v2.43.1 tag 742d84234), 2 source commits over
 # 2.42.1 (below) plus release/merge commits, which it descends from, through 2.43.0 (the v2.43.0 tag
 # 1a5efe321).
 #  - SEARCH. NO KIND JOINS the searchable set: 33401 was already there (ExerciseTemplateEvent). It now
@@ -605,7 +622,7 @@ mavenPublish = "0.37.0"
 # catch-all; SearchableEvent grows the read-path forEachIndexableField, no reindex).
 # Prev cecc3287b2 (2026-09-01: 17 catch-all kinds split into title/body roles, four
 # affiliation URLs, six doubled `t`-tag scans dropped; a ranking backfill).
-quartz = "2.43.1"
+quartz = "2.45.0"
 coroutines = "1.11.0"
 serialization = "1.13.0"
 # Matches what Quartz brings transitively; Gradle would resolve to it regardless.
