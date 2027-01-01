@@ -441,10 +441,10 @@ data class VespaQuery(
     val select: SelectForm? = null,
     /**
      * Which documents this query asks for, as far as their SIZE goes: [EventYql.sizeKeyOf]'s hash
-     * of the kinds it names, 0 for any kind. What the client learns their size under. LAST.
+     * of the kinds it names, 0 for any kind. What the client learns their size under.
      */
     val sizeKey: Int = 0,
-    /** Whether the answer's hits are wanted as ids and times alone, which decode without a summary each (`IdPageDecoder`). */
+    /** Whether the answer's hits are wanted as ids and times alone, which decode without a summary each (`IdPageDecoder`). LAST. */
     val idRefs: Boolean = false,
 )
 

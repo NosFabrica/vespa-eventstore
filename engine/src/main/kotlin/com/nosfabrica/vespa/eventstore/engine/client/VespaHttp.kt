@@ -23,6 +23,7 @@ package com.nosfabrica.vespa.eventstore.engine.client
 import com.nosfabrica.vespa.eventstore.engine.AbandonedReads
 import com.nosfabrica.vespa.eventstore.engine.EngineDeadline
 import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
+import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import com.sun.management.HotSpotDiagnosticMXBean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -462,8 +463,11 @@ internal class VespaHttp(
                 json.decodeFromStream(deserializer, payload.inputStream())
             }
 
-        /** The payload as a page of ids, read off its segments ([IdPageDecoder]); [decodeSearch] when it is not that shape. */
-        fun decodeIds(): SearchEnvelope = IdPageDecoder.decode(payload) ?: decodeSearch()
+        /**
+         * The payload as a page of ids, read off its segments ([IdPageDecoder]); [decodeSearch] when it is not that
+         * shape, counted, since a field Vespa adds would send every page there with nothing else to show for it.
+         */
+        fun decodeIds(): SearchEnvelope = IdPageDecoder.decode(payload) ?: decodeSearch().also { IngestStats.tick(IDS_HANDED_OVER_STAGE) }
 
         /**
          * The payload as a search answer: [FastSearchDecoder] where it reads the shape, else
@@ -602,6 +606,9 @@ internal class VespaHttp(
          * larger payloads down the faster string path.
          */
         val STRING_DECODE_MAX_BYTES: Long = stringDecodeMax(g1RegionBytes())
+
+        /** An id page [IdPageDecoder] did not read: an error or a degraded answer, or a shape it should learn. */
+        const val IDS_HANDED_OVER_STAGE = "walk.ids.handed-over"
 
         /** The 1 MB-region answer, and what any JVM that cannot say its region size gets. */
         const val DEFAULT_STRING_DECODE_MAX_BYTES = 192L * 1024

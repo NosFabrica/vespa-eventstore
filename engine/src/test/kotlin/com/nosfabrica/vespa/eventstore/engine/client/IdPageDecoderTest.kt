@@ -38,7 +38,7 @@ class IdPageDecoderTest {
             append("timing=").append(timing?.let { "${it.querytime}/${it.summaryfetchtime}/${it.searchtime}" })
             append(" total=").append(root.fields.totalCount)
             with(root.coverage) { append(" cov=$full/$coverage/$nodes/$documents/$degraded errors=${root.errors.size}") }
-            root.children.forEach { append("\n${it.id} ${it.ref?.createdAt ?: it.fields?.createdAt} ${it.relevance}") }
+            root.children.forEach { append("\n${it.id} ${it.ref?.createdAt ?: it.fields?.createdAt}") }
         }
 
     private fun kotlinx(text: String): SearchEnvelope = VESPA_JSON.decodeFromString(SearchEnvelope.serializer(), text)

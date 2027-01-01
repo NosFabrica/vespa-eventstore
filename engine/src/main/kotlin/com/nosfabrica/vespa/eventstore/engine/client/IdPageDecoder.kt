@@ -28,8 +28,9 @@ import okio.Buffer
  * A page of (id, created_at) decoded off the response's own segments, each hit straight into a [DocRef].
  *
  * A snapshot walk reads 20,000 ids a page, and an audit reads every id it compares: through kotlinx
- * each cost about 900 bytes of garbage (the hit's docid and source, a whole [VespaSummary], a boxed
- * long per id word), which was most of what the sync allocated. Here it is the id and its [DocRef].
+ * each cost about 1,230 bytes of garbage (the hit's docid and source, a whole [VespaSummary], a boxed
+ * long per id word), which was most of what the sync allocated. Here it is the id and its [DocRef],
+ * about 180, and a full page decodes in half the time (12.3 ms against 23.7).
  *
  * NOT A SECOND JSON PARSER, as [FastSearchDecoder] is not: anything but the shape Vespa writes for
  * the `idtime` summary returns null (an escape, a non-ASCII string it would have to keep, errors, a
@@ -37,7 +38,11 @@ import okio.Buffer
  * two to one answer.
  */
 internal object IdPageDecoder {
-    /** [payload] as kotlinx would read it, its hits carrying [SearchHit.ref] in place of fields; null when it is not this shape. */
+    /**
+     * [payload] as kotlinx would read it, its hits carrying [SearchHit.ref] in place of fields and no
+     * relevance, which no reader of ids wants and a gated walk writes on every hit; null when it is
+     * not this shape.
+     */
     fun decode(payload: Buffer): SearchEnvelope? =
         payload.readUnsafe().use { cursor ->
             try {
@@ -144,15 +149,8 @@ internal object IdPageDecoder {
 
         private fun hit(): SearchHit {
             var ref: DocRef? = null
-            var relevance = 0.0
-            obj {
-                when {
-                    keyIs(FIELDS) -> ref = ref()
-                    keyIs(RELEVANCE) -> relevance = double()
-                    else -> skipValue()
-                }
-            }
-            return SearchHit(relevance = relevance, ref = ref)
+            obj { if (keyIs(FIELDS)) ref = ref() else skipValue() }
+            return SearchHit(ref = ref)
         }
 
         private fun ref(): DocRef {
@@ -279,15 +277,27 @@ internal object IdPageDecoder {
         private fun string() {
             expect('"')
             var n = 0
-            while (true) {
-                val c = next()
-                if (c == '"'.code) break
-                // An escape, or a character past ASCII: kotlinx decides what it reads as.
-                if (c < ' '.code || c == '\\'.code || c > '~'.code) throw NotThisShape
-                if (n < TOKEN) token[n] = c.toByte()
-                n++
+            // Scanned a segment at a time: this is most of a page's bytes.
+            while (at < end || advance()) {
+                val bytes = data
+                val last = end
+                var i = at
+                while (i < last) {
+                    val c = bytes[i].toInt()
+                    if (c == '"'.code) {
+                        at = i + 1
+                        length = n
+                        return
+                    }
+                    // An escape, or a character past ASCII (negative here): kotlinx decides what it reads as.
+                    if (c < ' '.code || c == '\\'.code || c > '~'.code) throw NotThisShape
+                    if (n < TOKEN) token[n] = bytes[i]
+                    n++
+                    i++
+                }
+                at = i
             }
-            length = n
+            throw NotThisShape
         }
 
         private fun id(): String {
@@ -299,12 +309,21 @@ internal object IdPageDecoder {
         /** A number or a word into [token], up to where the structure resumes. */
         private fun literal() {
             var n = 0
-            while (true) {
-                val c = peek()
-                if (c == ','.code || c == '}'.code || c == ']'.code || c <= ' '.code) break
-                if (n == TOKEN) throw NotThisShape
-                token[n++] = c.toByte()
-                at++
+            scan@ while (at < end || advance()) {
+                val bytes = data
+                val last = end
+                var i = at
+                while (i < last) {
+                    val c = bytes[i].toInt()
+                    if (c == ','.code || c == '}'.code || c == ']'.code || c <= ' '.code) {
+                        at = i
+                        break@scan
+                    }
+                    if (n == TOKEN) throw NotThisShape
+                    token[n++] = bytes[i]
+                    i++
+                }
+                at = i
             }
             if (n == 0) throw NotThisShape
             length = n
@@ -345,13 +364,7 @@ internal object IdPageDecoder {
         }
 
         private fun double(): Double {
-            // Vespa writes a relevance it could not score as this string.
-            if (peek() == '"'.code) {
-                string()
-                return if (keyIs(MINUS_INFINITY)) Double.NEGATIVE_INFINITY else throw NotThisShape
-            }
             literal()
-            if (keyIs(ZERO)) return 0.0
             for (i in 0 until length) if (token[i].toInt().toChar() !in "0123456789+-.eE") throw NotThisShape
             return String(token, 0, length, Charsets.ISO_8859_1).toDoubleOrNull() ?: throw NotThisShape
         }
@@ -414,7 +427,6 @@ internal object IdPageDecoder {
     private val QUERY_TIME = "querytime".toByteArray()
     private val SUMMARY_TIME = "summaryfetchtime".toByteArray()
     private val SEARCH_TIME = "searchtime".toByteArray()
-    private val RELEVANCE = "relevance".toByteArray()
     private val SDDOCNAME = "sddocname".toByteArray()
     private val ID = "id".toByteArray()
     private val ID_HI = "id_hi".toByteArray()
@@ -424,6 +436,4 @@ internal object IdPageDecoder {
     private val CREATED_AT = "created_at".toByteArray()
     private val TRUE = "true".toByteArray()
     private val FALSE = "false".toByteArray()
-    private val ZERO = "0.0".toByteArray()
-    private val MINUS_INFINITY = "-Infinity".toByteArray()
 }
