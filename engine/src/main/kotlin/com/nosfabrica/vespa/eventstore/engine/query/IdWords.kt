@@ -118,11 +118,22 @@ object IdWords {
         w3: Long,
     ): String {
         val out = ByteArray(HEX_ID)
+        hexInto(w0, w1, w2, w3, out)
+        return String(out, Charsets.ISO_8859_1)
+    }
+
+    /** [hex]'s 64 characters into [out], for a caller decoding many. */
+    internal fun hexInto(
+        w0: Long,
+        w1: Long,
+        w2: Long,
+        w3: Long,
+        out: ByteArray,
+    ) {
         put(w0, out, 0)
         put(w1, out, WORD)
         put(w2, out, 2 * WORD)
         put(w3, out, 3 * WORD)
-        return String(out, Charsets.ISO_8859_1)
     }
 
     private fun put(

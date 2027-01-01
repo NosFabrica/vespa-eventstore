@@ -464,6 +464,7 @@ object EventYql {
         vq.copy(
             yql = vq.yql.replaceFirst("select $SUMMARY_FIELDS from ", "select id, created_at from ").replaceFirst(SELECT_ID_TIME_TAG, "select id, created_at from "),
             params = vq.params + ("presentation.summary" to SUMMARY_IDTIME),
+            idRefs = false,
             select = vq.select?.withFields(ID_TIME_FIELDS),
         )
 
@@ -593,6 +594,7 @@ object EventYql {
         return VespaQuery(
             yql = "select ${if (withDTag) "id, created_at, tag_index" else "id, created_at"} from event where ${whereOf(clauses)} order by created_at desc$limit",
             params = params,
+            idRefs = !withDTag,
             ranking = if (gated) RANK_RECENCY_GATED_EXACT else RANK_UNRANKED,
             // A WALK'S PAGE, never the whole match set: `complete` here can only
             // mean "the engine searched every document". The served-every-match

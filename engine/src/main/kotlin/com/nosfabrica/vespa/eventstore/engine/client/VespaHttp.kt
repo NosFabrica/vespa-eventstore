@@ -462,6 +462,9 @@ internal class VespaHttp(
                 json.decodeFromStream(deserializer, payload.inputStream())
             }
 
+        /** The payload as a page of ids, read off its segments ([IdPageDecoder]); [decodeSearch] when it is not that shape. */
+        fun decodeIds(): SearchEnvelope = IdPageDecoder.decode(payload) ?: decodeSearch()
+
         /**
          * The payload as a search answer: [FastSearchDecoder] where it reads the shape, else
          * kotlinx on the same text. A payload past [STRING_DECODE_MAX_BYTES] is never one String,

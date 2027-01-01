@@ -4066,6 +4066,7 @@ class VespaEventIndex(
         return root
             .children
             .mapNotNull { hit ->
+                hit.ref?.let { ref -> return@mapNotNull ref.takeIf { it.id.isNotEmpty() } }
                 val f = hit.fields ?: return@mapNotNull null
                 if (f.id.isEmpty()) return@mapNotNull null
                 val dTag =
@@ -4820,7 +4821,7 @@ class VespaEventIndex(
         hits: Int,
         exactIds: Boolean,
     ): SearchEnvelope {
-        val key = sizedKeyOf(vq) ?: return queryBody(vq, hits, exactIds).decodeSearch()
+        val key = sizedKeyOf(vq) ?: return queryBody(vq, hits, exactIds).let { if (vq.idRefs) it.decodeIds() else it.decodeSearch() }
         val resp = documentBytes.inFlight(key, minOf(hits, currentCoroutineContext()[DirectRead]?.matches ?: hits)) { queryBody(vq, hits, exactIds) }
         val bytes = resp.size
         return resp.decodeSearch().also { documentBytes.learn(key, it.root.children.size, bytes) }
@@ -4963,13 +4964,13 @@ class VespaEventIndex(
             val answer = searchAnswer(sent, hits, exactIds)
             if (exactIds || answer.root.children.isEmpty()) return answer
             val lists = IdWords.asked(sent)
-            if (answer.root.children.all { hit -> lists.all { hit.fields?.id in it } }) return answer
+            if (answer.root.children.all { hit -> lists.all { hit.id in it } }) return answer
             publish(vq, answer.root, answer.timing, currentActivity())
             IngestStats.tick(ID_WORDS_CROSSED_STAGE)
             exactIds = true
             return searchAnswer(sent, hits, exactIds = true).let { again ->
                 // Only a list too long to ask in pairs still answers one nobody asked for.
-                val named = again.root.children.filter { hit -> lists.all { hit.fields?.id in it } }
+                val named = again.root.children.filter { hit -> lists.all { hit.id in it } }
                 if (named.size == again.root.children.size) again else SearchEnvelope(SearchRoot(named, again.root.coverage, again.root.fields, again.root.errors), again.timing)
             }
         }
@@ -5064,8 +5065,7 @@ class VespaEventIndex(
         val seen = HashSet<String>(root.children.size * 2)
         val kept =
             root.children.filter { h ->
-                h.fields
-                    ?.let { f -> f.id.ifEmpty { f.pubkey } }
+                (h.id ?: h.fields?.pubkey)
                     ?.takeIf { it.isNotEmpty() }
                     ?.let(seen::add) ?: true
             }

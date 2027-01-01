@@ -444,6 +444,8 @@ data class VespaQuery(
      * of the kinds it names, 0 for any kind. What the client learns their size under. LAST.
      */
     val sizeKey: Int = 0,
+    /** Whether the answer's hits are wanted as ids and times alone, which decode without a summary each (`IdPageDecoder`). */
+    val idRefs: Boolean = false,
 )
 
 /**
