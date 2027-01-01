@@ -77,7 +77,8 @@ class InMemoryEventIndex(
 
     /**
      * One author's document ids, and the same ids by the tags the replay asks for per event: a kind 5's
-     * targets ("is this event deleted?") and a `d` ("which versions hold this address?"). By author alone each
+     * targets ("is this event deleted?"), a `d` ("which versions hold this address?"), and the kind ("did its
+     * author vanish?", of authors whose other documents run to thousands). By author alone each
      * event re-read every tag of every deletion its author ever made, under both writer locks: 1,000 notes
      * against 350 stored deletions of 500 targets took 14.5 s.
      */
@@ -99,9 +100,8 @@ class InMemoryEventIndex(
             ids.add(key)
             val pairs = pairsOf(doc)
             pairs.forEach { hold(it, key) }
-            if (replaced == null || replaced.tags == doc.tags) return
-            val stale = pairsOf(replaced)
-            if (stale.isNotEmpty()) (stale.toHashSet() - pairs.toHashSet()).forEach { release(it, key) }
+            if (replaced == null || (replaced.kind == doc.kind && replaced.tags == doc.tags)) return
+            (pairsOf(replaced).toHashSet() - pairs.toHashSet()).forEach { release(it, key) }
         }
 
         fun remove(
@@ -143,7 +143,10 @@ class InMemoryEventIndex(
         fun holding(pairs: Set<String>): Set<String> = pairs.flatMapTo(HashSet()) { byPair[it].orEmpty() }
 
         /** What [doc] is found by; [Compiled.pairs] asks for nothing this leaves out. */
-        private fun pairsOf(doc: EventDoc): List<String> = if (doc.kind == DeletionRequestEvent.KIND) doc.tagIndex() else doc.tags.mapNotNull { tag -> if (tag.size > 1 && tag[0] == "d") "d:${tag[1]}" else null }
+        private fun pairsOf(doc: EventDoc): List<String> {
+            val tags = if (doc.kind == DeletionRequestEvent.KIND) doc.tagIndex() else doc.tags.mapNotNull { tag -> if (tag.size > 1 && tag[0] == "d") "d:${tag[1]}" else null }
+            return tags + kindPair(doc.kind)
+        }
     }
 
     /** Where [doc] is stored: its address when address-keyed and it has one, else its id — `VespaEventIndex.docIdOf`. */
@@ -460,6 +463,7 @@ class InMemoryEventIndex(
             tagAny
                 .firstOrNull { (name, _) -> name == "d" || kinds.singleOrNull() == DeletionRequestEvent.KIND }
                 ?.let { (name, values) -> values.mapTo(HashSet()) { "$name:$it" } }
+                ?: kinds.takeIf { it.isNotEmpty() }?.mapTo(HashSet(), ::kindPair)
 
         /** tagsAll keeps AND semantics: every listed pair must be on the doc. */
         private val tagAll: List<List<String>> = q.tagsAll.map { (name, values) -> values.map { "$name:$it" } }
@@ -506,6 +510,9 @@ class InMemoryEventIndex(
     }
 
     private companion object {
+        /** A kind among [AuthorDocs]' pairs; no tag's, whose indexed names are one letter. */
+        fun kindPair(kind: Int): String = "kind:$kind"
+
         /** `event.sd` §13 defaults, mirrored so this reference orders as Vespa would. */
         const val MEMBER_TIER = 550.0
         const val MEMBER_SPAN = 3450.0
