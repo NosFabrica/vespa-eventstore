@@ -26,6 +26,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.PhraseRuns
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -156,6 +157,23 @@ class InMemoryEventIndexRecallTest {
                 assertEquals(setOf('3'), index.idsOf(EventQuery(authors = listOf(alice), tags = mapOf("t" to listOf("q"), "d" to listOf("x")))))
             }
         }
+
+    /** The real engine replaces a document in place, so a reader beside the writer always finds one version. */
+    @Test
+    fun `a reader beside a replacement always finds a version`() {
+        val index = InMemoryEventIndex(supersedesViaPut = true)
+
+        fun version(i: Int) = EventDoc(i.toString().padStart(64, '0'), alice, i.toLong(), 30023, listOf(listOf("d", "x"), listOf("title", "$i")), "", "")
+        runBlocking { index.put(version(0)) }
+        val writer = thread { runBlocking { for (i in 1..50_000) index.put(version(i)) } }
+        runBlocking {
+            while (writer.isAlive) {
+                assertEquals(1, index.count(EventQuery(authors = listOf(alice))))
+                assertEquals(1, index.count(EventQuery(authors = listOf(alice), tags = mapOf("d" to listOf("x")))))
+            }
+        }
+        writer.join()
+    }
 
     /**
      * The reference runs the phrases and exclusions the engine is sent ([PhraseRuns.phrasesOf],

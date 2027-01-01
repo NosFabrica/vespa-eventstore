@@ -83,14 +83,25 @@ class InMemoryEventIndex(
      */
     private class AuthorDocs {
         val ids: MutableSet<String> = ConcurrentHashMap.newKeySet()
-        private val byPair = ConcurrentHashMap<String, MutableSet<String>>()
 
-        fun add(
+        /** One key is the usual case and a plain set; a second makes it a concurrent one. */
+        private val byPair = ConcurrentHashMap<String, Set<String>>()
+
+        /**
+         * [doc] at [key], in place of [replaced]. The new entries go in before the stale ones come out, and what
+         * both versions share is never taken out: a reader beside a replacement finds one version or the other.
+         */
+        fun put(
             key: String,
             doc: EventDoc,
+            replaced: EventDoc?,
         ) {
             ids.add(key)
-            pairsOf(doc).forEach { byPair.getOrPut(it) { ConcurrentHashMap.newKeySet() }.add(key) }
+            val pairs = pairsOf(doc)
+            pairs.forEach { hold(it, key) }
+            if (replaced == null || replaced.tags == doc.tags) return
+            val stale = pairsOf(replaced)
+            if (stale.isNotEmpty()) (stale.toHashSet() - pairs.toHashSet()).forEach { release(it, key) }
         }
 
         fun remove(
@@ -98,7 +109,34 @@ class InMemoryEventIndex(
             doc: EventDoc,
         ) {
             ids.remove(key)
-            pairsOf(doc).forEach { pair -> byPair.computeIfPresent(pair) { _, held -> held.apply { remove(key) }.ifEmpty { null } } }
+            pairsOf(doc).forEach { release(it, key) }
+        }
+
+        private fun hold(
+            pair: String,
+            key: String,
+        ) {
+            byPair.compute(pair) { _, held ->
+                when {
+                    held == null -> setOf(key)
+                    key in held -> held
+                    held is ConcurrentHashMap.KeySetView<*, *> -> held.also { (it as MutableSet<String>).add(key) }
+                    else -> ConcurrentHashMap.newKeySet<String>().apply { addAll(held + key) }
+                }
+            }
+        }
+
+        private fun release(
+            pair: String,
+            key: String,
+        ) {
+            byPair.computeIfPresent(pair) { _, held ->
+                when {
+                    key !in held -> held
+                    held.size == 1 -> null
+                    else -> held.also { (it as MutableSet<String>).remove(key) }
+                }
+            }
         }
 
         /** The documents holding any of [pairs], each once. */
@@ -134,11 +172,7 @@ class InMemoryEventIndex(
             if (replaced != null && replaced.id != doc.id) docIds.remove(replaced.id, key)
             docIds[doc.id] = key
         }
-        return (held ?: AuthorDocs()).apply {
-            // The same tags again keep their entries: a reader beside a re-put never misses the doc.
-            if (replaced != null && replaced.tags != doc.tags) remove(key, replaced)
-            add(key, doc)
-        }
+        return (held ?: AuthorDocs()).apply { put(key, doc, replaced) }
     }
 
     override suspend fun remove(id: String) {
@@ -418,15 +452,14 @@ class InMemoryEventIndex(
          */
         fun rawScoreOf(d: EventDoc): Double = ((authorWeights[d.pubkey] ?: 0) + (idWeights[d.id] ?: 0)).toDouble()
 
-        /** One set of `name:value` pairs per OR-tag constraint: the doc matches if any of ITS pairs is in the set. */
-        private val tagAny: List<HashSet<String>> = q.tags.map { (name, values) -> values.mapTo(HashSet()) { "$name:$it" } }
+        /** The values per OR-tag constraint: the doc matches if it holds any of them under that name. */
+        private val tagAny: List<Pair<String, HashSet<String>>> = q.tags.map { (name, values) -> name to values.toHashSet() }
 
         /** The `name:value` pairs [AuthorDocs] can answer this query by, a doc matching only if it holds one; null when it must read all of the author's docs. */
         val pairs: Set<String>? =
-            q.tags.keys
-                .indexOfFirst { name -> name == "d" || kinds.singleOrNull() == DeletionRequestEvent.KIND }
-                .takeIf { it >= 0 }
-                ?.let { tagAny[it] }
+            tagAny
+                .firstOrNull { (name, _) -> name == "d" || kinds.singleOrNull() == DeletionRequestEvent.KIND }
+                ?.let { (name, values) -> values.mapTo(HashSet()) { "$name:$it" } }
 
         /** tagsAll keeps AND semantics: every listed pair must be on the doc. */
         private val tagAll: List<List<String>> = q.tagsAll.map { (name, values) -> values.map { "$name:$it" } }
@@ -464,9 +497,11 @@ class InMemoryEventIndex(
         }
 
         private fun matchesTags(d: EventDoc): Boolean {
-            if (tagAny.isEmpty() && tagAll.isEmpty()) return true
+            // Walked in place: joining every pair of a deletion naming hundreds, per event asked about, was the replay's cost.
+            if (!tagAny.all { (name, values) -> d.holdsTag(name, values) }) return false
+            if (tagAll.isEmpty()) return true
             val pairs = d.tagIndex()
-            return tagAny.all { set -> pairs.any { it in set } } && tagAll.all { required -> required.all { it in pairs } }
+            return tagAll.all { required -> required.all { it in pairs } }
         }
     }
 
