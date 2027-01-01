@@ -52,6 +52,16 @@ as a search over kind 1 alone has since October: on 20 real searches the median 
 918 days to 54. Nothing to do: the store sends the weight with the query. `sort:recent`, trust sorts and
 searches that include any other kind are unchanged.
 
+## `VESPA_TRUST_LANES` commits trust scores side by side: PROTOTYPE, off by default (2027-01)
+
+Nothing to do. With `VESPA_TRUST_LANES=4`, commits of kind 30382 cards about different people no longer wait
+for each other ([locking.md](locking.md), "Trust lanes").
+
+- **Before running an OLDER version** after one with lanes, set it back to 1 and start this version once, until
+  `trust.queued.subjects` and `trust.queued.services` read 0. An older version does not read the lanes' crash
+  markers, so what a crash left in them would stay unranked until a reconcile with repair.
+- Card commits move from the `lock.ingest.trust` stages to `lock.ingest.lane`, whose hold can pass 100%.
+
 ## A new store is address-keyed, and an existing one can be moved (2026-12)
 
 A replaceable or addressable event is stored under its NIP-01 address instead of its event id, so a new

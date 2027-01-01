@@ -238,8 +238,10 @@ object IngestStats {
         stage: String,
         detail: String? = null,
         lock: String = "",
+        /** What tells this hold from another LIVE one under the same [stage]: lanes of one gate share a label. Hand the same to [endHold]. */
+        key: String = stage,
     ) {
-        held[stage] = Held(stage, System.nanoTime(), detail, lock)
+        held[key] = Held(stage, System.nanoTime(), detail, lock)
     }
 
     /**
@@ -270,9 +272,9 @@ object IngestStats {
         held.replaceAll { _, h -> if (h.lock == lock) Held(h.stage, h.sinceNanos, detail, h.lock, shape) else h }
     }
 
-    /** Called on release of the lock booked under [stage]. Tolerates a missing begin — an unmatched end is a no-op, never a wrong holder. */
-    fun endHold(stage: String) {
-        held.remove(stage)
+    /** Called on release of the lock booked under [key], its stage unless [beginHold] was told otherwise. Tolerates a missing begin — an unmatched end is a no-op, never a wrong holder. */
+    fun endHold(key: String) {
+        held.remove(key)
     }
 
     /** The LONGEST current holder, or null when no write lock is held; [heldAll] lists every one. */
@@ -305,7 +307,20 @@ object IngestStats {
      * catch — one pathological holder stalling everyone — that is exactly
      * right; for a uniformly busy queue it over-attributes to the head.
      */
-    fun holderOf(lock: String): Held? = held.values.filter { it.lock == lock }.minByOrNull { it.sinceNanos }
+    fun holderOf(lock: String): Held? = held.values.filter { overlaps(it.lock, lock) }.minByOrNull { it.sinceNanos }
+
+    /**
+     * Whether holding [a] keeps a taker of [b] waiting. A lock split into lanes
+     * names each `lock#n` ([LANE_SEPARATOR]): the whole lock and any of its
+     * lanes exclude each other, two lanes do not.
+     */
+    private fun overlaps(
+        a: String,
+        b: String,
+    ): Boolean = a == b || a.startsWith(b + LANE_SEPARATOR) || b.startsWith(a + LANE_SEPARATOR)
+
+    /** Between a lock's name and its lane's number; see [holderOf]. */
+    const val LANE_SEPARATOR = "#"
 
     /**
      * Wait stage -> holder -> nanos, never forgotten. CLOSED on both axes: wait

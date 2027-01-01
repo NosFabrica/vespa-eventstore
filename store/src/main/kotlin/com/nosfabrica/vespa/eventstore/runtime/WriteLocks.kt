@@ -24,8 +24,9 @@ import com.nosfabrica.vespa.eventstore.engine.WriterLockHeld
 import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /**
  * THE WRITE LADDER: the two mutexes every mutating path in this store goes
@@ -43,8 +44,15 @@ import kotlinx.coroutines.withContext
  * (see [Stage.lock]), which is exactly what the wait attribution has to match
  * on. See docs/locking.md for every lock in this codebase and its verdict.
  */
-internal class WriteLocks {
-    private val writes = Mutex()
+internal class WriteLocks(
+    /** How many lanes [trustGate] is split into; 1 is one mutex. See [underTrustLanes]. */
+    val trustLanes: Int = 1,
+) {
+    init {
+        require(trustLanes in 1..MAX_TRUST_LANES) { "trustLanes must be 1..$MAX_TRUST_LANES, not $trustLanes" }
+    }
+
+    private val writes = listOf(Mutex())
 
     /**
      * THE TRUST GATE, separate from [writes] since 2026-09-04.
@@ -84,8 +92,14 @@ internal class WriteLocks {
      * gate it takes [writes] for one short hold. The drain and the reconciler only ever
      * hold the gate, so the pair cannot deadlock as long as every two-lock
      * path here goes through [gated].
+     *
+     * LANES: the gate is [trustLanes] mutexes. A commit of cards takes only the
+     * lanes of the people its cards score ([underTrustLanes]); everything else
+     * that takes the gate takes every lane, so it excludes what it always did.
+     * EVERY taker acquires in ascending lane order, which is what keeps two of
+     * them from waiting on each other.
      */
-    private val trustGate = Mutex()
+    private val trustGate = List(trustLanes) { Mutex() }
 
     /** A writer-lock label's two [IngestStats] stage names, interned at construction. */
     class Stage(
@@ -119,12 +133,16 @@ internal class WriteLocks {
     suspend fun <T> underWrites(
         stage: Stage,
         body: suspend () -> T,
-    ): T = on(writes, stage, body)
+    ): T = on(writes, stage, body = body)
 
-    /** [underWrites], on a named mutex — see [trustGate] for why there are two. */
+    /** [underWrites], on a named lock's mutexes, taken in the order given — see [trustGate] for why there are two locks. */
     private suspend fun <T> on(
-        mutex: Mutex,
+        mutexes: List<Mutex>,
         stage: Stage,
+        /** The name the hold is known by: [stage]'s lock, or one lane of it. */
+        lock: String = stage.lock,
+        /** Tells this hold from another live one under [stage]; see [IngestStats.beginHold]. */
+        holdKey: String = stage.hold,
         body: suspend () -> T,
     ): T {
         val requested = System.nanoTime()
@@ -133,23 +151,23 @@ internal class WriteLocks {
         // label, because several labels share each mutex and a label match
         // silently attributes nothing (docs/telemetry.md §15.1). The hold as it
         // stands now; the split books it by its closed shape, not its detail.
-        val blockedBy = IngestStats.holderOf(stage.lock)
+        val blockedBy = IngestStats.holderOf(lock)
         var acquired = 0L
         try {
-            return mutex.withLock {
+            return mutexes.withAll {
                 acquired = System.nanoTime()
                 // Live holder, for the question the cumulative stages cannot
                 // answer: not "the gate was held for 24 minutes since boot"
                 // but "the gate is held RIGHT NOW, by this, for this long".
                 // Two volatile writes per critical section, against a section
                 // that is measured in seconds.
-                IngestStats.beginHold(stage.hold, lock = stage.lock)
+                IngestStats.beginHold(stage.hold, lock = lock, key = holdKey)
                 try {
                     // Marked, so an engine read inside does not wait out a degraded
                     // cluster while every other writer waits on this one.
                     if (currentCoroutineContext()[WriterLockHeld.Key] != null) body() else withContext(WriterLockHeld) { body() }
                 } finally {
-                    IngestStats.endHold(stage.hold)
+                    IngestStats.endHold(holdKey)
                 }
             }
         } finally {
@@ -171,6 +189,47 @@ internal class WriteLocks {
         }
     }
 
+    /** [body] holding every mutex of this list, taken in its order and released in reverse. */
+    private suspend fun <T> List<Mutex>.withAll(body: suspend () -> T): T {
+        var taken = 0
+        try {
+            for (m in this) {
+                m.lock()
+                taken++
+            }
+            return body()
+        } finally {
+            while (taken > 0) this[--taken].unlock()
+        }
+    }
+
+    /**
+     * Take only [lanes] of [trustGate] (ascending, no repeats): a commit of
+     * cards about the people those lanes carry. Two such commits with no lane
+     * in common run side by side; every other taker of the gate excludes them.
+     *
+     * Every lane held is the whole gate, and books as it, under [INGEST_TRUST].
+     * Fewer books under [INGEST_LANE], whose holds overlap: N commits side by
+     * side for a second book N seconds.
+     */
+    suspend fun <T> underTrustLanes(
+        lanes: List<Int>,
+        body: suspend () -> T,
+    ): T {
+        require(lanes.isNotEmpty() && lanes.zipWithNext().all { (a, b) -> a < b }) { "lanes must be ascending and distinct: $lanes" }
+        if (lanes.size == trustLanes) return on(trustGate, INGEST_TRUST, body = body)
+        if (lanes.size > 1) return on(lanes.map { trustGate[it] }, INGEST_LANE, TRUST_GATE, "${INGEST_LANE.hold} $lanes", body)
+        val lock = TRUST_GATE + IngestStats.LANE_SEPARATOR + lanes.single()
+        return on(listOf(trustGate[lanes.single()]), INGEST_LANE, lock, "${INGEST_LANE.hold} $lock") { withContext(HeldTrustLane(lock)) { body() } }
+    }
+
+    /** The single trust lane a commit holds, for an annotation that must name that hold and no other (`TrustRecompute.applyCards`). */
+    class HeldTrustLane(
+        val lock: String,
+    ) : AbstractCoroutineContextElement(HeldTrustLane) {
+        companion object Key : CoroutineContext.Key<HeldTrustLane>
+    }
+
     /**
      * Take [trustGate] ALONE, under [stage] — reputation-document work that
      * never touches an event document: the projection drain and the trust
@@ -180,7 +239,7 @@ internal class WriteLocks {
     suspend fun <T> underGate(
         stage: Stage,
         body: suspend () -> T,
-    ): T = on(trustGate, stage, body)
+    ): T = on(trustGate, stage, body = body)
 
     /**
      * THE ONE TWO-LOCK SHAPE: [trustGate] when [trust], then [writes] under
@@ -208,6 +267,9 @@ internal class WriteLocks {
         /** The [trustGate] mutex, as the wait attribution names it. */
         const val TRUST_GATE = "trustGate"
 
+        /** The most lanes [trustGate] splits into. A boot reads one crash marker per possible lane (`ProjectionLedger`), so this is a bound on that too. */
+        const val MAX_TRUST_LANES = 16
+
         /**
          * Writer-lock stage labels, named for the CALLER rather than the
          * operation: these exist to say which side of the contention a stall is
@@ -224,6 +286,9 @@ internal class WriteLocks {
          * books only its gate wait here and its commit under [INGEST].
          */
         val INGEST_TRUST = Stage("lock.ingest.trust", TRUST_GATE)
+
+        /** A card commit on some of several trust lanes ([underTrustLanes]). Apart from [INGEST_TRUST] because its holds overlap, so their sum may exceed the clock. */
+        val INGEST_LANE = Stage("lock.ingest.lane", TRUST_GATE)
         val SWEEP = Stage("lock.sweep", WRITE_LOCK)
         val REINDEX = Stage("lock.reindex", WRITE_LOCK)
 

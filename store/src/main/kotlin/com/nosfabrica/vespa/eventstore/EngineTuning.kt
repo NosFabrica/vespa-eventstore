@@ -29,6 +29,7 @@ import com.nosfabrica.vespa.eventstore.engine.client.RecencyStrategy
 import com.nosfabrica.vespa.eventstore.engine.tuning.ProcessKnobs
 import com.nosfabrica.vespa.eventstore.ingest.GuardOwners
 import com.nosfabrica.vespa.eventstore.runtime.StoreKnobs
+import com.nosfabrica.vespa.eventstore.runtime.WriteLocks
 import com.nosfabrica.vespa.eventstore.runtime.DEFAULT_DEDUP_CHUNK as STORE_DEFAULT_DEDUP_CHUNK
 
 /**
@@ -180,6 +181,13 @@ class EngineTuning(
      * moves the stored ids in the background (docs/upgrading.md).
      */
     val idForm: IdForm? = null,
+    // ---- per process, added after them: LAST for the same reason -------------
+    /**
+     * `VESPA_TRUST_LANES` — PROTOTYPE: how many commits of kind 30382 cards run side by side, each for
+     * the people of its own lane, 1..16 (`WriteLocks.underTrustLanes`, docs/locking.md "Trust lanes").
+     * Default 1. Read docs/upgrading.md before running an older version after one with lanes.
+     */
+    val trustLanes: Int? = null,
 ) {
     init {
         feedBatch?.let { require(it in 0..MAX_FEED_BATCH) { "feedBatch $it is outside 0..$MAX_FEED_BATCH" } }
@@ -188,6 +196,7 @@ class EngineTuning(
         visitConcurrency?.let { require(it in 1..100) { "visitConcurrency $it is outside 1..100" } }
         idFirstMaxDirectHits?.let { require(it >= 0) { "idFirstMaxDirectHits $it is below 0" } }
         recoverySettleSecs?.let { require(it >= 0) { "recoverySettleSecs $it is below 0" } }
+        trustLanes?.let { require(it in 1..WriteLocks.MAX_TRUST_LANES) { "trustLanes $it is outside 1..${WriteLocks.MAX_TRUST_LANES}" } }
         authorShards?.let { require(it in 1..AuthorShards.MAX) { "authorShards $it is outside 1..${AuthorShards.MAX}" } }
         bucketMap()
     }
@@ -252,6 +261,7 @@ class EngineTuning(
                 trustWalkPage?.let { StoreKnobs.trustWalkPage to it },
                 trustGateSlice?.let { StoreKnobs.trustGateSlice to it },
                 expirySweepPage?.let { StoreKnobs.expirySweepPage to it },
+                trustLanes?.let { StoreKnobs.trustLanes to it },
             )
         synchronized(PIN_LOCK) {
             pins.forEach { (knob, to) -> knob.checkPin(to) }
@@ -316,6 +326,7 @@ class EngineTuning(
             "authorBuckets" to authorBuckets,
             "recoverySettleSecs" to recoverySettleSecs,
             "idForm" to idForm,
+            "trustLanes" to trustLanes,
         ).filter { it.second != null }
             .joinToString(", ", prefix = "EngineTuning(", postfix = ")") { (k, v) -> "$k=$v" }
 
@@ -383,6 +394,7 @@ class EngineTuning(
                 StoreKnobs.trustWalkPage.env,
                 StoreKnobs.trustGateSlice.env,
                 StoreKnobs.expirySweepPage.env,
+                StoreKnobs.trustLanes.env,
                 VespaApp.ACCESS_LOG_ENV,
                 AuthorShards.ENV,
                 AuthorShards.BUCKETS_ENV,
@@ -487,6 +499,7 @@ class EngineTuning(
                     authorBuckets = bucketsRaw.takeIf { buckets != null && agreeing },
                     recoverySettleSecs = int(ClientTuning.RECOVERY_SETTLE_SECS, 0..Int.MAX_VALUE),
                     idForm = choice(IdForm.ENV, IdForm::parse, "string, both, ready, longs"),
+                    trustLanes = int(StoreKnobs.trustLanes.env, 1..WriteLocks.MAX_TRUST_LANES),
                 )
             require(problems.isEmpty()) { "the store's environment has ${problems.size} bad setting(s): ${problems.joinToString("; ")}" }
             return tuning

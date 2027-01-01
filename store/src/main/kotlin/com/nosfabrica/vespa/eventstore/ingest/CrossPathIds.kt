@@ -44,6 +44,10 @@ import java.util.concurrent.ConcurrentHashMap
  * the first may yet fail, and a refused event is re-offered and then meets
  * whatever landed. Atomic per id: the check and the claim are one `compute`.
  *
+ * A TRUST LANE IS A PATH OF ITS OWN here (`WriteLocks.trustLanes`): an id fixes
+ * the person its card scores and so its lane, and two different cards under one
+ * id, in two lanes, would otherwise meet nowhere.
+ *
  * Costs one map update per event at each end of a write; on traffic whose ids
  * are hashes, no claim is ever refused. In-process only, like every lock here
  * (`docs/multi-node-consistency.md`).
@@ -51,22 +55,12 @@ import java.util.concurrent.ConcurrentHashMap
 internal class CrossPathIds {
     enum class Path { PLAIN, TRUST }
 
-    /** How many claims each path holds on one id; an id with none is absent. */
+    /** Who holds one id, and how many claims deep; an id nobody holds is absent. */
     private class Holds(
-        val plain: Int,
-        val trust: Int,
-    ) {
-        fun count(path: Path) = if (path == Path.PLAIN) plain else trust
-
-        fun plus(
-            path: Path,
-            n: Int,
-        ): Holds? {
-            val p = if (path == Path.PLAIN) plain + n else plain
-            val t = if (path == Path.TRUST) trust + n else trust
-            return if (p == 0 && t == 0) null else Holds(p, t)
-        }
-    }
+        val path: Path,
+        val lane: Int,
+        val n: Int,
+    )
 
     private val held = ConcurrentHashMap<String, Holds>()
 
@@ -81,27 +75,29 @@ internal class CrossPathIds {
     suspend fun <T> holding(
         path: Path,
         ids: Collection<String>,
+        /** Per id, in [ids]' order, the trust lane its event commits in; null when the path has one. */
+        lanes: List<Int>? = null,
         body: suspend (refused: Set<String>) -> T,
     ): T {
-        val other = if (path == Path.PLAIN) Path.TRUST else Path.PLAIN
         val claimed = ArrayList<String>(ids.size)
         var refused: MutableSet<String>? = null
         try {
-            for (id in ids) {
+            ids.forEachIndexed { i, id ->
+                val lane = lanes?.get(i) ?: 0
                 var ok = true
                 held.compute(id) { _, cur ->
-                    if (cur != null && cur.count(other) > 0) {
+                    if (cur != null && (cur.path != path || cur.lane != lane)) {
                         ok = false
                         cur
                     } else {
-                        (cur ?: Holds(0, 0)).plus(path, 1)
+                        Holds(path, lane, (cur?.n ?: 0) + 1)
                     }
                 }
                 if (ok) claimed += id else (refused ?: HashSet<String>().also { refused = it }) += id
             }
             return body(refused ?: emptySet())
         } finally {
-            for (id in claimed) held.computeIfPresent(id) { _, cur -> cur.plus(path, -1) }
+            for (id in claimed) held.computeIfPresent(id) { _, cur -> if (cur.n == 1) null else Holds(cur.path, cur.lane, cur.n - 1) }
         }
     }
 }

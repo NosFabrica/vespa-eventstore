@@ -26,9 +26,11 @@ import com.nosfabrica.vespa.eventstore.engine.doc.ReputationCells
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.ServiceKey
 import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
+import com.nosfabrica.vespa.eventstore.runtime.WriteLocks
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -78,6 +80,16 @@ internal value class Stamp(
  * 64-hex so no card can collide with it ([subjectOf] admits only 64-hex).
  * Subjects ride its influence cells, services its follower cells.
  *
+ * ONE MARKER PER LANE. Where card commits run in lanes (`WriteLocks.trustLanes`),
+ * each lane's brackets write a marker document of their own ([laneMarker]), for
+ * two reasons. A bracket clears the cells it wrote when it finishes cleanly, and
+ * two lanes may insure the SAME service (a batch past
+ * `TrustProjection.DIRT_SUBJECT_CAP`): in one document the first to finish would
+ * take the other's insurance with its own. And updates of one document queue
+ * behind each other in the engine. What is PENDING stays one ledger, in
+ * [unfinished]; an entry it holds may have its cell in any of the documents, so
+ * a retirement, which holds every lane, clears them all ([markers]).
+ *
  * WHY [unfinished] IS AN ATOMIC AND NOT A FIELD. It used to be plain fields,
  * safe because every entry point ran under the store's ONE writer lock. The
  * trust-gate split (NostrSemanticsStore.trustGate) ended that: a kind-1 insert
@@ -125,6 +137,14 @@ internal class ProjectionLedger(
     private val reputations: ReputationIndex,
     private val recompute: TrustRecompute,
 ) {
+    /**
+     * Every marker document this process may have cells in: the original, one
+     * per lane a bracket has used, and any a previous process left cells in.
+     * Added to before the first cell is written, and read by [retire] with
+     * every lane held, so a document is never missed.
+     */
+    private val markers: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply { add(MARKER_KEY) }
+
     /** The ledger's entries and the stamp each was last named by. Immutable; every change is a CAS. */
     private class StampedWork(
         val toRederive: Map<String, Stamp>,
@@ -193,7 +213,8 @@ internal class ProjectionLedger(
      * published 8 would never invalidate. That holds because [queue] is only
      * reached through [insuring], and every path into it holds the store's
      * TRUST GATE, so stamp allocation and publication are one critical
-     * section: a card or provider-list commit holds the gate alone, as do the
+     * section or, where cards commit in lanes, because [queue] takes its stamp
+     * inside the CAS that publishes it: a provider-list commit holds the gate alone, as do the
      * sweeps' and the reindex's trust passes, the provider refresher and the
      * reconciler; a kind 5/62, a filter delete, a mixed batch and a
      * transaction hold it and then `writes`. A write with no trust kind never
@@ -215,6 +236,13 @@ internal class ProjectionLedger(
     /** Set by [drainInBackground]; null means settle work inline, the read-your-writes mode. */
     @Volatile
     private var onWorkQueued: (() -> Unit)? = null
+
+    /**
+     * Whether a background drain settles what a commit leaves. Without one,
+     * [insuring] drains INLINE, and a drain derives any subject it finds, so its
+     * caller must hold the whole trust gate: no lanes then.
+     */
+    val drainsInBackground: Boolean get() = onWorkQueued != null
 
     /**
      * Switch to DEFERRED mode: [insuring] leaves work pending and fires
@@ -242,7 +270,10 @@ internal class ProjectionLedger(
      * 32 callers each wrote their own cell to it and Vespa queued them behind
      * each other — 78 ms per marker op, measured, against 5 ms of cell write.
      */
-    inner class Cover internal constructor() {
+    inner class Cover internal constructor(
+        /** The document this bracket's cells go to: its lane's, or the original. */
+        private val marker: String,
+    ) {
         private val lock = Mutex()
 
         // Mutable, and touched only under [lock] (or after the block, by the
@@ -287,7 +318,7 @@ internal class ProjectionLedger(
                 // Cell adds, which the engine sends as one update of the marker
                 // document at any size: no read, no doc rewrite, and
                 // already-pending work persists nothing.
-                addMarkerCells(delta)
+                addMarkerCells(marker, delta)
                 persistedSubjects += delta.toRederive
                 persistedServices += delta.toRewalk
             }
@@ -322,7 +353,7 @@ internal class ProjectionLedger(
                 val mine = subjects.filterTo(LinkedHashSet()) { persistedSubjects.remove(it) }
                 // Never a cell some queued work still needs: pending is insured too.
                 mine.removeAll(pendingNow().toRederive.keys)
-                clearMarkerCells(ProjectionWork(mine, emptySet()))
+                clearMarkerCells(marker, ProjectionWork(mine, emptySet()))
                 true
             }
         }
@@ -347,10 +378,14 @@ internal class ProjectionLedger(
      */
     suspend fun <T> insuring(
         couldInvalidate: ProjectionWork,
+        /** The trust lane the caller holds, whose marker this bracket writes; null when it holds the whole gate. Of several held, any one. */
+        lane: Int? = null,
         block: suspend (Cover) -> Outcome<T>,
     ): T {
         adoptStoredMarkerOnce()
-        val cover = Cover()
+        val marker = lane?.let(::laneMarker) ?: MARKER_KEY
+        markers += marker
+        val cover = Cover(marker)
         cover.extend(couldInvalidate)
         val outcome: Outcome<T>
         try {
@@ -393,7 +428,7 @@ internal class ProjectionLedger(
         // peer cell that landed between its GET and its remove. A drain that
         // empties the ledger still drops it ([retire]); a commit no longer does.
         val spent = cover.persisted - queued
-        if (!spent.isEmpty()) clearMarkerCells(spent)
+        if (!spent.isEmpty()) clearMarkerCells(marker, spent)
         val deferred = onWorkQueued
         if (deferred == null) {
             drain(WriteGate.DIRECT) // settle inline: the caller holds the writer lock
@@ -406,8 +441,10 @@ internal class ProjectionLedger(
     /** Union [work] into the ledger, freshly stamped, and return the result; a no-op CAS when [work] is empty. */
     private fun queue(work: ProjectionWork): ProjectionWork {
         if (work.isEmpty()) return pendingNow().toWork()
-        val stamp = Stamp(stamps.incrementAndGet())
-        return unfinished.updateAndGet { (it ?: StampedWork.NONE).plus(work, stamp) }!!.toWork()
+        // Stamped INSIDE the swap: lanes queue side by side, and a stamp taken before it could
+        // publish after a newer one ([invalidatedThrough] needs them visible in order). A retry
+        // only skips a number.
+        return unfinished.updateAndGet { (it ?: StampedWork.NONE).plus(work, Stamp(stamps.incrementAndGet())) }!!.toWork()
     }
 
     /**
@@ -598,7 +635,7 @@ internal class ProjectionLedger(
             // ([addMarkerCells]) touches this same document, and the gate is the
             // only thing ordering the two. An entry re-added since keeps its cell.
             val live = pendingNow()
-            clearMarkerCells(
+            val spent =
                 ProjectionWork(
                     done.toRederive.keys
                         .filterNot { live.toRederive.containsKey(it) }
@@ -606,8 +643,10 @@ internal class ProjectionLedger(
                     done.toRewalk.keys
                         .filterNot { live.toRewalk.containsKey(it) }
                         .toSet(),
-                ),
-            )
+                )
+            // Every marker: which one holds an entry's cell is not recorded, and removing a cell
+            // that is not there changes nothing.
+            markers.forEach { clearMarkerCells(it, spent) }
             // Nothing left here: drop the document, so a marker that survives
             // a drain is drift or a commit's emptied husk (see [insuring]),
             // never spent cells. The marker legitimately
@@ -617,8 +656,10 @@ internal class ProjectionLedger(
             // a document whose contents it never looked at. A peer's insurance
             // written after that read survives, where a blind delete took it.
             if (live.isEmpty()) {
-                clearMarkerCells(storedMarker())
-                dropMarkerIfEmpty()
+                markers.forEach {
+                    clearMarkerCells(it, storedMarker(it))
+                    dropMarkerIfEmpty(it)
+                }
             }
         }
     }
@@ -630,7 +671,10 @@ internal class ProjectionLedger(
      */
     private suspend fun adoptStoredMarkerOnce(): ProjectionWork {
         unfinished.get()?.let { return it.toWork() }
-        val stored = storedMarker()
+        // Every lane's, whatever this process runs with: the one that died may have had more.
+        val left = ALL_MARKERS.associateWith { storedMarker(it) }.filterValues { !it.isEmpty() }
+        markers += left.keys
+        val stored = left.values.fold(ProjectionWork.NONE, ProjectionWork::plus)
         // Two first readers race harmlessly: both read the same marker, and the
         // loser's copy is dropped rather than overwriting work the winner has
         // since added. Inherited entries carry stamp 0, below every add.
@@ -639,25 +683,31 @@ internal class ProjectionLedger(
     }
 
     /** Write-ahead append: one pipelined tensor-cell add per NEW entry — no read, no doc rewrite. */
-    private suspend fun addMarkerCells(work: ProjectionWork) {
+    private suspend fun addMarkerCells(
+        marker: String,
+        work: ProjectionWork,
+    ) {
         if (work.isEmpty()) return
         val cells = ArrayList<ReputationCells>(work.toRederive.size + work.toRewalk.size)
-        work.toRederive.forEach { cells += ReputationCells(MARKER_KEY, ServiceKey(it), 1, null) }
-        work.toRewalk.forEach { cells += ReputationCells(MARKER_KEY, ServiceKey(it), null, 1.0) }
+        work.toRederive.forEach { cells += ReputationCells(marker, ServiceKey(it), 1, null) }
+        work.toRewalk.forEach { cells += ReputationCells(marker, ServiceKey(it), null, 1.0) }
         IngestStats.timed(MARKER_STAGE) { reputations.updateCells(cells) }
     }
 
     /** The mirror of [addMarkerCells]: drop exactly these entries' cells, leaving every other cell alone. */
-    private suspend fun clearMarkerCells(work: ProjectionWork) {
+    private suspend fun clearMarkerCells(
+        marker: String,
+        work: ProjectionWork,
+    ) {
         if (work.isEmpty()) return
         val cells = ArrayList<CellRemoval>(work.toRederive.size + work.toRewalk.size)
-        work.toRederive.forEach { cells += CellRemoval(MARKER_KEY, ServiceKey(it), influence = true, followers = false) }
-        work.toRewalk.forEach { cells += CellRemoval(MARKER_KEY, ServiceKey(it), influence = false, followers = true) }
+        work.toRederive.forEach { cells += CellRemoval(marker, ServiceKey(it), influence = true, followers = false) }
+        work.toRewalk.forEach { cells += CellRemoval(marker, ServiceKey(it), influence = false, followers = true) }
         IngestStats.timed(MARKER_STAGE) { reputations.removeCells(cells) }
     }
 
-    /** The marker's cells as they are STORED right now — the only emptiness this class is allowed to act on. */
-    private suspend fun storedMarker(): ProjectionWork = reputations.get(MARKER_KEY)?.let { ProjectionWork(it.influenceScores.keys.unwrap(), it.followerCounts.keys.unwrap()) } ?: ProjectionWork.NONE
+    /** [marker]'s cells as they are STORED right now — the only emptiness this class is allowed to act on. */
+    private suspend fun storedMarker(marker: String): ProjectionWork = reputations.get(marker)?.let { ProjectionWork(it.influenceScores.keys.unwrap(), it.followerCounts.keys.unwrap()) } ?: ProjectionWork.NONE
 
     /**
      * Remove the marker IF the stored document has no cells left — the
@@ -677,10 +727,10 @@ internal class ProjectionLedger(
      * conditional remove), which is a design change and not a guard. Until
      * then this is a smaller window, not the absence of one.
      */
-    private suspend fun dropMarkerIfEmpty() =
+    private suspend fun dropMarkerIfEmpty(marker: String) =
         IngestStats.timed(MARKER_STAGE) {
-            val stored = reputations.get(MARKER_KEY) ?: return@timed
-            if (stored.influenceScores.isEmpty() && stored.followerCounts.isEmpty()) reputations.remove(MARKER_KEY)
+            val stored = reputations.get(marker) ?: return@timed
+            if (stored.influenceScores.isEmpty() && stored.followerCounts.isEmpty()) reputations.remove(marker)
         }
 
     companion object {
@@ -690,6 +740,12 @@ internal class ProjectionLedger(
          * real subject's parent doc and never joins ranking.
          */
         const val MARKER_KEY = "projection-dirty"
+
+        /** Trust lane [lane]'s own marker document, as unable to be a subject as [MARKER_KEY]. */
+        fun laneMarker(lane: Int): String = "$MARKER_KEY-lane-$lane"
+
+        /** The marker documents any process can have left, whatever its lane count. */
+        private val ALL_MARKERS: List<String> = listOf(MARKER_KEY) + List(WriteLocks.MAX_TRUST_LANES, ::laneMarker)
 
         /** Registry key — the operator reads this string on the trust page. */
         const val DRAIN = "trust-drain"

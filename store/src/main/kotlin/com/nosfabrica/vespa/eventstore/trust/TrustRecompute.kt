@@ -41,6 +41,7 @@ import com.vitorpamplona.quartz.nip85TrustedAssertions.users.UserAssertionEvent
 import com.vitorpamplona.quartz.nip85TrustedAssertions.users.subjectPubKey
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 
 /**
@@ -405,7 +406,8 @@ internal class TrustRecompute(
         }
         unmapped?.let(providers::noteSkipped)
         if (updates.isEmpty()) return unapplied
-        IngestStats.annotateHold("cell update over ${updates.size} card(s)", WriteLocks.TRUST_GATE, shape = "cell update")
+        val held = currentCoroutineContext()[WriteLocks.HeldTrustLane]?.lock ?: WriteLocks.TRUST_GATE
+        IngestStats.annotateHold("cell update over ${updates.size} card(s)", held, shape = "cell update")
         IngestStats.timed("proj.write") { reputations.updateCells(updates) }
         return unapplied
     }

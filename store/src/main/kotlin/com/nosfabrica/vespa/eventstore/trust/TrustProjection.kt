@@ -249,11 +249,13 @@ class TrustProjection(
      */
     internal suspend fun <T> commit(
         planned: List<Event> = emptyList(),
+        /** The trust lane the caller holds when it is not the whole gate; see [ProjectionLedger.insuring]. */
+        lane: Int? = null,
         body: suspend () -> T,
     ): T {
         if (currentCoroutineContext()[CommitScope] != null) return body()
         val insurance = insuranceForPlanned(planned)
-        return backlog.insuring(insurance) { cover ->
+        return backlog.insuring(insurance, lane) { cover ->
             val scope = CommitScope(cover, coarse = insurance.toRewalk.isNotEmpty())
             val result = withContext(scope) { body() }
             flush(scope)

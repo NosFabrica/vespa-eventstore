@@ -320,6 +320,39 @@ through, red with the pass back on both locks. `CrossPathIdsTest` holds the
 claim rules. The reindex's trust pass and the refresher moved to the gate on
 the same argument with no test of their own beyond the existing suites.
 
+### Trust lanes: card commits split by person scored (PROTOTYPE, 2027-01)
+
+`VESPA_TRUST_LANES` (`EngineTuning.trustLanes`, 1..16, default 1) splits the trust gate into that
+many mutexes. A commit of kind 30382 cards takes only the lanes of the people it scores
+(`WriteLocks.underTrustLanes`), so commits about different people run side by side. This is the
+"striping by subject" named above.
+
+By person and not by signer, because both things a card's commit orders belong to the person: its
+versions share `(30382, signer, person)`, and its cell is on the person's reputation document. A
+run one service signed still uses every lane.
+
+| takes one lane | takes every lane, in ascending order |
+|---|---|
+| a card; each lane's share of a batch's cards | a provider list, kinds 5 and 62, a mixed batch, a transaction, `delete` |
+| | the drain and its marker cleanup, the reconciler, the provider refresher, the sweeps' and the reindex's trust passes |
+
+So every exclusion this file argues for still holds, and nothing that took the gate needed a new
+argument. What had to change with it:
+
+- **The crash marker is a document per lane** (`projection-dirty-lane-N`). A bracket clears the
+  cells it wrote when it ends cleanly, and two lanes can insure the same service; in one document the
+  first to end took the other's insurance. A process reads all seventeen documents once, whatever its
+  own lane count, so a crash with four lanes is healed by a process with one.
+- **A batch is split before its commit**, provider lists first and under every lane, so that a card
+  is judged by the map its own batch's list makes. Under 64 cards a lane it stays one commit. If one
+  lane fails the others finish, then the batch throws, as a batch that half landed always did.
+- **An id is claimed per lane** (`CrossPathIds`), for callers whose ids are not hashes.
+- **A ledger stamp is taken inside the swap that publishes it**, since lanes may queue at once.
+- **No lanes without the background drain**: an inline drain derives whoever is queued.
+
+Lane commits book under `lock.ingest.lane`, whose hold adds up over lanes and can pass 100% of the
+clock. `lock.ingest.trust` then means the whole gate. `TrustLanesTest` pins each row of the table.
+
 ### `GuardOwners.swapLock`, for the record
 
 A lock-free swap is possible — publish `State(blooms, noting)` as one

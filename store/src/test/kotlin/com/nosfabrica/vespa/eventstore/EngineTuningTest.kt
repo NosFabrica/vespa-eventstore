@@ -76,6 +76,7 @@ class EngineTuningTest {
                     "VESPA_TRUST_WALK_PAGE" to "100",
                     "VESPA_TRUST_GATE_SLICE" to "50",
                     "VESPA_EXPIRY_SWEEP_PAGE" to "300",
+                    "VESPA_TRUST_LANES" to "4",
                     "VESPA_ACCESS_LOG" to "Disabled",
                 ),
             )
@@ -103,6 +104,7 @@ class EngineTuningTest {
         assertEquals(100, t.trustWalkPage)
         assertEquals(50, t.trustGateSlice)
         assertEquals(300, t.expirySweepPage)
+        assertEquals(4, t.trustLanes)
         assertEquals("disabled", t.accessLog)
     }
 
@@ -147,6 +149,8 @@ class EngineTuningTest {
         assertFailsWith<IllegalArgumentException> { EngineTuning(feedBatch = -1) }
         assertFailsWith<IllegalArgumentException> { EngineTuning(dedupChunk = 0) }
         assertFailsWith<IllegalArgumentException> { EngineTuning(expirySweepPage = 0) }
+        assertFailsWith<IllegalArgumentException> { EngineTuning(trustLanes = 0) }
+        assertFailsWith<IllegalArgumentException> { EngineTuning(trustLanes = 17) }
         assertFailsWith<IllegalArgumentException> { EngineTuning(accessLog = "json") }
         assertFailsWith<IllegalArgumentException> { EngineTuning(idFirstMaxDirectHits = -1) }
         assertEquals(0, EngineTuning(idFirstMaxDirectHits = 0).idFirstMaxDirectHits, "0 is a setting: always id-first")
@@ -160,7 +164,7 @@ class EngineTuningTest {
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
         assertEquals(120, EngineTuning.DEFAULT_RECOVERY_SETTLE_SECS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(33, EngineTuning.VARIABLES.size)
+        assertEquals(34, EngineTuning.VARIABLES.size)
     }
 
     /** 0 turns the window off, so it is in range; a negative or unparseable one is a bad setting, named at boot. */

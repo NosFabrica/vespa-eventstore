@@ -2666,6 +2666,22 @@ above (4 cores, Vespa 8.763.13), one run per row:
 Vespa remembers a removed document for 14 days (`pruneremoveddocumentsage`), at about 38 bytes of memory
 and 48 of disk each (300,000 events stored and removed). A put over the same document removes nothing.
 
+**Card commits in lanes (`VESPA_TRUST_LANES`, prototype, 2027-01-01).** One lane against four, event-id
+keys, 4 callers, batch 1000, on one box of 4 cores holding both Vespa 8.763.13 and the client. Two runs of
+each arm, alternated; both given. Run 3 supersedes run 2. The delayed arm puts 40 ms on every request
+(a proxy on the way in), to stand for a cluster where a commit mostly waits: its marker round trip then
+reads 54 ms, against 41-49 ms on production that day.
+
+| | lanes | run 1, fresh (cards/s) | run 2 | run 3 |
+|---|---:|---:|---:|---:|
+| no delay (N=20000) | 1 | 2,458 / 3,110 | 1,523 / 1,589 | 2,003 / 1,919 |
+| | 4 | 2,867 / 2,790 | 1,504 / 1,440 | 2,013 / 1,981 |
+| 40 ms a request (N=12000) | 1 | 1,759 / 1,836 | 727 / 960 | 1,007 / 1,121 |
+| | 4 | 2,103 / 2,080 | 975 / 1,052 | 1,395 / 1,360 |
+
+With no delay the box was ~90% busy and lanes bought nothing: they overlap waiting, not work. With it, 16%
+on fresh cards and 20-30% on superseding ones. What a cluster gains is not measured.
+
 **Address-keyed: the per-card bracket.** The bulk path replayed each address
 through `putIfNewer`, and the trust projection reacts per CALL: every card
 paid its own crash-ledger bracket and its own cell write. Per 1000-card batch

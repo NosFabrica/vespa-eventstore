@@ -60,6 +60,9 @@ import kotlin.random.Random
  * Signatures are never verified by the store, so the cards carry a random id
  * and an empty signature.
  *
+ * `VESPA_TRUST_LANES` is the store's own setting: run it at 1 and at 4, with WORKERS
+ * to match, to compare card commits in lanes with one at a time.
+ *
  *     VESPA_URL=http://localhost:8080 N=150000 BATCH=1000 WORKERS=2 \
  *       ./gradlew :benchmark:cardRunProbe
  */
@@ -90,7 +93,7 @@ object CardRunProbe {
 
     private fun stage(name: String): IngestStats.Stage = IngestStats.snapshot()[name] ?: IngestStats.Stage(0, 0, 0)
 
-    private val STAGES = listOf("lock.ingest.trust.wait", "lock.ingest.hold", "dedup", "versions", "supersede", "write", "remove", "proj.write", "proj.marker")
+    private val STAGES = listOf("lock.ingest.trust.wait", "lock.ingest.trust.hold", "lock.ingest.lane.wait", "lock.ingest.lane.hold", "dedup", "versions", "supersede", "write", "remove", "proj.write", "proj.marker")
 
     @JvmStatic
     fun main(args: Array<String>) =

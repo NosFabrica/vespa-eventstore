@@ -86,6 +86,10 @@ import com.vitorpamplona.quartz.nip65RelayList.AdvertisedRelayListEvent
 import com.vitorpamplona.quartz.nip85TrustedAssertions.list.TrustProviderListEvent
 import com.vitorpamplona.quartz.nip85TrustedAssertions.users.UserAssertionEvent
 import com.vitorpamplona.quartz.utils.Hex
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
@@ -240,6 +244,8 @@ class NostrSemanticsStore(
     val relayAliases: Set<NormalizedRelayUrl> = emptySet(),
     /** Asked before every write; throws while the engine is not ready for it. Told whether the write only frees space. Last. */
     private val admitWrite: (freesSpace: Boolean) -> Unit = {},
+    /** Trust lanes ([WriteLocks.underTrustLanes]), or null — the default — for `VESPA_TRUST_LANES`. Internal — a test seam. */
+    internal val trustLanes: Int? = null,
 ) : LensedEventStore {
     init {
         require(!(readOnly && writers == WriterTopology.SINGLE_WRITER)) {
@@ -261,7 +267,7 @@ class NostrSemanticsStore(
     }
 
     /** The two writer mutexes and their wait/hold accounting — see [WriteLocks]. */
-    private val locks = WriteLocks()
+    private val locks = WriteLocks(trustLanes ?: StoreKnobs.trustLanes.value)
 
     // Owners with any stored tombstone/vanish; everyone else's inserts skip the
     // NIP-09/62 guard probes entirely (see GuardOwners for the safety argument).
@@ -560,13 +566,51 @@ class NostrSemanticsStore(
      * (`TrustProjection.putAll`), so it never touches the ledger a card
      * commit holds.
      */
-    private suspend fun <T> lockedForTrustRecords(body: suspend () -> T): T = locks.underGate(WriteLocks.INGEST_TRUST) { committing(trust = true, body = body) }
+    private suspend fun <T> lockedForTrustRecords(
+        event: Event,
+        body: suspend () -> T,
+    ): T = trustRecordsLocked(trustLaneOf(event)?.let(::listOf)) { lane -> committing(trust = true, lane = lane, body = body) }
+
+    /**
+     * Whether cards commit in LANES, each for the people it carries, or one at
+     * a time under the whole gate.
+     *
+     * WHY BY PERSON SCORED. Everything a card's commit orders is about the
+     * person it scores: its versions share `(30382, signer, person)`, and its
+     * cell is on that person's reputation document. So two lanes share no
+     * address and no reputation document, and a run one service signed still
+     * spreads over every lane, which a split by signer would not do. What does
+     * cross people takes every lane: a provider list (it changes the map every
+     * card is judged by), kinds 5 and 62, the drain, the sweeps, the reindex.
+     * The crash marker is per lane ([ProjectionLedger]).
+     *
+     * Needs the background drain: an inline one derives whoever is queued
+     * ([ProjectionLedger.drainsInBackground]).
+     */
+    private fun lanesCards(): Boolean = locks.trustLanes > 1 && (index as? TrustProjection)?.backlog?.drainsInBackground == true
+
+    /** The lane [event]'s commit takes, or null when it takes the whole gate. */
+    private fun trustLaneOf(event: Event): Int? {
+        if (!lanesCards() || event.kind != UserAssertionEvent.KIND) return null
+        val h =
+            event.tags
+                .dTag()
+                .orEmpty()
+                .hashCode()
+        return Math.floorMod(h xor (h ushr 16), locks.trustLanes)
+    }
+
+    /** [body] under [lanes] of the trust gate, or all of it for null; handed the lane whose crash marker it writes. */
+    private suspend fun <T> trustRecordsLocked(
+        lanes: List<Int>?,
+        body: suspend (lane: Int?) -> T,
+    ): T = if (lanes == null) locks.underGate(WriteLocks.INGEST_TRUST) { body(null) } else locks.underTrustLanes(lanes) { body(lanes.first()) }
 
     private suspend fun <T> lockedForWrite(
         event: Event,
         body: suspend () -> T,
     ): T {
-        if (isTrustRecord(event)) return lockedForTrustRecords(body)
+        if (isTrustRecord(event)) return lockedForTrustRecords(event, body)
         // ONE answer for both: a gate taken without its commit would leave the
         // flush unordered, a commit without its gate would flush outside it.
         val trust = touchesTrust(event)
@@ -599,12 +643,14 @@ class NostrSemanticsStore(
     private suspend fun <T> committing(
         trust: Boolean,
         planned: List<Event> = emptyList(),
+        /** The trust lane held, when it is not the whole gate. */
+        lane: Int? = null,
         body: suspend () -> T,
     ): T {
         val projection = index as? TrustProjection
         if (!trust || projection == null) return body()
         val outcome =
-            projection.commit(planned) {
+            projection.commit(planned, lane) {
                 try {
                     Result.success(body())
                 } catch (e: RejectedException) {
@@ -647,7 +693,7 @@ class NostrSemanticsStore(
         path: CrossPathIds.Path,
         event: Event,
         body: suspend () -> Unit,
-    ) = crossPathIds.holding(path, listOf(event.id)) { refused ->
+    ) = crossPathIds.holding(path, listOf(event.id), listOf(claimLane(event))) { refused ->
         if (refused.isNotEmpty()) throw IllegalStateException("event ${event.id} (kind ${event.kind}): another event with this id is being written; offer it again")
         body()
     }
@@ -753,13 +799,69 @@ class NostrSemanticsStore(
         val trustAt = BooleanArray(events.size) { touchesTrust(events[it]) }
         val trustCount = trustAt.count { it }
         if (trustCount == 0) return insertRecords(events, trust = false, bulk = bulk)
-        if (trustCount == events.size) return insertRecords(events, trust = true, bulk = bulk)
+        if (trustCount == events.size) return insertTrustRecords(events, bulk)
         val plainOut = insertRecords(events.filterIndexed { i, _ -> !trustAt[i] }, trust = false, bulk = bulk)
-        val trustOut = insertRecords(events.filterIndexed { i, _ -> trustAt[i] }, trust = true, bulk = bulk)
+        val trustOut = insertTrustRecords(events.filterIndexed { i, _ -> trustAt[i] }, bulk)
         var p = 0
         var t = 0
         return events.indices.map { i -> if (trustAt[i]) trustOut[t++] else plainOut[p++] }
     }
+
+    /**
+     * A batch's cards and provider lists, the cards spread over the trust lanes
+     * ([lanesCards]) when there are lanes.
+     *
+     * The LISTS GO FIRST, under the whole gate: a card that follows its service's
+     * list in one batch must be judged by the map that names it. Nothing else
+     * about their order shows; a list and a card share no address. Then each
+     * lane's cards commit at once, a commit each.
+     *
+     * A run too small to be worth a commit per lane ([LANE_MIN] cards each)
+     * stays one commit, under the lanes it needs.
+     *
+     * A lane that fails does not stop the others: they finish, then the batch
+     * throws, and the caller's re-offer reads what landed as stored.
+     */
+    private suspend fun insertTrustRecords(
+        events: List<Event>,
+        bulk: Boolean,
+    ): List<IEventStore.InsertOutcome> {
+        if (!lanesCards()) return insertRecords(events, trust = true, bulk = bulk)
+        val outcomes = arrayOfNulls<IEventStore.InsertOutcome>(events.size)
+        val (cards, lists) = events.indices.partition { events[it].kind == UserAssertionEvent.KIND }
+
+        suspend fun run(
+            rows: List<Int>,
+            lanes: List<Int>?,
+        ) = insertRecords(rows.map { events[it] }, trust = true, bulk = bulk, lanes = lanes).forEachIndexed { i, o -> outcomes[rows[i]] = o }
+
+        if (lists.isNotEmpty()) run(lists, null)
+        val byLane = cards.groupBy { trustLaneOf(events[it])!! }.toSortedMap()
+        if (byLane.size == 1 || cards.size < byLane.size * LANE_MIN) {
+            if (cards.isNotEmpty()) run(cards, byLane.keys.toList())
+        } else {
+            val failures =
+                supervisorScope {
+                    byLane.map { (lane, rows) -> async { run(rows, listOf(lane)) } }.mapNotNull { part ->
+                        try {
+                            part.await()
+                            null
+                        } catch (t: Throwable) {
+                            currentCoroutineContext().ensureActive()
+                            t
+                        }
+                    }
+                }
+            failures.firstOrNull()?.let { first ->
+                failures.drop(1).forEach { if (it !== first) first.addSuppressed(it) }
+                throw first
+            }
+        }
+        return outcomes.map { it!! }
+    }
+
+    /** What an event's id is claimed under beside its path ([CrossPathIds]): its trust lane, or -1 for what takes none. */
+    private fun claimLane(event: Event): Int = trustLaneOf(event) ?: -1
 
     /**
      * One run of plain records (no kind 5/62) — the bulk path when [bulk], a
@@ -771,17 +873,19 @@ class NostrSemanticsStore(
         events: List<Event>,
         trust: Boolean,
         bulk: Boolean,
+        /** The trust lanes its cards take, null for the whole gate. */
+        lanes: List<Int>? = null,
     ): List<IEventStore.InsertOutcome> {
         // The caller routes any kind 5/62 to the mixed path first; a trust run here is cards and lists.
         check(!trust || events.all(::isTrustRecord)) { "a trust run of records holds a kind that needs writes" }
         // Claimed BEFORE the plan, whose dedup probe is the first read that decides a write.
         val path = if (trust) CrossPathIds.Path.TRUST else CrossPathIds.Path.PLAIN
-        return crossPathIds.holding(path, events.map { it.id }) { refused ->
-            if (refused.isEmpty()) return@holding insertClaimedRecords(events, trust, bulk)
+        return crossPathIds.holding(path, events.map { it.id }, events.map(::claimLane)) { refused ->
+            if (refused.isEmpty()) return@holding insertClaimedRecords(events, trust, bulk, lanes)
             // Another event under the same id is being written by the other path: a transient
             // failure the caller re-offers, never `duplicate:` (that write may yet fail).
             val kept = events.filter { it.id !in refused }
-            val keptOut = if (kept.isEmpty()) emptyList() else insertClaimedRecords(kept, trust, bulk)
+            val keptOut = if (kept.isEmpty()) emptyList() else insertClaimedRecords(kept, trust, bulk, lanes)
             var k = 0
             events.map { if (it.id in refused) IEventStore.InsertOutcome.Failed(Rejections.INSERT_FAILED) else keptOut[k++] }
         }
@@ -792,8 +896,9 @@ class NostrSemanticsStore(
         events: List<Event>,
         trust: Boolean,
         bulk: Boolean,
+        lanes: List<Int>?,
     ): List<IEventStore.InsertOutcome> {
-        if (!bulk) return recordsLocked(trust) { committing(trust) { events.map { admission.tryAdmit(it) } } }
+        if (!bulk) return recordsLocked(trust, lanes) { lane -> committing(trust, lane = lane) { events.map { admission.tryAdmit(it) } } }
         // PLANNED OUTSIDE THE LOCKS, as before: the plan is reads only.
         val plan = bulkRecords.plan(events)
         // Only what survived the lock-free dedup is declared: a mirror's card
@@ -809,14 +914,15 @@ class NostrSemanticsStore(
         // Unless one of them names an address a failed write left owing a
         // sweep: that re-offer is the write that finishes it ([OwedSweeps]).
         if (!trust && plan.outcome.all { it != null } && !owedSweeps.owesAny(events)) return plan.outcome.map { it!! }
-        return recordsLocked(trust) { committing(trust, planned) { bulkRecords.commit(plan) } }
+        return recordsLocked(trust, lanes) { lane -> committing(trust, planned, lane) { bulkRecords.commit(plan) } }
     }
 
-    /** [insertRecords]' lock: the gate alone for a trust run (its commit is the caller's), [writes] for a plain one. */
+    /** [insertRecords]' lock: the gate alone, or [lanes] of it, for a trust run (its commit is the caller's), [writes] for a plain one. */
     private suspend fun <T> recordsLocked(
         trust: Boolean,
-        body: suspend () -> T,
-    ): T = if (trust) locks.underGate(WriteLocks.INGEST_TRUST, body) else locks.underWrites(WriteLocks.INGEST, body)
+        lanes: List<Int>?,
+        body: suspend (lane: Int?) -> T,
+    ): T = if (trust) trustRecordsLocked(lanes, body) else locks.underWrites(WriteLocks.INGEST) { body(null) }
 
     /**
      * Tally a batch's typed outcomes onto the outcomes altitude.
@@ -1910,6 +2016,13 @@ class NostrSemanticsStore(
          * already passed 16, unchanged.
          */
         const val BULK_MIN = 2
+
+        /**
+         * Cards per lane below which a batch is not split over the trust lanes ([insertTrustRecords]):
+         * each part is a commit with its own fixed round trips (version read, marker write and clear).
+         * A judgement, not measured.
+         */
+        const val LANE_MIN = 64
 
         /** [EventDoc.NEWEST_FIRST] for the raw read path — the same order over [RawEvent]s. */
         val RAW_NEWEST_FIRST = compareByDescending(RawEvent::createdAt).thenBy(RawEvent::id)

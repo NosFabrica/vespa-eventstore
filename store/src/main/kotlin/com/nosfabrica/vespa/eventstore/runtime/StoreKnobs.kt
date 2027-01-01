@@ -40,6 +40,12 @@ internal object StoreKnobs {
     val trustGateSlice = ProcessKnob("VESPA_TRUST_GATE_SLICE", 500) { it.toIntOrNull()?.coerceAtLeast(1) }
 
     /**
+     * `VESPA_TRUST_LANES` — how many card commits may run side by side, each for the people of its
+     * own lane; see `WriteLocks.underTrustLanes`. 1, the default, is one commit at a time.
+     */
+    val trustLanes = ProcessKnob("VESPA_TRUST_LANES", 1) { it.toIntOrNull()?.coerceIn(1, WriteLocks.MAX_TRUST_LANES) }
+
+    /**
      * `VESPA_EXPIRY_SWEEP_PAGE` — ids the NIP-40 sweep removes per lock hold;
      * see `NostrSemanticsStore.deleteExpiredEvents`. At least 1.
      *
