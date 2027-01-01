@@ -28,6 +28,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
 import com.nosfabrica.vespa.eventstore.engine.query.PhraseRuns
 import com.vitorpamplona.quartz.nip01Core.store.RawEvent
+import com.vitorpamplona.quartz.nip09Deletions.DeletionRequestEvent
 import com.vitorpamplona.quartz.utils.Hex
 import java.util.concurrent.ConcurrentHashMap
 
@@ -74,47 +75,52 @@ class InMemoryEventIndex(
      */
     private val byAuthor = ConcurrentHashMap<String, MutableSet<String>>()
 
+    /** [byAuthor] by kind too: the replay asks each event's owner for a vanish, and a prolific owner's docs are not vanishes. */
+    private val byAuthorKind = ConcurrentHashMap<AuthorKind, Set<String>>()
+
+    private data class AuthorKind(
+        val author: String,
+        val kind: Int,
+    )
+
     /**
-     * Document ids by tag VALUE, whatever the tag's name: a superset [Compiled.matches] narrows, and it
-     * shares the tags' own strings. Without it each of the replay's tombstone probes read every tag of
-     * every tombstone its owner holds. A value's ids are an immutable singleton until a second one comes,
-     * since a tombstone's tens of targets are mostly named once.
-     * Mutated inside the author's `compute`: a doc's values are added before it is stored and dropped
-     * after it is gone, so a bucket never loses a live id.
+     * Document ids by tag VALUE, of the tags recalls look documents up by: all of a tombstone's and any
+     * doc's `d` ([indexesTag]). Not every tag, or a batch of follow lists would index each name in them for
+     * nobody. Whatever the tag's name: a superset [Compiled.matches] narrows, sharing the tags' own strings.
+     *
+     * Like [byAuthorKind], mutated inside the author's `compute`: a doc is added before it is stored and
+     * dropped after it is gone, so a bucket never loses a live id. A bucket is an immutable singleton
+     * until a second id comes, since most of a tombstone's targets are named once.
      */
     private val byTagValue = ConcurrentHashMap<String, Set<String>>()
 
-    private fun EventDoc.tagValues(): Set<String> = tags.mapNotNullTo(HashSet()) { it.getOrNull(1) }
+    private fun EventDoc.indexedTagValues(): Set<String> = tags.mapNotNullTo(HashSet()) { tag -> tag.getOrNull(1)?.takeIf { indexesTag(kind, tag[0]) } }
 
-    private fun indexTags(
+    private fun <K : Any> ConcurrentHashMap<K, Set<String>>.index(
+        bucket: K,
         key: String,
-        values: Set<String>,
-    ) = values.forEach { value ->
-        byTagValue.compute(value) { _, keys ->
-            when {
-                keys == null -> setOf(key)
-                key in keys -> keys
-                keys is MutableTagKeys -> keys.apply { add(key) }
-                else -> MutableTagKeys().apply { addAll(keys + key) }
-            }
+    ) = compute(bucket) { _, keys ->
+        when {
+            keys == null -> setOf(key)
+            key in keys -> keys
+            keys is MutableKeys -> keys.apply { add(key) }
+            else -> MutableKeys().apply { addAll(keys + key) }
         }
     }
 
-    private fun unindexTags(
+    private fun <K : Any> ConcurrentHashMap<K, Set<String>>.unindex(
+        bucket: K,
         key: String,
-        values: Set<String>,
-    ) = values.forEach { value ->
-        byTagValue.computeIfPresent(value) { _, keys ->
-            when {
-                key !in keys -> keys
-                keys is MutableTagKeys -> keys.apply { remove(key) }.ifEmpty { null }
-                else -> null
-            }
+    ) = computeIfPresent(bucket) { _, keys ->
+        when {
+            key !in keys -> keys
+            keys is MutableKeys -> keys.apply { remove(key) }.ifEmpty { null }
+            else -> null
         }
     }
 
     /** Read while it is written, like every map here. */
-    private class MutableTagKeys(
+    private class MutableKeys(
         private val keys: MutableSet<String> = ConcurrentHashMap.newKeySet(),
     ) : MutableSet<String> by keys
 
@@ -147,15 +153,17 @@ class InMemoryEventIndex(
         return (ids ?: ConcurrentHashMap.newKeySet()).apply { add(key) }
     }
 
-    /** [docs]' put with [byTagValue] kept beside it; called inside the author's `compute`. Returns what [key] held. */
+    /** [docs]' put with [byAuthorKind] and [byTagValue] kept beside it; called inside the author's `compute`. Returns what [key] held. */
     private fun replace(
         key: String,
         doc: EventDoc,
     ): EventDoc? {
-        val values = doc.tagValues()
-        indexTags(key, values)
-        val replaced = docs.put(key, doc)
-        if (replaced != null) unindexTags(key, replaced.tagValues() - values)
+        val values = doc.indexedTagValues()
+        byAuthorKind.index(AuthorKind(doc.pubkey, doc.kind), key)
+        values.forEach { byTagValue.index(it, key) }
+        val replaced = docs.put(key, doc) ?: return null
+        if (replaced.kind != doc.kind) byAuthorKind.unindex(AuthorKind(replaced.pubkey, replaced.kind), key)
+        replaced.indexedTagValues().forEach { if (it !in values) byTagValue.unindex(it, key) }
         return replaced
     }
 
@@ -180,7 +188,8 @@ class InMemoryEventIndex(
             val current = docs[key]
             if (current == null || current.pubkey != doc.pubkey || (onlyIf != null && current.id != onlyIf)) return@compute ids
             docs.remove(key)
-            unindexTags(key, current.tagValues())
+            byAuthorKind.unindex(AuthorKind(current.pubkey, current.kind), key)
+            current.indexedTagValues().forEach { byTagValue.unindex(it, key) }
             if (supersedesViaPut) docIds.remove(current.id, key)
             ids?.apply { remove(key) }?.ifEmpty { null }
         }
@@ -242,27 +251,23 @@ class InMemoryEventIndex(
 
     /**
      * The docs [c] can match: none when it cannot match at all, those of its ids when it names any, else the
-     * smaller of its authors' docs and those carrying a tag value it asks for, else every doc.
+     * smaller of its authors' docs (of its kinds, when it names any) and those carrying a tag value it asks
+     * for, else every doc.
      */
     private fun candidates(c: Compiled): Collection<EventDoc> {
         if (c.unsatisfiable) return emptyList()
         if (c.ids.isNotEmpty()) return c.ids.mapNotNull { id -> docIdOfEvent(id)?.let { docs[it] }?.takeIf { it.id == id } }
-        val byAuthors = c.authors.takeIf { it.isNotEmpty() }?.map { byAuthor[it].orEmpty() }
-        val byTags = c.tagValues.map { values -> values.mapNotNull(byTagValue::get) }.minByOrNull { it.sumOf(Set<String>::size) }
-        return when {
-            byTags != null && (byAuthors == null || byTags.sumOf { it.size } < byAuthors.sumOf { it.size }) -> {
-                byTags.flatMapTo(LinkedHashSet()) { it }.mapNotNull { docs[it] }
+        val byAuthors =
+            when {
+                c.authors.isEmpty() -> null
+                c.kinds.isEmpty() -> c.authors.mapNotNull(byAuthor::get)
+                else -> c.authors.flatMap { author -> c.kinds.mapNotNull { byAuthorKind[AuthorKind(author, it)] } }
             }
-
-            // A bucket left behind by a racing re-put under another pubkey names a doc that is not its author's.
-            byAuthors != null -> {
-                c.authors.zip(byAuthors).flatMap { (author, keys) -> keys.mapNotNull { key -> docs[key]?.takeIf { it.pubkey == author } } }
-            }
-
-            else -> {
-                docs.values
-            }
-        }
+        val byTags = c.indexedTags.map { values -> values.mapNotNull(byTagValue::get) }
+        val narrowest = (byTags + listOfNotNull(byAuthors)).minByOrNull { buckets -> buckets.sumOf { it.size } } ?: return docs.values
+        // One doc may sit in two buckets: under two of the values, or while a racing put moves it between them.
+        val keys = if (narrowest.size == 1) narrowest[0] else narrowest.flatMapTo(LinkedHashSet()) { it }
+        return keys.mapNotNull { docs[it] }
     }
 
     /**
@@ -416,7 +421,7 @@ class InMemoryEventIndex(
         // 64-hex only. A constraint whose values are ALL invalid is
         // unsatisfiable (hexIn returns null), not unconstrained.
         val ids = q.ids.normHex()
-        private val kinds = q.kinds.toHashSet()
+        val kinds = q.kinds.toHashSet()
         val authors = q.authors.normHex()
         private val owners = q.owners.normHex()
 
@@ -451,8 +456,12 @@ class InMemoryEventIndex(
         /** One set of `name:value` pairs per OR-tag constraint: the doc matches if any of ITS pairs is in the set. */
         private val tagAny: List<HashSet<String>> = q.tags.map { (name, values) -> values.mapTo(HashSet()) { "$name:$it" } }
 
-        /** Each OR-tag constraint's values: a match carries at least one of every entry's. */
-        val tagValues: List<Set<String>> = q.tags.values.map { it.toHashSet() }
+        /** The values of each OR-tag constraint [byTagValue] can answer: a match carries at least one of every entry's. */
+        val indexedTags: List<Set<String>> =
+            q.tags
+                .filterKeys { name -> name == "d" || (kinds.isNotEmpty() && kinds.all { indexesTag(it, name) }) }
+                .values
+                .map { it.toHashSet() }
 
         /** tagsAll keeps AND semantics: every listed pair must be on the doc. */
         private val tagAll: List<List<String>> = q.tagsAll.map { (name, values) -> values.map { "$name:$it" } }
@@ -497,6 +506,12 @@ class InMemoryEventIndex(
     }
 
     private companion object {
+        /** Whether a [kind] doc's [name] tags are in `byTagValue`. */
+        fun indexesTag(
+            kind: Int,
+            name: String,
+        ) = kind == DeletionRequestEvent.KIND || name == "d"
+
         /** `event.sd` §13 defaults, mirrored so this reference orders as Vespa would. */
         const val MEMBER_TIER = 550.0
         const val MEMBER_SPAN = 3450.0

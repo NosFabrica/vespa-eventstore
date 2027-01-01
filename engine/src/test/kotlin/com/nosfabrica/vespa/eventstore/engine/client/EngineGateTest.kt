@@ -658,11 +658,13 @@ class EngineGateTest {
                 assertNotNull(withTimeoutOrNull(20_000) { index.gate!!.awaitWrites() })
                 val docs = List(20) { i -> EventDoc("%064x".format(i + 100), "a1".repeat(32), 1_700_000_001L, 30_382, listOf(listOf("d", "$i")), "", "b2".repeat(32)) }
                 assertEquals(20, index.putAllIfNewer(docs).size)
-                val searches = mock.searchRequests.size
+                // Not the gate's own coverage probes, which run on a clock.
+                val searches = { mock.searchRequests.count { "limit 0" !in it["yql"].orEmpty() } }
+                val before = searches()
                 val older = docs.mapIndexed { i, doc -> doc.copy(id = "%064x".format(i + 1), createdAt = doc.createdAt - 1) }
                 assertEquals(emptySet(), index.putAllIfNewer(older))
                 assertFalse(index.putIfNewer(older[0]))
-                assertEquals(searches, mock.searchRequests.size)
+                assertEquals(before, searches())
             }
         }
         mock.stop()

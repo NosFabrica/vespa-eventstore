@@ -89,15 +89,15 @@ class InMemoryEventIndexRecallTest {
             assertEquals(setOf('3'), index.idsOf(EventQuery(ids = listOf("3".repeat(64), "9".repeat(64)), authors = listOf(alice))))
         }
 
-    /** A tag recall with and without an author, against a plain scan, while puts, replacements and removes move the tags. */
+    /** Recalls by tag, author and kind, alone and together, against a plain scan, while puts, replacements and removes move the tags. */
     @Test
-    fun `a tag recall follows every put, replacement and remove`() =
+    fun `a tag, author or kind recall follows every put, replacement and remove`() =
         runBlocking {
             for (addressKeyed in listOf(false, true)) {
                 val random = Random(7)
                 val index = InMemoryEventIndex(supersedesViaPut = addressKeyed)
                 val values = listOf("x", "y", "z")
-                repeat(2_000) { step ->
+                repeat(600) { step ->
                     val id = "0123456789abcdef"[random.nextInt(16)]
                     val tags = List(random.nextInt(4)) { listOf(listOf("e", "a", "d", "long").random(random), values.random(random)) }
                     when (random.nextInt(4)) {
@@ -106,13 +106,21 @@ class InMemoryEventIndexRecallTest {
                         else -> index.put(doc(id, listOf(alice, bob).random(random), kind = listOf(1, 5, 30_023).random(random), at = step.toLong(), tags = tags))
                     }
                     val all = index.search(EventQuery())
-                    for (asked in listOf(listOf("x"), listOf("x", "y"), listOf("absent"), emptyList())) {
-                        for (authors in listOf(emptyList(), listOf(alice), listOf(alice, bob))) {
-                            val wanted = asked.map { "e:$it" }
-                            val expected = all.filter { d -> (authors.isEmpty() || d.pubkey in authors) && d.tagIndex().any { it in wanted } }
-                            val q = EventQuery(authors = authors, tags = mapOf("e" to asked))
-                            assertEquals(expected, index.search(q), "step $step, $asked by ${authors.size} author(s), addressKeyed=$addressKeyed")
-                            assertEquals(expected.size, index.count(q))
+                    for (name in listOf("e", "d", "a")) {
+                        for (asked in listOf(null, listOf("x"), listOf("x", "y"), listOf("absent"), emptyList())) {
+                            for (authors in listOf(emptyList(), listOf(alice), listOf(alice, bob))) {
+                                for (kinds in listOf(emptyList(), listOf(5), listOf(1, 5), listOf(62))) {
+                                    val expected =
+                                        all.filter { d ->
+                                            (authors.isEmpty() || d.pubkey in authors) &&
+                                                (kinds.isEmpty() || d.kind in kinds) &&
+                                                (asked == null || d.tagIndex().any { it in asked.map { value -> "$name:$value" } })
+                                        }
+                                    val q = EventQuery(authors = authors, kinds = kinds, tags = asked?.let { mapOf(name to it) }.orEmpty())
+                                    assertEquals(expected, index.search(q), "step $step, $q, addressKeyed=$addressKeyed")
+                                    assertEquals(expected.size, index.count(q))
+                                }
+                            }
                         }
                     }
                 }
