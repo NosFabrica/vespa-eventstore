@@ -28,6 +28,7 @@ import com.nosfabrica.vespa.eventstore.engine.query.EventYql
 import com.nosfabrica.vespa.eventstore.engine.query.FuzzyWordGroup
 import com.nosfabrica.vespa.eventstore.engine.query.PhraseRuns
 import com.vitorpamplona.quartz.nip01Core.store.RawEvent
+import com.vitorpamplona.quartz.nip09Deletions.DeletionRequestEvent
 import com.vitorpamplona.quartz.utils.Hex
 import java.util.concurrent.ConcurrentHashMap
 
@@ -68,11 +69,44 @@ class InMemoryEventIndex(
     private val docIds = ConcurrentHashMap<String, String>()
 
     /**
-     * Document ids by pubkey, so a recall naming its authors reads their docs instead of scanning every
+     * One author's documents, so a recall naming its authors reads their docs instead of scanning every
      * one: the bulk mixed path's replay asks per event, by author, over its whole snapshot.
      * Mutated with [docs] inside the author's own `compute`, so a bucket never loses a live id.
      */
-    private val byAuthor = ConcurrentHashMap<String, MutableSet<String>>()
+    private val byAuthor = ConcurrentHashMap<String, AuthorDocs>()
+
+    /**
+     * One author's document ids, and the same ids by the tags the replay asks for per event: a kind 5's
+     * targets ("is this event deleted?") and a `d` ("which versions hold this address?"). By author alone each
+     * event re-read every tag of every deletion its author ever made, under both writer locks: 1,000 notes
+     * against 350 stored deletions of 500 targets took 14.5 s.
+     */
+    private class AuthorDocs {
+        val ids: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        private val byPair = ConcurrentHashMap<String, MutableSet<String>>()
+
+        fun add(
+            key: String,
+            doc: EventDoc,
+        ) {
+            ids.add(key)
+            pairsOf(doc).forEach { byPair.getOrPut(it) { ConcurrentHashMap.newKeySet() }.add(key) }
+        }
+
+        fun remove(
+            key: String,
+            doc: EventDoc,
+        ) {
+            ids.remove(key)
+            pairsOf(doc).forEach { pair -> byPair.computeIfPresent(pair) { _, held -> held.apply { remove(key) }.ifEmpty { null } } }
+        }
+
+        /** The documents holding any of [pairs], each once. */
+        fun holding(pairs: Set<String>): Set<String> = pairs.flatMapTo(HashSet()) { byPair[it].orEmpty() }
+
+        /** What [doc] is found by; [Compiled.pairs] asks for nothing this leaves out. */
+        private fun pairsOf(doc: EventDoc): List<String> = if (doc.kind == DeletionRequestEvent.KIND) doc.tagIndex() else doc.tags.mapNotNull { tag -> if (tag.size > 1 && tag[0] == "d") "d:${tag[1]}" else null }
+    }
 
     /** Where [doc] is stored: its address when address-keyed and it has one, else its id — `VespaEventIndex.docIdOf`. */
     private fun docIdOf(doc: EventDoc): String = if (supersedesViaPut) doc.addressOrNull() ?: doc.id else doc.id
@@ -86,21 +120,25 @@ class InMemoryEventIndex(
         val key = docIdOf(doc)
         val previous = docs[key]
         if (previous != null && previous.pubkey != doc.pubkey) removeDocument(key)
-        byAuthor.compute(doc.pubkey) { _, ids -> store(key, doc, ids) }
+        byAuthor.compute(doc.pubkey) { _, held -> store(key, doc, held) }
     }
 
     /** Write [doc] at [key], replacing what was there; called inside its author's `compute`, returning the author's new bucket. */
     private fun store(
         key: String,
         doc: EventDoc,
-        ids: MutableSet<String>?,
-    ): MutableSet<String> {
+        held: AuthorDocs?,
+    ): AuthorDocs {
         val replaced = docs.put(key, doc)
         if (supersedesViaPut) {
             if (replaced != null && replaced.id != doc.id) docIds.remove(replaced.id, key)
             docIds[doc.id] = key
         }
-        return (ids ?: ConcurrentHashMap.newKeySet()).apply { add(key) }
+        return (held ?: AuthorDocs()).apply {
+            // The same tags again keep their entries: a reader beside a re-put never misses the doc.
+            if (replaced != null && replaced.tags != doc.tags) remove(key, replaced)
+            add(key, doc)
+        }
     }
 
     override suspend fun remove(id: String) {
@@ -119,13 +157,13 @@ class InMemoryEventIndex(
     ) {
         val doc = docs[key] ?: return
         if (onlyIf != null && doc.id != onlyIf) return
-        byAuthor.compute(doc.pubkey) { _, ids ->
+        byAuthor.compute(doc.pubkey) { _, held ->
             // Re-checked under the author's monitor: a put may have replaced it since.
             val current = docs[key]
-            if (current == null || current.pubkey != doc.pubkey || (onlyIf != null && current.id != onlyIf)) return@compute ids
+            if (current == null || current.pubkey != doc.pubkey || (onlyIf != null && current.id != onlyIf)) return@compute held
             docs.remove(key)
             if (supersedesViaPut) docIds.remove(current.id, key)
-            ids?.apply { remove(key) }?.ifEmpty { null }
+            held?.apply { remove(key, current) }?.takeIf { it.ids.isNotEmpty() }
         }
     }
 
@@ -150,13 +188,13 @@ class InMemoryEventIndex(
                 return true
             }
         var stored = false
-        byAuthor.compute(doc.pubkey) { _, ids ->
+        byAuthor.compute(doc.pubkey) { _, held ->
             val incumbent = docs[address]
             if (incumbent != null && EventDoc.NEWEST_FIRST.compare(doc, incumbent) >= 0) {
-                ids
+                held
             } else {
                 stored = true
-                store(address, doc, ids)
+                store(address, doc, held)
             }
         }
         return stored
@@ -172,18 +210,19 @@ class InMemoryEventIndex(
         val written = HashSet<String>()
         for (doc in docs) {
             val key = docIdOf(doc)
-            byAuthor.compute(doc.pubkey) { _, ids ->
+            byAuthor.compute(doc.pubkey) { _, held ->
                 if (this.docs[key]?.let { it.id == doc.id && it.pubkey == doc.pubkey } == true) {
-                    this.docs[key] = doc
                     written += doc.id
+                    store(key, doc, held)
+                } else {
+                    held
                 }
-                ids
             }
         }
         return written
     }
 
-    /** The docs [c] can match: none when it cannot match at all, those of its ids or its authors when it names either, else every doc. */
+    /** The docs [c] can match: none when it cannot match at all, those of its ids or its authors (by tag where [AuthorDocs] holds it) when it names either, else every doc. */
     private fun candidates(c: Compiled): Collection<EventDoc> =
         when {
             c.unsatisfiable -> emptyList()
@@ -191,7 +230,7 @@ class InMemoryEventIndex(
             c.ids.isNotEmpty() -> c.ids.mapNotNull { id -> docIdOfEvent(id)?.let { docs[it] }?.takeIf { it.id == id } }
 
             // A bucket left behind by a racing re-put under another pubkey names a doc that is not its author's.
-            c.authors.isNotEmpty() -> c.authors.flatMap { author -> byAuthor[author].orEmpty().mapNotNull { key -> docs[key]?.takeIf { it.pubkey == author } } }
+            c.authors.isNotEmpty() -> c.authors.flatMap { author -> byAuthor[author]?.let { held -> c.pairs?.let(held::holding) ?: held.ids }.orEmpty().mapNotNull { key -> docs[key]?.takeIf { it.pubkey == author } } }
 
             else -> docs.values
         }
@@ -381,6 +420,13 @@ class InMemoryEventIndex(
 
         /** One set of `name:value` pairs per OR-tag constraint: the doc matches if any of ITS pairs is in the set. */
         private val tagAny: List<HashSet<String>> = q.tags.map { (name, values) -> values.mapTo(HashSet()) { "$name:$it" } }
+
+        /** The `name:value` pairs [AuthorDocs] can answer this query by, a doc matching only if it holds one; null when it must read all of the author's docs. */
+        val pairs: Set<String>? =
+            q.tags.keys
+                .indexOfFirst { name -> name == "d" || kinds.singleOrNull() == DeletionRequestEvent.KIND }
+                .takeIf { it >= 0 }
+                ?.let { tagAny[it] }
 
         /** tagsAll keeps AND semantics: every listed pair must be on the doc. */
         private val tagAll: List<List<String>> = q.tagsAll.map { (name, values) -> values.map { "$name:$it" } }

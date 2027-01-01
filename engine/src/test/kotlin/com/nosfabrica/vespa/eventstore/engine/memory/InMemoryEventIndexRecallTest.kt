@@ -25,6 +25,7 @@ import com.nosfabrica.vespa.eventstore.engine.doc.SearchFields
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
 import com.nosfabrica.vespa.eventstore.engine.query.PhraseRuns
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -86,6 +87,74 @@ class InMemoryEventIndexRecallTest {
             assertEquals(setOf('1'), index.idsOf(deletion))
             assertEquals(index.idsOf(deletion.copy(authors = emptyList())), index.idsOf(deletion))
             assertEquals(setOf('3'), index.idsOf(EventQuery(ids = listOf("3".repeat(64), "9".repeat(64)), authors = listOf(alice))))
+        }
+
+    /** Tags that count how often they are walked. */
+    private class CountedTags(
+        private val tags: List<List<String>>,
+        private val walks: AtomicInteger,
+    ) : AbstractList<List<String>>() {
+        override val size get() = tags.size
+
+        override fun get(index: Int) = tags[index]
+
+        override fun iterator() = tags.iterator().also { walks.incrementAndGet() }
+    }
+
+    @Test
+    fun `asking whether an event is deleted reads only the deletions naming it`() =
+        runBlocking {
+            val index = InMemoryEventIndex()
+            val walks = AtomicInteger()
+            val named = (0 until 50).map { it.toString(16).padStart(64, '0') }
+            named.forEachIndexed { i, target ->
+                index.put(EventDoc("$i".padStart(64, 'f'), alice, 100, 5, CountedTags(listOf(listOf("e", target), listOf("a", "30023:$alice:$i")), walks), "", ""))
+            }
+            walks.set(0)
+            named.forEachIndexed { i, target ->
+                assertEquals(1, index.count(EventQuery(kinds = listOf(5), authors = listOf(alice), tags = mapOf("e" to listOf(target)), since = 100)))
+                assertEquals(1, index.count(EventQuery(kinds = listOf(5), authors = listOf(alice), tags = mapOf("a" to listOf("30023:$alice:$i")))))
+            }
+            assertEquals(2 * named.size, walks.get(), "one deletion read per question")
+        }
+
+    @Test
+    fun `an address recall reads only the versions holding it`() =
+        runBlocking {
+            val index = InMemoryEventIndex()
+            val walks = AtomicInteger()
+            repeat(50) { i -> index.put(EventDoc("$i".padStart(64, 'f'), alice, 100, 30382, CountedTags(listOf(listOf("d", "$i")), walks), "", "")) }
+            walks.set(0)
+            repeat(50) { i -> assertEquals(1, index.count(EventQuery(kinds = listOf(30382), authors = listOf(alice), tags = mapOf("d" to listOf("$i"))))) }
+            assertEquals(50, walks.get())
+        }
+
+    @Test
+    fun `a tag recall by author follows every put, re-put and remove`() =
+        runBlocking {
+            for (addressKeyed in listOf(false, true)) {
+                val index = InMemoryEventIndex(supersedesViaPut = addressKeyed)
+
+                fun deletion(vararg targets: String) = doc('1', alice, kind = 5, tags = targets.map { listOf("e", it) })
+
+                fun naming(vararg targets: String) = EventQuery(kinds = listOf(5), authors = listOf(alice), tags = mapOf("e" to targets.toList()))
+                index.put(deletion("x", "y"))
+                assertEquals(1, index.search(naming("x", "y")).size, "served once, however many targets match")
+                index.put(deletion("y", "z"))
+                assertEquals(listOf(0, 1, 1), listOf("x", "y", "z").map { index.count(naming(it)) })
+                index.putAllIfStored(listOf(deletion("x")))
+                assertEquals(listOf(1, 0, 0), listOf("x", "y", "z").map { index.count(naming(it)) })
+                index.remove("1".repeat(64))
+                assertEquals(0, index.count(naming("x")))
+
+                // A tag recall outside what is held by tag still reads the author's docs.
+                index.put(doc('2', alice, kind = 1, tags = listOf(listOf("e", "x"), listOf("t", "q"))))
+                index.put(doc('3', alice, kind = 30023, tags = listOf(listOf("d", "x"), listOf("t", "q"))))
+                index.put(deletion("x"))
+                assertEquals(setOf('2', '3'), index.idsOf(EventQuery(authors = listOf(alice), tags = mapOf("t" to listOf("q")))))
+                assertEquals(setOf('1', '2'), index.idsOf(EventQuery(kinds = listOf(1, 5), authors = listOf(alice), tags = mapOf("e" to listOf("x")))))
+                assertEquals(setOf('3'), index.idsOf(EventQuery(authors = listOf(alice), tags = mapOf("t" to listOf("q"), "d" to listOf("x")))))
+            }
         }
 
     /**
