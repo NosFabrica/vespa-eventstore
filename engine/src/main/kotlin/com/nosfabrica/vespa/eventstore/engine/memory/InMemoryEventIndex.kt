@@ -74,6 +74,50 @@ class InMemoryEventIndex(
      */
     private val byAuthor = ConcurrentHashMap<String, MutableSet<String>>()
 
+    /**
+     * Document ids by tag VALUE, whatever the tag's name: a superset [Compiled.matches] narrows, and it
+     * shares the tags' own strings. Without it each of the replay's tombstone probes read every tag of
+     * every tombstone its owner holds. A value's ids are an immutable singleton until a second one comes,
+     * since a tombstone's tens of targets are mostly named once.
+     * Mutated inside the author's `compute`: a doc's values are added before it is stored and dropped
+     * after it is gone, so a bucket never loses a live id.
+     */
+    private val byTagValue = ConcurrentHashMap<String, Set<String>>()
+
+    private fun EventDoc.tagValues(): Set<String> = tags.mapNotNullTo(HashSet()) { it.getOrNull(1) }
+
+    private fun indexTags(
+        key: String,
+        values: Set<String>,
+    ) = values.forEach { value ->
+        byTagValue.compute(value) { _, keys ->
+            when {
+                keys == null -> setOf(key)
+                key in keys -> keys
+                keys is MutableTagKeys -> keys.apply { add(key) }
+                else -> MutableTagKeys().apply { addAll(keys + key) }
+            }
+        }
+    }
+
+    private fun unindexTags(
+        key: String,
+        values: Set<String>,
+    ) = values.forEach { value ->
+        byTagValue.computeIfPresent(value) { _, keys ->
+            when {
+                key !in keys -> keys
+                keys is MutableTagKeys -> keys.apply { remove(key) }.ifEmpty { null }
+                else -> null
+            }
+        }
+    }
+
+    /** Read while it is written, like every map here. */
+    private class MutableTagKeys(
+        private val keys: MutableSet<String> = ConcurrentHashMap.newKeySet(),
+    ) : MutableSet<String> by keys
+
     /** Where [doc] is stored: its address when address-keyed and it has one, else its id — `VespaEventIndex.docIdOf`. */
     private fun docIdOf(doc: EventDoc): String = if (supersedesViaPut) doc.addressOrNull() ?: doc.id else doc.id
 
@@ -95,12 +139,24 @@ class InMemoryEventIndex(
         doc: EventDoc,
         ids: MutableSet<String>?,
     ): MutableSet<String> {
-        val replaced = docs.put(key, doc)
+        val replaced = replace(key, doc)
         if (supersedesViaPut) {
             if (replaced != null && replaced.id != doc.id) docIds.remove(replaced.id, key)
             docIds[doc.id] = key
         }
         return (ids ?: ConcurrentHashMap.newKeySet()).apply { add(key) }
+    }
+
+    /** [docs]' put with [byTagValue] kept beside it; called inside the author's `compute`. Returns what [key] held. */
+    private fun replace(
+        key: String,
+        doc: EventDoc,
+    ): EventDoc? {
+        val values = doc.tagValues()
+        indexTags(key, values)
+        val replaced = docs.put(key, doc)
+        if (replaced != null) unindexTags(key, replaced.tagValues() - values)
+        return replaced
     }
 
     override suspend fun remove(id: String) {
@@ -124,6 +180,7 @@ class InMemoryEventIndex(
             val current = docs[key]
             if (current == null || current.pubkey != doc.pubkey || (onlyIf != null && current.id != onlyIf)) return@compute ids
             docs.remove(key)
+            unindexTags(key, current.tagValues())
             if (supersedesViaPut) docIds.remove(current.id, key)
             ids?.apply { remove(key) }?.ifEmpty { null }
         }
@@ -174,7 +231,7 @@ class InMemoryEventIndex(
             val key = docIdOf(doc)
             byAuthor.compute(doc.pubkey) { _, ids ->
                 if (this.docs[key]?.let { it.id == doc.id && it.pubkey == doc.pubkey } == true) {
-                    this.docs[key] = doc
+                    replace(key, doc)
                     written += doc.id
                 }
                 ids
@@ -183,18 +240,30 @@ class InMemoryEventIndex(
         return written
     }
 
-    /** The docs [c] can match: none when it cannot match at all, those of its ids or its authors when it names either, else every doc. */
-    private fun candidates(c: Compiled): Collection<EventDoc> =
-        when {
-            c.unsatisfiable -> emptyList()
-
-            c.ids.isNotEmpty() -> c.ids.mapNotNull { id -> docIdOfEvent(id)?.let { docs[it] }?.takeIf { it.id == id } }
+    /**
+     * The docs [c] can match: none when it cannot match at all, those of its ids when it names any, else the
+     * smaller of its authors' docs and those carrying a tag value it asks for, else every doc.
+     */
+    private fun candidates(c: Compiled): Collection<EventDoc> {
+        if (c.unsatisfiable) return emptyList()
+        if (c.ids.isNotEmpty()) return c.ids.mapNotNull { id -> docIdOfEvent(id)?.let { docs[it] }?.takeIf { it.id == id } }
+        val byAuthors = c.authors.takeIf { it.isNotEmpty() }?.map { byAuthor[it].orEmpty() }
+        val byTags = c.tagValues.map { values -> values.mapNotNull(byTagValue::get) }.minByOrNull { it.sumOf(Set<String>::size) }
+        return when {
+            byTags != null && (byAuthors == null || byTags.sumOf { it.size } < byAuthors.sumOf { it.size }) -> {
+                byTags.flatMapTo(LinkedHashSet()) { it }.mapNotNull { docs[it] }
+            }
 
             // A bucket left behind by a racing re-put under another pubkey names a doc that is not its author's.
-            c.authors.isNotEmpty() -> c.authors.flatMap { author -> byAuthor[author].orEmpty().mapNotNull { key -> docs[key]?.takeIf { it.pubkey == author } } }
+            byAuthors != null -> {
+                c.authors.zip(byAuthors).flatMap { (author, keys) -> keys.mapNotNull { key -> docs[key]?.takeIf { it.pubkey == author } } }
+            }
 
-            else -> docs.values
+            else -> {
+                docs.values
+            }
         }
+    }
 
     /**
      * THE MEMBER RUNGS, REPRODUCED — the one rank profile this reference does
@@ -381,6 +450,9 @@ class InMemoryEventIndex(
 
         /** One set of `name:value` pairs per OR-tag constraint: the doc matches if any of ITS pairs is in the set. */
         private val tagAny: List<HashSet<String>> = q.tags.map { (name, values) -> values.mapTo(HashSet()) { "$name:$it" } }
+
+        /** Each OR-tag constraint's values: a match carries at least one of every entry's. */
+        val tagValues: List<Set<String>> = q.tags.values.map { it.toHashSet() }
 
         /** tagsAll keeps AND semantics: every listed pair must be on the doc. */
         private val tagAll: List<List<String>> = q.tagsAll.map { (name, values) -> values.map { "$name:$it" } }
