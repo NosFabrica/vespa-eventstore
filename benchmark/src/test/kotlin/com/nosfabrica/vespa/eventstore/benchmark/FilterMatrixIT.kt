@@ -23,6 +23,7 @@ package com.nosfabrica.vespa.eventstore.benchmark
 import com.nosfabrica.vespa.eventstore.NostrSemanticsStore
 import com.nosfabrica.vespa.eventstore.VespaEventStore
 import com.nosfabrica.vespa.eventstore.engine.app.SchemaDeployer
+import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.relay.filters.Filter
 import com.vitorpamplona.quartz.nip01Core.store.StoreQueryContext
@@ -40,6 +41,7 @@ import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.GenericContainer
 import org.testcontainers.containers.wait.strategy.Wait
 import java.time.Duration
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
@@ -104,6 +106,7 @@ class FilterMatrixIT {
 
                         val failures = ArrayList<String>()
                         var checked = 0
+                        val handedOver = IngestStats.snapshot()[IDS_HANDED_OVER]?.calls ?: 0L
                         for (case in cases()) {
                             checked++
                             runCatching { check(front.store, case) }
@@ -114,6 +117,8 @@ class FilterMatrixIT {
                         println("filter matrix: $checked cases, ${failures.size} failing")
                         failures.forEach { println("  FAIL $it") }
                         assertTrue(failures.isEmpty(), "${failures.size} of $checked filter cases failed:\n" + failures.joinToString("\n"))
+                        // The ids are right either way, so only this says the walk's pages were decoded the cheap way.
+                        assertEquals(handedOver, IngestStats.snapshot()[IDS_HANDED_OVER]?.calls ?: 0L, "every id page this Vespa wrote is a shape IdPageDecoder reads")
                     }
                 }
             }
@@ -424,6 +429,9 @@ class FilterMatrixIT {
 
     private companion object {
         const val QUERY_PORT = 8080
+
+        /** VespaHttp.IDS_HANDED_OVER_STAGE, booked when an id page is left to kotlinx. */
+        const val IDS_HANDED_OVER = "walk.ids.handed-over"
         const val CONFIG_PORT = 19071
         const val DEFAULT_FLOOR = 2
 

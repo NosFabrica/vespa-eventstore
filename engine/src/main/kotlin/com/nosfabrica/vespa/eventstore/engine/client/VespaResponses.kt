@@ -470,7 +470,12 @@ private const val NON_IDEAL_STATE = "non-ideal-state"
 internal class SearchHit(
     val fields: VespaSummary? = null,
     val relevance: Double = 0.0,
-)
+    /** What an id page's hit holds in place of [fields] ([IdPageDecoder]). */
+    @Transient val ref: DocRef? = null,
+) {
+    /** The event id, from whichever of the two the hit carries; null when it carries none. */
+    val id: String? get() = (ref?.id ?: fields?.id)?.ifEmpty { null }
+}
 
 /** `/document/v1/…` get response. */
 @Serializable
