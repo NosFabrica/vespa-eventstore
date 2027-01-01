@@ -80,6 +80,12 @@ data class EventDoc(
      */
     fun tagIndex(): List<String> = ArrayList<String>(tags.size).apply { forEachIndexedTag { name, value -> add("$name:$value") } }
 
+    /** Whether [tagIndex] holds [name] with any of [values], without building it. */
+    internal fun holdsTag(
+        name: String,
+        values: Set<String>,
+    ): Boolean = isIndexableTagName(name) && tags.any { it.size > 1 && it[0] == name && it[1] in values }
+
     /** Each [tagIndex] entry as its name and value, unjoined: the one place the rule lives. */
     private inline fun forEachIndexedTag(block: (name: String, value: String) -> Unit) {
         for (tag in tags) {

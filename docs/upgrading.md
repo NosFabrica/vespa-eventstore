@@ -4,6 +4,18 @@ Changes a deployment notices without reading the code: a metric that moved, a co
 that shifted from one counter to another. Newest first. Each entry says what changed,
 since when, and what to compare against what.
 
+## A batch carrying a deletion no longer holds both locks while it re-reads its authors' deletions (2027-01)
+
+A batch with a kind 5 or 62 in it is replayed in memory under both writer locks, and each of its events read every tag
+of every stored deletion the batch had loaded for that author. On a live relay both locks were held for up to 5.4 s with
+no engine call going out. The replay now finds deletions by what they name and versions by their `d`. Nothing about which
+events are admitted changes. Expect `lock.ingest.hold` and `lock.ingest.trust.hold` to fall on a relay whose batches carry deletions.
+
+| 1,000 notes of one author and one deletion, in memory | before | now |
+|---|---|---|
+| 350 stored deletions naming 50 events each | 1.3 s | 0.19 s |
+| 350 stored deletions naming 500 each | 14.5 s | 0.24 s |
+
 ## A delete, or a version at its address, is confirmed only once no content node was missing (2026-12)
 
 With one copy of each document, Vespa answers 200 to a delete whose document is on a node that has just gone, and

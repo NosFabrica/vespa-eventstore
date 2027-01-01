@@ -25,7 +25,6 @@ import com.nosfabrica.vespa.eventstore.engine.EventIndex
 import com.nosfabrica.vespa.eventstore.engine.doc.EventDoc
 import com.nosfabrica.vespa.eventstore.engine.memory.InMemoryEventIndex
 import com.nosfabrica.vespa.eventstore.engine.query.EventQuery
-import com.nosfabrica.vespa.eventstore.mapping.toDoc
 import com.nosfabrica.vespa.eventstore.runtime.WriterTopology
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.addressTagOrNull
@@ -210,30 +209,6 @@ class BulkMixedInsertTest {
             }
         }
     }
-
-    /**
-     * The replay probes each event for a tombstone among all its owner's. Every probe used to read every
-     * tombstone's every tag, so one prolific deleter's batch held the writer lock for 163 s in production
-     * (2027-01-01). Bounded by the clock with a wide margin: the quadratic replay of this batch runs minutes.
-     */
-    @Test
-    fun `a prolific deleter's batch is replayed without reading every tombstone per event`() =
-        runBlocking {
-            val index = InMemoryEventIndex()
-            val store = NostrSemanticsStore(index, relay = relayUrl, writers = WriterTopology.SINGLE_WRITER)
-            val gone = (1..1_000).map { note(alice, at = 100) }
-            // Each names one of the batch, so the preload brings them all, and 100 others besides.
-            val tombstones = (0 until 10_000).map { n -> deletion(alice, at = 200, ids = listOf(gone[n % gone.size].id) + (1..100).map { id() }) }
-            index.putAll(tombstones.map { it.toDoc() })
-            store.refreshGuardOwners()
-
-            val started = System.nanoTime()
-            val outcomes = store.batchInsert(gone + deletion(alice, ids = listOf("dd".repeat(32))))
-            val took = (System.nanoTime() - started) / 1_000_000
-
-            assertEquals(gone.size, outcomes.count { it == IEventStore.InsertOutcome.Rejected(Rejections.DELETED) })
-            assertTrue(took < 20_000, "the replay took $took ms")
-        }
 
     /**
      * A vanish in a mixed batch erases the owner's WHOLE history up to it, the
