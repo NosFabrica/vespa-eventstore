@@ -42,6 +42,7 @@ import com.nosfabrica.vespa.eventstore.runtime.DEFAULT_GUARD_REFRESH_MILLIS
 import com.nosfabrica.vespa.eventstore.runtime.DEFAULT_PROVIDER_REFRESH_MILLIS
 import com.nosfabrica.vespa.eventstore.runtime.ReadOnlyEventIndex
 import com.nosfabrica.vespa.eventstore.runtime.ReadOnlyReputationIndex
+import com.nosfabrica.vespa.eventstore.runtime.StoreKnobs
 import com.nosfabrica.vespa.eventstore.runtime.WriterTopology
 import com.nosfabrica.vespa.eventstore.runtime.readOnlyRefusal
 import com.nosfabrica.vespa.eventstore.search.SearchExpansionLimits
@@ -647,6 +648,8 @@ class VespaEventStore internal constructor(
             // trust.coverage.* below is the number that means what people ask.
             ledger.gauge("trust.queued.subjects") { trust.backlog.pendingSubjects() }
             ledger.gauge("trust.queued.services") { trust.backlog.pendingServices() }
+            // Commits whose cells are still on their way, with VESPA_TRUST_BEHIND; at most CellsBehind.SLOTS and the parts of one long commit.
+            ledger.gauge("trust.behind.commits") { trust.backlog.behindCommits() }
             // What fraction of the trust view is usable, from the last reconcile.
             ledger.gauge("trust.coverage.services.named") { TrustCoverage.servicesNamed }
             ledger.gauge("trust.coverage.services.projected") { TrustCoverage.servicesProjected }
@@ -750,6 +753,7 @@ class VespaEventStore internal constructor(
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             val signal = Channel<Unit>(Channel.CONFLATED)
             trust.backlog.drainInBackground { signal.trySend(Unit) }
+            if (StoreKnobs.trustBehind.value) trust.backlog.writeBehind(scope)
             scope.launch {
                 for (wake in signal) {
                     try {

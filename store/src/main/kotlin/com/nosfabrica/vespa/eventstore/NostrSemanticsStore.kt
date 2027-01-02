@@ -714,7 +714,12 @@ class NostrSemanticsStore(
      * that has no reputation work to do. Writes that DO touch reputation still
      * queue for it — see [touchesTrust].
      */
-    internal suspend fun <T> withWriteLock(body: suspend () -> T): T = locks.underGate(WriteLocks.GATE) { body() }
+    internal suspend fun <T> withWriteLock(body: suspend () -> T): T =
+        locks.underGate(WriteLocks.GATE) {
+            // Cells written behind their commits land first: [body] derives from cards it can read, and must not be overwritten by an older cell.
+            (index as? TrustProjection)?.backlog?.settleBehind()
+            body()
+        }
 
     /**
      * [lockedForWrite] for a BATCH that must stay whole: the trust gate is

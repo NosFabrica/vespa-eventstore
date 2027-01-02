@@ -353,6 +353,34 @@ argument. What had to change with it:
 Lane commits book under `lock.ingest.lane`, whose hold adds up over lanes and can pass 100% of the
 clock. `lock.ingest.trust` then means the whole gate. `TrustLanesTest` pins each row of the table.
 
+### Reputation behind the commit (PROTOTYPE, 2027-01)
+
+`VESPA_TRUST_BEHIND` (`EngineTuning.trustBehind`, default off) ends a card's commit once its crash marker and
+its event are stored. The commit hands its cells to one writer (`CellsBehind`) with the gate still held, and
+the writer stores them, then clears the marker, holding no lock. It works with lanes or without.
+
+The in-commit cell write already ran BESIDE the event write for a batch of up to 5,000 people, so what
+leaves the gate is the part of it that outlasts the event write, and the marker's clear. The work itself
+does not shrink, except that versions of one cell that wait together are written once.
+
+What keeps it exact:
+
+- **Order.** Commits about one person hand over in commit order, because they hold the same gate or lane. One
+  round of cells is in flight at a time, the newest winning.
+- **Everything else that touches cells waits first.** `withWriteLock` (the drain, the reconciler, a verify, the
+  keying sweep) takes the whole gate and then waits for every cell handed over. Without that, a derive could be
+  overwritten by an older cell. `awaitTrustProjection` waits the same way.
+- **One marker document per unfinished commit** (`projection-dirty-behind-0..15`). In a shared one, clearing a
+  finished commit's entry for a person could race a newer commit that counted on it. Any process reads all of
+  them at start.
+- **Bounded lag.** With all 16 markers taken, the next commit waits (`proj.behind.wait`).
+- **A round that fails** queues what its commits covered for a re-derive, as a commit whose cells failed does.
+  The caller already has its `OK`, and the event is stored.
+- **A commit that removes more than 5,000 people's cards** (a vanish) stores its cells page by page before going on, so that its
+  marker stays one page long.
+
+Not with an inline drain. `TrustBehindTest` pins each of these.
+
 ### `GuardOwners.swapLock`, for the record
 
 A lock-free swap is possible — publish `State(blooms, noting)` as one

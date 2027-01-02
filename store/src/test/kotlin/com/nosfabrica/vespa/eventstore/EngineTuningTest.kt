@@ -77,6 +77,7 @@ class EngineTuningTest {
                     "VESPA_TRUST_GATE_SLICE" to "50",
                     "VESPA_EXPIRY_SWEEP_PAGE" to "300",
                     "VESPA_TRUST_LANES" to "4",
+                    "VESPA_TRUST_BEHIND" to "true",
                     "VESPA_ACCESS_LOG" to "Disabled",
                 ),
             )
@@ -105,6 +106,7 @@ class EngineTuningTest {
         assertEquals(50, t.trustGateSlice)
         assertEquals(300, t.expirySweepPage)
         assertEquals(4, t.trustLanes)
+        assertEquals(true, t.trustBehind)
         assertEquals("disabled", t.accessLog)
     }
 
@@ -164,7 +166,7 @@ class EngineTuningTest {
         assertEquals(200, EngineTuning.DEFAULT_ID_FIRST_MAX_DIRECT_HITS)
         assertEquals(120, EngineTuning.DEFAULT_RECOVERY_SETTLE_SECS)
         assertEquals(EngineTuning.VARIABLES.size, EngineTuning.VARIABLES.toSet().size, "each variable once")
-        assertEquals(34, EngineTuning.VARIABLES.size)
+        assertEquals(35, EngineTuning.VARIABLES.size)
     }
 
     /** 0 turns the window off, so it is in range; a negative or unparseable one is a bad setting, named at boot. */

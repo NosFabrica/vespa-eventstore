@@ -45,6 +45,9 @@ internal object StoreKnobs {
      */
     val trustLanes = ProcessKnob("VESPA_TRUST_LANES", 1) { it.toIntOrNull()?.coerceIn(1, WriteLocks.MAX_TRUST_LANES) }
 
+    /** `VESPA_TRUST_BEHIND` — whether a card's reputation cell is written after its commit's gate is released; see `CellsBehind`. Off by default. */
+    val trustBehind = ProcessKnob("VESPA_TRUST_BEHIND", false) { it.lowercase() in setOf("true", "1", "yes", "on") }
+
     /**
      * `VESPA_EXPIRY_SWEEP_PAGE` — ids the NIP-40 sweep removes per lock hold;
      * see `NostrSemanticsStore.deleteExpiredEvents`. At least 1.

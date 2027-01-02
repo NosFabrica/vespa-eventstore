@@ -311,7 +311,16 @@ class TrustProjection(
 
     /** Apply everything [scope] buffered, then retire the insurance it no longer needs — see [reacting]. */
     private suspend fun settle(scope: CommitScope) {
-        val written = flush(scope, storedOnly = false)
+        val flushed = flush(scope, storedOnly = false)
+        val written =
+            if (scope.cover.cells == null) {
+                flushed
+            } else {
+                // Written behind, the cells would have to be waited for, which a supersession's sweep
+                // is not worth: only a commit whose marker has grown (a vanish, page by page) does.
+                if (scope.cover.persistedSize() <= DIRT_SUBJECT_CAP) return
+                backlog.landNow(scope.cover)
+            }
         // Not the subjects still owed a derive: they stay insured until the drain.
         scope.cover.retire(written - scope.rederiving())
     }
@@ -619,7 +628,7 @@ class TrustProjection(
                 // A remembered service whose card this flush SKIPS (its list removed, the new one not
                 // yet stored) has a card with no cell: a list naming it later must walk it again.
                 if (scope.remembersNamed()) scope.forgetNamed(puts.mapNotNullTo(HashSet()) { op -> op.doc.pubkey.takeUnless(map::maps) })
-                scope.rederive(recompute.applyCards(puts.map { it.doc }, map))
+                scope.rederive(recompute.applyCards(puts.map { it.doc }, map, into = scope.cover.cells))
             }
             val removals = ArrayList<CellRemoval>()
             for (op in ops) {
@@ -628,7 +637,12 @@ class TrustProjection(
                 if (op.stored && (!op.refills || map?.maps(op.doc.pubkey) == true)) continue
                 removals += CellRemoval(subject, ServiceKey(op.doc.pubkey), influence = true, followers = true)
             }
-            if (removals.isNotEmpty()) IngestStats.timed("proj.write") { reputations.removeCells(removals) }
+            val behind = scope.cover.cells
+            if (behind != null) {
+                behind.remove(removals)
+            } else if (removals.isNotEmpty()) {
+                IngestStats.timed("proj.write") { reputations.removeCells(removals) }
+            }
         }
         return written
     }

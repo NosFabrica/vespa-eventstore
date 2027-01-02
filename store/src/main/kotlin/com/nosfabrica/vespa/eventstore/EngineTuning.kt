@@ -188,6 +188,13 @@ class EngineTuning(
      * Default 1. Read docs/upgrading.md before running an older version after one with lanes.
      */
     val trustLanes: Int? = null,
+    /**
+     * `VESPA_TRUST_BEHIND` — PROTOTYPE: write a card's reputation cell after its commit has released the
+     * trust gate (`CellsBehind`, docs/locking.md "Reputation behind the commit"). Default false. Ranking
+     * then follows a score a moment after it is accepted. Read docs/upgrading.md before running an
+     * older version after it.
+     */
+    val trustBehind: Boolean? = null,
 ) {
     init {
         feedBatch?.let { require(it in 0..MAX_FEED_BATCH) { "feedBatch $it is outside 0..$MAX_FEED_BATCH" } }
@@ -265,7 +272,9 @@ class EngineTuning(
             )
         synchronized(PIN_LOCK) {
             pins.forEach { (knob, to) -> knob.checkPin(to) }
+            trustBehind?.let(StoreKnobs.trustBehind::checkPin)
             pins.forEach { (knob, to) -> knob.pin(to) }
+            trustBehind?.let(StoreKnobs.trustBehind::pin)
         }
     }
 
@@ -327,6 +336,7 @@ class EngineTuning(
             "recoverySettleSecs" to recoverySettleSecs,
             "idForm" to idForm,
             "trustLanes" to trustLanes,
+            "trustBehind" to trustBehind,
         ).filter { it.second != null }
             .joinToString(", ", prefix = "EngineTuning(", postfix = ")") { (k, v) -> "$k=$v" }
 
@@ -395,6 +405,7 @@ class EngineTuning(
                 StoreKnobs.trustGateSlice.env,
                 StoreKnobs.expirySweepPage.env,
                 StoreKnobs.trustLanes.env,
+                StoreKnobs.trustBehind.env,
                 VespaApp.ACCESS_LOG_ENV,
                 AuthorShards.ENV,
                 AuthorShards.BUCKETS_ENV,
@@ -500,6 +511,7 @@ class EngineTuning(
                     recoverySettleSecs = int(ClientTuning.RECOVERY_SETTLE_SECS, 0..Int.MAX_VALUE),
                     idForm = choice(IdForm.ENV, IdForm::parse, "string, both, ready, longs"),
                     trustLanes = int(StoreKnobs.trustLanes.env, 1..WriteLocks.MAX_TRUST_LANES),
+                    trustBehind = flag(StoreKnobs.trustBehind.env),
                 )
             require(problems.isEmpty()) { "the store's environment has ${problems.size} bad setting(s): ${problems.joinToString("; ")}" }
             return tuning

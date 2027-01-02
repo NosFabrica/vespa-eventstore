@@ -383,6 +383,8 @@ internal class TrustRecompute(
     suspend fun applyCards(
         cards: List<EventDoc>,
         serviceProviders: TrustProviders,
+        /** Where the cells go instead of the engine, when they are written behind the commit ([CellsBehind]). */
+        into: CommitCells? = null,
     ): Set<String> {
         val updates = ArrayList<ReputationCells>(cards.size)
         val unapplied = LinkedHashSet<String>()
@@ -406,6 +408,10 @@ internal class TrustRecompute(
         }
         unmapped?.let(providers::noteSkipped)
         if (updates.isEmpty()) return unapplied
+        if (into != null) {
+            into.update(updates)
+            return unapplied
+        }
         val held = currentCoroutineContext()[WriteLocks.HeldTrustLane]?.lock ?: WriteLocks.TRUST_GATE
         IngestStats.annotateHold("cell update over ${updates.size} card(s)", held, shape = "cell update")
         IngestStats.timed("proj.write") { reputations.updateCells(updates) }

@@ -2682,6 +2682,26 @@ reads 54 ms, against 41-49 ms on production that day.
 With no delay the box was ~90% busy and lanes bought nothing: they overlap waiting, not work. With it, 16%
 on fresh cards and 20-30% on superseding ones. What a cluster gains is not measured.
 
+**Reputation behind the commit (`VESPA_TRUST_BEHIND`, prototype, 2027-01-02).** Same box, same probe, 12,000
+cards, 4 callers, batch 1000, two runs of each arm alternated, both given. Cards accepted per second; the
+cells still on their way at the end took another 0.0-0.2 s.
+
+| | behind | lanes | run 1, fresh (cards/s) | run 2 | run 3 |
+|---|---|---:|---:|---:|---:|
+| 40 ms a request | no | 1 | 1,871 / 1,951 | 888 / 1,006 | 1,060 / 1,256 |
+| | yes | 1 | 2,329 / 2,498 | 885 / 1,055 | 1,340 / 1,483 |
+| | no | 4 | 2,396 / 2,499 | 1,108 / 1,189 | 1,332 / 1,479 |
+| | yes | 4 | 2,790 / 2,878 | 1,183 / 1,184 | 1,571 / 1,791 |
+| no delay | no | 1 | 3,282 / 4,000 | 1,433 / 1,849 | 1,965 / 2,249 |
+| | yes | 1 | 3,679 / 4,077 | 1,620 / 1,807 | 1,852 / 1,909 |
+| | no | 4 | 3,035 / 3,433 | 1,773 / 1,703 | 2,111 / 1,971 |
+| | yes | 4 | 4,013 / 3,840 | 1,823 / 1,590 | 2,293 / 1,877 |
+
+With the delay, 26% on fresh cards, 2% and 22% on superseding ones; with lanes too, 48%, 25% and 45%. Without
+it nothing beyond the spread between runs: the box was out of CPU. Run 2 gains least because there the sweep of
+the old versions is most of the hold (`remove`, 660 ms a batch against 180 for `write`): it goes one document a
+request, which the delay inflates. What a cluster gains is not measured.
+
 **Address-keyed: the per-card bracket.** The bulk path replayed each address
 through `putIfNewer`, and the trust projection reacts per CALL: every card
 paid its own crash-ledger bracket and its own cell write. Per 1000-card batch

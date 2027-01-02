@@ -62,6 +62,18 @@ for each other ([locking.md](locking.md), "Trust lanes").
   markers, so what a crash left in them would stay unranked until a reconcile with repair.
 - Card commits move from the `lock.ingest.trust` stages to `lock.ingest.lane`, whose hold can pass 100%.
 
+## `VESPA_TRUST_BEHIND` writes reputation after the commit: PROTOTYPE, off by default (2027-01)
+
+Nothing to do. With `VESPA_TRUST_BEHIND=true`, a score is accepted once its event and a crash marker are
+stored, and ranking follows a moment later ([locking.md](locking.md), "Reputation behind the commit").
+
+- `OK` no longer means "ranked". A caller that needs that calls `awaitTrustProjection`.
+- **Before running an OLDER version** after it, turn it off and start this version once, until
+  `trust.queued.subjects` and `trust.queued.services` read 0, as for the lanes: an older version does not
+  read these crash markers either.
+- The cells and marker clears book as `proj.behind.write` and `proj.behind.marker`, outside every lock. The
+  gauge `trust.behind.commits` is how far ranking is behind; `proj.behind.wait` is commits waiting on it.
+
 ## A new store is address-keyed, and an existing one can be moved (2026-12)
 
 A replaceable or addressable event is stored under its NIP-01 address instead of its event id, so a new

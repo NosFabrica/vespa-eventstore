@@ -21,13 +21,20 @@
 package com.nosfabrica.vespa.eventstore.trust
 
 import com.nosfabrica.vespa.eventstore.engine.ReputationIndex
+import com.nosfabrica.vespa.eventstore.engine.async.QUERY_FANOUT
+import com.nosfabrica.vespa.eventstore.engine.async.mapBounded
 import com.nosfabrica.vespa.eventstore.engine.doc.CellRemoval
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationCells
 import com.nosfabrica.vespa.eventstore.engine.doc.ReputationDoc
 import com.nosfabrica.vespa.eventstore.engine.doc.ServiceKey
 import com.nosfabrica.vespa.eventstore.engine.metrics.IngestStats
+import com.nosfabrica.vespa.eventstore.runtime.BackgroundFailures
 import com.nosfabrica.vespa.eventstore.runtime.WriteLocks
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
@@ -244,6 +251,73 @@ internal class ProjectionLedger(
      */
     val drainsInBackground: Boolean get() = onWorkQueued != null
 
+    /** Writes commits' cells after their gate is released ([writeBehind]); null, the default, writes them in the commit. */
+    @Volatile
+    private var behind: CellsBehind? = null
+
+    /** Commits whose cells are not stored yet; always 0 without [writeBehind]. */
+    fun behindCommits(): Long = behind?.depth() ?: 0
+
+    /**
+     * From now on commits hand their cells to a writer in [scope] instead of writing them
+     * ([CellsBehind]). After [drainInBackground], which repairs a round that fails: an inline
+     * drain would derive inside a commit whose cells are still on their way.
+     */
+    fun writeBehind(scope: CoroutineScope) {
+        check(drainsInBackground) { "reputation behind the commit needs the background drain" }
+        behind =
+            CellsBehind(
+                BEHIND_MARKERS,
+                write = { updates, removals ->
+                    IngestStats.timed(CellsBehind.WRITE_STAGE) {
+                        coroutineScope {
+                            // Disjoint cells, so either order is right.
+                            if (removals.isNotEmpty()) launch { reputations.removeCells(removals) }
+                            if (updates.isNotEmpty()) reputations.updateCells(updates)
+                        }
+                    }
+                },
+                landed = ::clearsBehind,
+                lost = { commit, t ->
+                    commit.slot?.let {
+                        markers += it.marker
+                        BackgroundFailures.record(BackgroundFailures.TRUST_DRAIN, t)
+                        queue(commit.covered)
+                        onWorkQueued?.invoke()
+                    }
+                },
+            ).also { it.start(scope) }
+    }
+
+    /** What clears [commit]'s marker, decided now: an entry some queued work still needs is left to [retire], which must know the document. */
+    private fun clearsBehind(commit: CellsBehind.Commit): suspend () -> Unit {
+        val slot = commit.slot!!
+        val mine = commit.persisted + slot.stale
+        val spent = mine - pendingNow().toWork()
+        if (spent != mine) markers += slot.marker
+        return {
+            // Until the clear is acked these may still be there.
+            slot.stale = spent
+            clearMarkerCells(slot.marker, spent, CellsBehind.MARKER_STAGE)
+            slot.stale = ProjectionWork.NONE
+        }
+    }
+
+    /** Every cell handed over so far is stored, or its card queued for a re-derive. At once without [writeBehind]. */
+    suspend fun settleBehind() {
+        behind?.settle()
+    }
+
+    /** [cover]'s cells so far, stored before the commit goes on; the subjects they were about. Throws if they could not be. */
+    suspend fun landNow(cover: Cover): Set<String> {
+        val cells = cover.cells?.take().orEmpty()
+        if (cells.isEmpty()) return emptySet()
+        val done = CompletableDeferred<Unit>()
+        behind!!.hand(CellsBehind.Commit(cells, slot = null, ProjectionWork.NONE, ProjectionWork.NONE, done))
+        done.await()
+        return cells.keys.mapTo(HashSet()) { it.subject }
+    }
+
     /**
      * Switch to DEFERRED mode: [insuring] leaves work pending and fires
      * [onWork] instead of settling it, so writes return fast and storms
@@ -273,6 +347,8 @@ internal class ProjectionLedger(
     inner class Cover internal constructor(
         /** The document this bracket's cells go to: its lane's, or the original. */
         private val marker: String,
+        /** Where the commit's cells collect when they are written behind it; null when the commit writes them. */
+        val cells: CommitCells? = null,
     ) {
         private val lock = Mutex()
 
@@ -291,6 +367,9 @@ internal class ProjectionLedger(
 
         /** Everything this bracket insures — what a failure queues. */
         val covered: ProjectionWork get() = ProjectionWork(coveredSubjects.toSet(), coveredServices.toSet())
+
+        /** Entries this bracket holds in the marker now. */
+        suspend fun persistedSize(): Int = lock.withLock { persistedSubjects.size + persistedServices.size }
 
         /** What this bracket itself wrote to the marker — what a clean finish clears. */
         val persisted: ProjectionWork get() = ProjectionWork(persistedSubjects.toSet(), persistedServices.toSet())
@@ -383,6 +462,7 @@ internal class ProjectionLedger(
         block: suspend (Cover) -> Outcome<T>,
     ): T {
         adoptStoredMarkerOnce()
+        behind?.let { return insuringBehind(it, couldInvalidate, block) }
         val marker = lane?.let(::laneMarker) ?: MARKER_KEY
         markers += marker
         val cover = Cover(marker)
@@ -436,6 +516,53 @@ internal class ProjectionLedger(
             deferred()
         }
         return outcome.result
+    }
+
+    /**
+     * [insuring] with the cells written behind: the same write-ahead, in a marker document no other
+     * commit uses until this one's cells are stored ([CellsBehind]). The commit ends by handing its
+     * cells over, with the gate still held, and the marker is cleared after they land.
+     */
+    private suspend fun <T> insuringBehind(
+        behind: CellsBehind,
+        couldInvalidate: ProjectionWork,
+        block: suspend (Cover) -> Outcome<T>,
+    ): T {
+        val slot = behind.takeSlot()
+        var handed = false
+        try {
+            val cover = Cover(slot.marker, CommitCells())
+            try {
+                cover.extend(couldInvalidate)
+            } catch (t: Throwable) {
+                // Nothing was written to insure, and the entries may be there.
+                slot.stale += couldInvalidate
+                throw t
+            }
+            val outcome: Outcome<T>
+            try {
+                outcome = block(cover)
+            } catch (t: Throwable) {
+                markers += slot.marker
+                queue(cover.covered)
+                onWorkQueued?.invoke()
+                throw t
+            }
+            if (!outcome.workLeft.isEmpty()) {
+                markers += slot.marker
+                queue(outcome.workLeft)
+                onWorkQueued?.invoke()
+            }
+            val cells = cover.cells!!.take()
+            val persisted = cover.persisted
+            if (cells.isNotEmpty() || !persisted.isEmpty()) {
+                handed = true
+                behind.hand(CellsBehind.Commit(cells, slot, cover.covered, persisted))
+            }
+            return outcome.result
+        } finally {
+            if (!handed) behind.free(slot)
+        }
     }
 
     /** Union [work] into the ledger, freshly stamped, and return the result; a no-op CAS when [work] is empty. */
@@ -508,6 +635,7 @@ internal class ProjectionLedger(
         // Skipped for the REST OF THIS ONE, because a unit that just threw will
         // throw again on the next turn of this loop, and the loop would spin on
         // it at full speed.
+        var settled = false
         val poisoned = HashSet<String>()
         val failures = ArrayList<Throwable>()
         while (true) {
@@ -516,6 +644,12 @@ internal class ProjectionLedger(
             // is derived — see the class KDoc.
             val snapshot = pendingNow()
             if (snapshot.isEmpty()) {
+                // Once: cells on their way are part of "everything pending", and a round of them that fails queues work.
+                if (!settled) {
+                    settled = true
+                    settleBehind()
+                    continue
+                }
                 TrustProgress.finish(DRAIN)
                 break
             }
@@ -646,7 +780,8 @@ internal class ProjectionLedger(
                 )
             // Every marker: which one holds an entry's cell is not recorded, and removing a cell
             // that is not there changes nothing.
-            markers.forEach { clearMarkerCells(it, spent) }
+            // At once: one after another they were a round trip each, under the gate.
+            markers.toList().mapBounded(QUERY_FANOUT) { clearMarkerCells(it, spent) }
             // Nothing left here: drop the document, so a marker that survives
             // a drain is drift or a commit's emptied husk (see [insuring]),
             // never spent cells. The marker legitimately
@@ -656,7 +791,7 @@ internal class ProjectionLedger(
             // a document whose contents it never looked at. A peer's insurance
             // written after that read survives, where a blind delete took it.
             if (live.isEmpty()) {
-                markers.forEach {
+                markers.toList().mapBounded(QUERY_FANOUT) {
                     clearMarkerCells(it, storedMarker(it))
                     dropMarkerIfEmpty(it)
                 }
@@ -672,7 +807,7 @@ internal class ProjectionLedger(
     private suspend fun adoptStoredMarkerOnce(): ProjectionWork {
         unfinished.get()?.let { return it.toWork() }
         // Every lane's, whatever this process runs with: the one that died may have had more.
-        val left = ALL_MARKERS.associateWith { storedMarker(it) }.filterValues { !it.isEmpty() }
+        val left = ALL_MARKERS.mapBounded(QUERY_FANOUT) { it to storedMarker(it) }.toMap().filterValues { !it.isEmpty() }
         markers += left.keys
         val stored = left.values.fold(ProjectionWork.NONE, ProjectionWork::plus)
         // Two first readers race harmlessly: both read the same marker, and the
@@ -698,12 +833,13 @@ internal class ProjectionLedger(
     private suspend fun clearMarkerCells(
         marker: String,
         work: ProjectionWork,
+        stage: String = MARKER_STAGE,
     ) {
         if (work.isEmpty()) return
         val cells = ArrayList<CellRemoval>(work.toRederive.size + work.toRewalk.size)
         work.toRederive.forEach { cells += CellRemoval(marker, ServiceKey(it), influence = true, followers = false) }
         work.toRewalk.forEach { cells += CellRemoval(marker, ServiceKey(it), influence = false, followers = true) }
-        IngestStats.timed(MARKER_STAGE) { reputations.removeCells(cells) }
+        IngestStats.timed(stage) { reputations.removeCells(cells) }
     }
 
     /** [marker]'s cells as they are STORED right now — the only emptiness this class is allowed to act on. */
@@ -744,8 +880,11 @@ internal class ProjectionLedger(
         /** Trust lane [lane]'s own marker document, as unable to be a subject as [MARKER_KEY]. */
         fun laneMarker(lane: Int): String = "$MARKER_KEY-lane-$lane"
 
-        /** The marker documents any process can have left, whatever its lane count. */
-        private val ALL_MARKERS: List<String> = listOf(MARKER_KEY) + List(WriteLocks.MAX_TRUST_LANES, ::laneMarker)
+        /** The markers of commits whose cells are written behind them, one commit each at a time ([CellsBehind]). */
+        val BEHIND_MARKERS: List<String> = List(CellsBehind.SLOTS) { "$MARKER_KEY-behind-$it" }
+
+        /** The marker documents any process can have left, whatever its settings. */
+        private val ALL_MARKERS: List<String> = listOf(MARKER_KEY) + List(WriteLocks.MAX_TRUST_LANES, ::laneMarker) + BEHIND_MARKERS
 
         /** Registry key — the operator reads this string on the trust page. */
         const val DRAIN = "trust-drain"
